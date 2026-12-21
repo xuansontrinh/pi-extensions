@@ -1,0 +1,149 @@
+import type { MessageUsage, SubagentEvent } from "./events.js";
+import type { Usage } from "./types.js";
+
+type AssistantMessage = Extract<SubagentEvent, { type: "assistant_message" }>;
+
+type Phase = "running" | "ended" | "settled";
+
+interface Attempt {
+  message?: AssistantMessage;
+  draft: string;
+  streaming?: { text: Map<number, string>; usage: MessageUsage } | undefined;
+  /** Tool calls that started and have not ended. */
+  openTools: Set<string>;
+  /** Set by a declared tool call or any tool activity, until a later complete reply arrives. */
+  awaitsReply: boolean;
+  willRetry: boolean;
+}
+
+const newAttempt = (): Attempt => ({ draft: "", openTools: new Set(), awaitsReply: false, willRetry: false });
+
+const noUsage: MessageUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0 };
+
+const isZero = (usage: MessageUsage) => Object.values(usage).every((value) => value === 0);
+
+const isComplete = ({ text, stopReason }: AssistantMessage) => stopReason === "stop" && text.trim() !== "";
+
+function addUsage(total: Usage, delta: MessageUsage): Usage {
+  total.input += delta.input;
+  total.output += delta.output;
+  total.cacheRead += delta.cacheRead;
+  total.cacheWrite += delta.cacheWrite;
+  total.cost += delta.cost;
+  return total;
+}
+
+/** Follows pi's events attempt by attempt, so only the latest settled attempt can supply a reply. */
+export function createExecutionState() {
+  const total: Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 };
+  let phase: Phase = "running";
+  let attempt = newAttempt();
+  let aborted = false;
+  let protocolError: string | undefined;
+
+  // Content indexes come from the child, so they key a map rather than size an array.
+  const streamedText = () =>
+    [...(attempt.streaming?.text ?? [])]
+      .sort(([a], [b]) => a - b)
+      .map(([, text]) => text)
+      .join("");
+
+  function startAttempt() {
+    if (attempt.streaming) addUsage(total, attempt.streaming.usage);
+    attempt = newAttempt();
+    phase = "running";
+  }
+
+  return {
+    apply(events: SubagentEvent[]): void {
+      for (const event of events) {
+        switch (event.type) {
+          case "malformed":
+            protocolError ??= `pi emitted a malformed JSON event: ${event.line}`;
+            break;
+          case "tool_start":
+          case "tool_update":
+          case "tool_end":
+            if (phase !== "running") startAttempt();
+            attempt.awaitsReply = true;
+            if (event.type === "tool_start") attempt.openTools.add(event.id);
+            else if (event.type === "tool_end") attempt.openTools.delete(event.id);
+            break;
+          case "agent_start":
+            startAttempt();
+            break;
+          case "turn_start":
+            if (phase !== "running") startAttempt();
+            else if (attempt.message) attempt.awaitsReply = true;
+            break;
+          case "agent_settled":
+            if (phase !== "ended") protocolError ??= "pi settled a run that had not ended";
+            phase = "settled";
+            aborted = event.aborted;
+            break;
+          default:
+            if (phase !== "running") startAttempt();
+            if (event.type === "assistant_start") {
+              if (attempt.streaming) addUsage(total, attempt.streaming.usage);
+              const text = (event.text ?? []).flatMap((value, index): [number, string][] =>
+                value ? [[index, value]] : [],
+              );
+              attempt.streaming = { text: new Map(text), usage: event.usage ?? noUsage };
+            } else if (event.type === "assistant_update") {
+              const streaming = (attempt.streaming ??= { text: new Map(), usage: event.usage });
+              // Cumulative usage never drops, so an update that reports none (an error's) keeps what was streamed.
+              if (!isZero(event.usage)) streaming.usage = event.usage;
+              if (event.text) {
+                const { index, value, replace } = event.text;
+                streaming.text.set(index, replace ? value : (streaming.text.get(index) ?? "") + value);
+              }
+            } else if (event.type === "assistant_message") {
+              // A final error can report zero usage for a response that streamed some.
+              const { streaming } = attempt;
+              addUsage(total, streaming && isZero(event.usage) ? streaming.usage : event.usage).turns++;
+              attempt.draft = event.text || streamedText() || attempt.draft;
+              attempt.message = event;
+              attempt.awaitsReply = event.requestsTool === true || (attempt.awaitsReply && !isComplete(event));
+              attempt.streaming = undefined;
+            } else {
+              attempt.willRetry = event.willRetry;
+              phase = "ended";
+            }
+        }
+      }
+    },
+
+    usage(): Usage {
+      return attempt.streaming ? addUsage({ ...total }, attempt.streaming.usage) : { ...total };
+    },
+
+    /** Text of the latest attempt, whether or not it completed. */
+    partialText(): string | undefined {
+      return streamedText() || attempt.draft || undefined;
+    },
+
+    result(): { output: string } | { error: string } {
+      const { message } = attempt;
+      if (protocolError !== undefined) return { error: protocolError };
+      if (phase !== "settled") return { error: "pi ended before agent_settled; the event stream is incomplete" };
+      if (aborted) return { error: "pi aborted the run" };
+      if (attempt.streaming) return { error: "pi settled while a reply was still streaming; the reply is incomplete" };
+      if (attempt.openTools.size > 0)
+        return { error: "pi settled while a tool call was unfinished; the reply is incomplete" };
+      if (message?.stopReason === "error" || message?.stopReason === "aborted") {
+        return { error: `Model error: ${message.errorMessage ?? message.stopReason}` };
+      }
+      if (attempt.awaitsReply) {
+        return {
+          error: "pi settled before a complete reply followed its tool call or new turn; the reply is incomplete",
+        };
+      }
+      if (attempt.willRetry) return { error: "pi settled without the retry it announced; the reply is incomplete" };
+      if (message && message.stopReason !== "stop") {
+        return { error: `The final reply is incomplete (stop reason: ${message.stopReason ?? "missing"})` };
+      }
+      if (!message?.text.trim()) return { error: "pi returned an empty reply" };
+      return { output: message.text };
+    },
+  };
+}

@@ -27,6 +27,15 @@ export interface SubagentTask {
   thinkingLevel?: ThinkingLevel;
 }
 
+export interface Usage {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  cost: number;
+  turns: number;
+}
+
 export interface ParentSettings {
   model?: string;
   thinkingLevel?: ThinkingLevel;
