@@ -1,0 +1,171 @@
+import { realpath } from "node:fs/promises";
+import { join } from "node:path";
+import { onTestFinished, vi } from "vitest";
+import extension from "../../index.js";
+import { DEFAULT_CONFIG } from "../../src/config.js";
+import { createScheduler } from "../../src/scheduler.js";
+import { runAgent, type RunOptions, type RunResult } from "../../src/runner.js";
+import { createSubagentTool } from "../../src/tool.js";
+import type { SubagentConfig, Usage } from "../../src/types.js";
+import { makeTempDir, writeFileIn } from "./temp-dir.js";
+
+export interface ToolResult {
+  content: { type: "text"; text: string }[];
+  details: unknown;
+  isError?: boolean;
+}
+
+export interface ToolContext {
+  cwd: string;
+  hasUI: boolean;
+  isProjectTrusted(): boolean;
+  ui: { confirm(title: string, message: string): Promise<boolean> };
+  model: undefined;
+  thinkingLevel: undefined;
+}
+
+interface SchemaProperty {
+  items?: { properties: Record<string, unknown> };
+}
+
+export interface RegisteredTool {
+  name: string;
+  parameters: { properties: Record<string, SchemaProperty> };
+  execute(
+    toolCallId: string,
+    params: unknown,
+    signal: AbortSignal | undefined,
+    onUpdate: undefined,
+    ctx: ToolContext,
+  ): Promise<ToolResult>;
+}
+
+export interface HeldRun {
+  options: RunOptions;
+  finished: boolean;
+  finish(result: RunResult): void;
+}
+
+const noUsage: Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 };
+
+export const completed = (output: string): RunResult => ({ status: "completed", output, usage: noUsage });
+export const failed = (error: string): RunResult => ({ status: "failed", error, usage: noUsage });
+const cancelled: RunResult = { status: "cancelled", usage: noUsage };
+
+/** Test files must mock "../src/runner.js" so that no child process starts. */
+export function answerRuns(answer: (options: RunOptions) => RunResult): void {
+  vi.mocked(runAgent)
+    .mockReset()
+    .mockImplementation(async (options) => answer(options));
+}
+
+export function holdRuns(): HeldRun[] {
+  const runs: HeldRun[] = [];
+  vi.mocked(runAgent)
+    .mockReset()
+    .mockImplementation(
+      (options) =>
+        new Promise((resolve) => {
+          const run: HeldRun = {
+            options,
+            finished: false,
+            finish: (result) => {
+              run.finished = true;
+              resolve(result);
+            },
+          };
+          runs.push(run);
+          if (options.signal?.aborted) run.finish(cancelled);
+          options.signal?.addEventListener("abort", () => run.finish(cancelled), { once: true });
+        }),
+    );
+  return runs;
+}
+
+export const startedTasks = (runs: HeldRun[]) => runs.map((run) => run.options.task);
+
+export async function delegationHome(config?: Partial<SubagentConfig>) {
+  const agentDir = await makeTempDir();
+  const cwd = await realpath(await makeTempDir());
+  vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+  if (config) await writeFileIn(agentDir, "subagents.json", JSON.stringify(config));
+  return { agentDir, cwd };
+}
+
+export type Home = Awaited<ReturnType<typeof delegationHome>>;
+
+export function writeAgent(dir: string, name: string, settings: string[] = []): Promise<string> {
+  const markdown = [
+    "---",
+    `name: ${name}`,
+    `description: The ${name} agent`,
+    ...settings,
+    "---",
+    "",
+    "Do the work.",
+    "",
+  ];
+  return writeFileIn(dir, `${name}.md`, markdown.join("\n"));
+}
+
+export const globalAgentsDir = (home: Home) => join(home.agentDir, "agents");
+
+export const writeProjectAgent = (home: Home, name: string) => writeAgent(join(home.cwd, ".pi", "agents"), name);
+
+export const saveProjectTrust = (home: Home, contents: string) => writeFileIn(home.agentDir, "trust.json", contents);
+
+export const toolContext = (cwd: string, overrides: Partial<ToolContext> = {}): ToolContext => ({
+  cwd,
+  hasUI: false,
+  isProjectTrusted: () => true,
+  ui: { confirm: async () => false },
+  model: undefined,
+  thinkingLevel: undefined,
+  ...overrides,
+});
+
+export const callTool = (tool: RegisteredTool, params: unknown, ctx: ToolContext, signal?: AbortSignal) =>
+  tool.execute("call", params, signal, undefined, ctx);
+
+export const textOf = (result: ToolResult) => result.content.map((block) => block.text).join("");
+
+export function sessionTool({ agentDir }: Home, config: SubagentConfig = DEFAULT_CONFIG): RegisteredTool {
+  return createSubagentTool({
+    agentDir,
+    config,
+    scheduler: createScheduler({ maxConcurrency: config.maxConcurrency }),
+  }) as unknown as RegisteredTool;
+}
+
+export async function loadExtension() {
+  const handlers = new Map<string, ((event: unknown, ctx: unknown) => unknown)[]>();
+  const tools: RegisteredTool[] = [];
+  const api: Record<string, unknown> = {
+    registerTool: (tool: RegisteredTool) => tools.push(tool),
+    on: (name: string, handler: (event: unknown, ctx: unknown) => unknown) =>
+      handlers.set(name, [...(handlers.get(name) ?? []), handler]),
+  };
+  const pi = new Proxy(api, {
+    get: (target, key) =>
+      typeof key === "string" && key !== "then" && !(key in target) ? vi.fn() : Reflect.get(target, key),
+  });
+  await extension(pi as never);
+
+  const emit = async (type: string, reason: string, ctx: unknown = {}) => {
+    for (const handler of handlers.get(type) ?? []) await handler({ type, reason }, ctx);
+  };
+  return {
+    tools,
+    get tool(): RegisteredTool {
+      const registered = tools.find((candidate) => candidate.name === "subagent");
+      if (!registered) throw new Error("The extension did not register a tool named subagent.");
+      return registered;
+    },
+    startSession: (ctx?: ToolContext) => emit("session_start", "startup", ctx),
+    shutdown: (reason: "quit" | "reload" | "new" | "resume" | "fork", ctx?: ToolContext) =>
+      emit("session_shutdown", reason, ctx),
+  };
+}

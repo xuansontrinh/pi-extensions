@@ -14,6 +14,7 @@
     "yaml": "2.9.1"
   },
   "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.10.0",
     "@types/node": "26.6.12",
     "prettier": "3.10.3",
     "typescript": "7.1.2",

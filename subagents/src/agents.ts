@@ -95,6 +95,8 @@ export async function discoverAgents({ agentDir, cwd }: { agentDir: string; cwd:
   };
 }
 
+export class UnknownAgentError extends Error {}
+
 export async function resolveAgent({
   name,
   discovery,
@@ -110,7 +112,7 @@ export async function resolveAgent({
   const agent = named.find((a) => a.source === "project") ?? named[0];
   if (!agent) {
     const available = discovery.agents.map((a) => `${a.name} (${a.source})`).join(", ") || "none";
-    throw new Error(`Unknown agent "${name}". Available agents: ${available}.`);
+    throw new UnknownAgentError(`Unknown agent "${name}". Available agents: ${available}.`);
   }
 
   if (agent.source === "project" && projectTrust !== "explicit" && !(await approve?.(agent))) {
