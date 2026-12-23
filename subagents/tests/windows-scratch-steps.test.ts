@@ -16,7 +16,8 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     ...actual,
     open: async (path: string, flags: string | number) => {
       if (sharing.held.has(path)) throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
-      const file = await actual.open(path, flags);
+      // Windows itself would enforce the exclusive flag.
+      const file = await actual.open(path, sharing.isEnforced ? flags : "r+");
       if (sharing.isEnforced) {
         sharing.held.add(path);
         const close = file.close.bind(file);

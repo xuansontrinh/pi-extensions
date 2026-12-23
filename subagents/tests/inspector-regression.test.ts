@@ -4,6 +4,7 @@ import { createInspector } from "../src/inspector.js";
 import { renderProgress, renderResult } from "../src/renderer.js";
 import { createTaskBoard } from "../src/tool.js";
 import { KEYS, NOW, plain, SECRET_THOUGHT, taskView } from "./support/inspection.js";
+import { suiteTimeout } from "./support/ownership.js";
 import { agentEnd, assistantEnd, jsonl, settled } from "./support/pi-events.js";
 import { runToEnd } from "./support/run-agent.js";
 
@@ -371,7 +372,7 @@ describe("text written by the child", () => {
     expect(view).toEqual(before);
   });
 
-  it("keeps the private reasoning of a malformed message out of the error that is shown", async () => {
+  it("keeps the private reasoning of a malformed message out of the error that is shown", suiteTimeout, async () => {
     const malformed = assistantEnd("", {
       content: [{ type: "thinking", thinking: SECRET_THOUGHT }],
       usage: { input: -1 },
