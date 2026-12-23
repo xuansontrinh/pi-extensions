@@ -12,7 +12,7 @@ import { runOptions } from "./support/run-agent.js";
 import { makeTempDir, writeFileIn } from "./support/temp-dir.js";
 
 const mocks = vi.hoisted(() => ({ execFile: vi.fn(), spawn: vi.fn() }));
-const removal = vi.hoisted(() => ({ refusals: 0, attempts: 0, stalls: false }));
+const removal = vi.hoisted(() => ({ refusals: 0, attempts: 0, stalls: false, stalled: [] as (() => void)[] }));
 
 vi.mock("node:child_process", async (importOriginal) => ({
   ...(await importOriginal<typeof import("node:child_process")>()),
@@ -24,10 +24,11 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   return {
     ...actual,
     rm: async (path: string, options: object) => {
-      if (basename(dirname(path)) === "pi-subagents-compiler") {
+      if (basename(dirname(dirname(path))) === "pi-subagents-compiler") {
         if (++removal.attempts <= removal.refusals)
           throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
-        if (removal.stalls) return new Promise(() => {});
+        // Kept, because Node ends the process when it collects the directory handle of a forgotten removal.
+        if (removal.stalls) return new Promise<void>((resolve) => removal.stalled.push(resolve));
       }
       return actual.rm(path, options);
     },
@@ -179,7 +180,7 @@ describe("resources of the simulated Windows launcher and job helper", { timeout
     await sleep(50);
 
     expect(removal.attempts).toBe(0);
-    expect(await readdir(area)).toEqual([marker, `${marker}.lease`]);
+    expect(await readdir(area)).toEqual([marker]);
   });
 
   it("starts no retry at the deadline, even if its timer is late", async () => {

@@ -109,7 +109,7 @@ sequenceDiagram
 - **Windows compiler scratch.** The parent, the launcher, the job helper and their compilers keep the lease of a run's
   directory open. [src/windows-scratch-steps.ts](src/windows-scratch-steps.ts) retires a run only while it holds that
   lease alone, and a retired lease is refused by whoever opens it later. So age, process IDs and the parent's exit play
-  no part. [Call the tool](README.md#call-the-tool) has the contract.
+  no part. A removal keeps the directory open from the check of its lease to the end, so that nothing can take its place. [Call the tool](README.md#call-the-tool) has the contract.
 - **Inspector.** `tool.ts` keeps the latest bounded view of each task, keyed by task. `/subagents` renders those views.
   Rendering also refreshes the replies in them, in memory only, from the verified replies that Pi saved. It never touches
   execution, so opening, switching and closing cannot start, change or interrupt a task.

@@ -643,7 +643,12 @@ export async function releaseLaunch({ scratch }: Launch, owned: Ownership | unde
     if (Date.now() >= deadline) throw new Error("no time was left");
   };
   try {
-    await owned?.helperExited(signal);
+    try {
+      await owned?.helperExited(signal);
+    } finally {
+      // The removal needs the lease for itself.
+      closeSync(scratch.lease);
+    }
     for (;;) {
       try {
         return await until(removeScratch(scratch.directory, mayStart), signal);
@@ -659,6 +664,5 @@ export async function releaseLaunch({ scratch }: Launch, owned: Ownership | unde
     }
   } finally {
     release();
-    closeSync(scratch.lease);
   }
 }

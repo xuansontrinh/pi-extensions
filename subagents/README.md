@@ -186,7 +186,10 @@ terminal the tool works and `/subagents` does nothing.
 - **`subagents.json` errors**: see [Configure limits](#configure-limits) for the values it accepts.
 - **A size-limit error**: ask the agent for a shorter reply, or split the batch.
 - **A task `failed` with a cleanup warning**: if it says that commands may still be running, stop them yourself.
-- **`leftover compiler folder(s)` at startup**: with no Pi running, delete `%LOCALAPPDATA%\pi-subagents-compiler`.
+- **`leftover compiler folder(s)` at startup**: harmless, so you can leave them. Do not delete all of
+  `%LOCALAPPDATA%\pi-subagents-compiler`: links and anything you do not recognize in it can be somebody else's. To clean
+  up, close every Pi, including delegated ones that still run. Then delete only a real folder, not a link, whose name is
+  a UUID and that has a regular file `lease` in it with that name as its first line.
 
 ## Manual smoke tests
 
