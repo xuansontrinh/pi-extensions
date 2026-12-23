@@ -1,21 +1,23 @@
 import promises from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { sep } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 
 const EXCLUSIVE = 0x10000000;
 const DELETE_ON_CLOSE = 0x40;
 
 /**
  * Gives the open flags that only Windows knows their meaning elsewhere, for the tests that simulate Windows: an
- * exclusive file admits no second opening, what is open cannot be moved, nor can the directories above it, and a
- * directory opened for deletion goes when it is closed, if it is empty.
+ * exclusive file admits no second opening, what is open cannot be moved or removed, nor can the directories above it, and
+ * a directory opened for deletion goes when it is closed, if it is empty.
  */
 if (process.platform !== "win32") {
-  const { open, rename, rmdir } = promises;
+  const { open, rename, rm, rmdir } = promises;
   const held = new Set<string>();
   const refuse = () => {
     throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
   };
+  const isHeld = (path: string) => [...held].some((name) => `${name}${sep}`.startsWith(`${path}${sep}`));
 
   promises.open = async (path, flags, mode) => {
     const name = String(path);
@@ -43,8 +45,15 @@ if (process.platform !== "win32") {
     }
   };
   promises.rename = async (from, to) => {
-    if ([...held].some((name) => `${name}${sep}`.startsWith(`${String(from)}${sep}`))) refuse();
+    if (isHeld(String(from))) refuse();
     return rename(from, to);
+  };
+  promises.rm = async (path, options) => {
+    for (let retry = 1; isHeld(String(path)); retry++) {
+      if (retry > (options?.maxRetries ?? 0)) refuse();
+      await sleep(retry * (options?.retryDelay ?? 100));
+    }
+    return rm(path, options);
   };
   syncBuiltinESMExports();
 }

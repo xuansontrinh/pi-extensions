@@ -28,7 +28,8 @@ vi.mock("node:fs/promises", async (importOriginal) => {
         if (++removal.attempts <= removal.refusals)
           throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
         // Kept, because Node ends the process when it collects the directory handle of a forgotten removal.
-        if (removal.stalls) return new Promise<void>((resolve) => removal.stalled.push(resolve));
+        if (removal.stalls)
+          return new Promise<void>((resolve) => removal.stalled.push(() => resolve(actual.rm(path, options))));
       }
       return actual.rm(path, options);
     },
@@ -49,9 +50,13 @@ describe("resources of the simulated Windows launcher and job helper", { timeout
     host = createWindowsHost(mocks);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     host.restore();
     vi.unstubAllEnvs();
+    const stalled = removal.stalled.splice(0);
+    stalled.forEach((resume) => resume());
+    // A stalled removal holds the directory open, so the temp directory can go only once it has finished.
+    if (stalled.length > 0) await vi.waitFor(async () => expect(await readdir(area)).toEqual([]));
   });
 
   /** Starts a run whose helper exits once its input ends, once it is killed, or only when the test says so. */
