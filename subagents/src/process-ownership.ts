@@ -1,6 +1,8 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { readdir, readFile } from "node:fs/promises";
-import { win32 } from "node:path";
+import { existsSync } from "node:fs";
+import { readdir, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, win32 } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -12,6 +14,8 @@ const JOB_STARTUP_MS = 30_000;
 const JOB_REQUEST_MS = 5000;
 const JOB_CONFIRM_MS = 3000;
 const JOB_CONFIRM_POLL_MS = 20;
+/** How long the job helper may take to exit by itself once its input has ended. */
+const HELPER_EXIT_MS = 1500;
 /** Stops a listing or termination tool that stalls, so that it cannot outlive the run. */
 export const TOOL_TIMEOUT = { timeout: 5000, killSignal: "SIGKILL" } as const;
 /** `ps` derives start times from the boot time, which can shift by a second between listings. */
@@ -161,6 +165,11 @@ export interface Ownership {
   terminateJob(signal: AbortSignal): Promise<void>;
   /** Stops the periodic listing and releases the Windows job; `refresh` keeps working without them. */
   stop(): void;
+  /**
+   * Windows: waits for the stopped job helper to exit, killing it if it lingers, then removes the compiler directory.
+   * Call it once the launcher is done. Rejects when either is unconfirmed after `ms`, and then starts nothing more.
+   */
+  release(ms: number): Promise<void>;
 }
 
 const MEMBERS_CODE = `
@@ -280,13 +289,32 @@ const powershell = (script: string) => [
   Buffer.from(script, "utf16le").toString("base64"),
 ];
 
-const membersScript = (name: string, launcherPid: number) => `
+const compilerDir = (marker: string) => join(tmpdir(), `pi-compiler-${marker}`);
+
+/** PowerShell also ends a single-quoted string at a typographic quote. */
+const quoteLiteral = (value: string) => `'${value.replace(/['\u2018-\u201b]/g, "$&$&")}'`;
+
+/**
+ * Add-Type leaves a directory in the temp directory until PowerShell exits by itself, and more when it is killed. A
+ * directory of the run's own lets `release` remove that without touching anything else.
+ */
+const compile = (code: string, marker: string) => `
+  $temp = [Environment]::GetEnvironmentVariable('TEMP')
+  $tmp = [Environment]::GetEnvironmentVariable('TMP')
+  $compilerDir = ${quoteLiteral(compilerDir(marker))}
+  [void][IO.Directory]::CreateDirectory($compilerDir)
+  [Environment]::SetEnvironmentVariable('TEMP', $compilerDir)
+  [Environment]::SetEnvironmentVariable('TMP', $compilerDir)
+  Add-Type -TypeDefinition @'${code}
+'@
+  [Environment]::SetEnvironmentVariable('TEMP', $temp)
+  [Environment]::SetEnvironmentVariable('TMP', $tmp)`;
+
+const membersScript = (marker: string, launcherPid: number) => `
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-try {
-  Add-Type -TypeDefinition @'${MEMBERS_CODE}
-'@
-  $job = [PiJob]::Open('${name}', ${JOB_STARTUP_MS - JOB_REQUEST_MS}, ${launcherPid})
+try {${compile(MEMBERS_CODE, marker)}
+  $job = [PiJob]::Open('${jobName(marker)}', ${JOB_STARTUP_MS - JOB_REQUEST_MS}, ${launcherPid})
   [Console]::Out.WriteLine('ready')
   while ($null -ne ($request = [Console]::In.ReadLine())) {
     if ($request -ceq 'members') { [Console]::Out.WriteLine('pids ' + [PiJob]::Members($job)) }
@@ -299,17 +327,15 @@ try {
 }`;
 
 // Pi's events travel on the launcher's output, so a launch failure goes to stderr and nothing else is written.
-const launchScript = (name: string) => `
+const launchScript = (marker: string) => `
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-try {
-  Add-Type -TypeDefinition @'${LAUNCH_CODE}
-'@
+try {${compile(LAUNCH_CODE, marker)}
   $commandLine = [Environment]::GetEnvironmentVariable('${COMMAND_LINE_VARIABLE}')
   [Environment]::SetEnvironmentVariable('${COMMAND_LINE_VARIABLE}', $null)
   [Environment]::SetEnvironmentVariable('PSModulePath', [Environment]::GetEnvironmentVariable('${MODULE_PATH_VARIABLE}'))
   [Environment]::SetEnvironmentVariable('${MODULE_PATH_VARIABLE}', $null)
-  exit [PiLaunch]::Run('${name}', $commandLine)
+  exit [PiLaunch]::Run('${jobName(marker)}', $commandLine)
 } catch {
   $reason = $_.Exception
   if ($reason.InnerException) { $reason = $reason.InnerException }
@@ -341,7 +367,7 @@ export function ownedLaunch(command: string, args: string[], marker: string): La
   if (process.platform !== "win32") return { command, args, env };
   return {
     command: powershellPath(),
-    args: powershell(launchScript(jobName(marker))),
+    args: powershell(launchScript(marker)),
     launchFailureCode: LAUNCH_FAILED_EXIT_CODE,
     env: {
       ...env,
@@ -361,6 +387,8 @@ interface Job {
   /** Ends every process in the job. Rejects with the helper's diagnostic if it refuses. */
   terminate(signal: AbortSignal): Promise<void>;
   stop(): void;
+  /** Resolves once the stopped helper has exited, killing it if it lingers. Rejects if `signal` aborts first. */
+  exited(signal: AbortSignal): Promise<void>;
 }
 
 /**
@@ -369,11 +397,12 @@ interface Job {
  * so, then answers one line per request: `ready` once that is settled, then `pids ...` per `members` request (none
  * when there is no job) and `terminated` per `terminate` request. Any other request gets an `error` reply and no effect.
  */
-function trackJob(name: string, launcherPid: number): Job {
-  const helper = spawn(powershellPath(), powershell(membersScript(name, launcherPid)), {
+function trackJob(marker: string, launcherPid: number): Job {
+  const helper = spawn(powershellPath(), powershell(membersScript(marker, launcherPid)), {
     stdio: ["pipe", "pipe", "ignore"],
     windowsHide: true,
   });
+  const exit = new Promise<void>((resolve) => helper.once("exit", () => resolve()));
   const startedAt = Date.now();
   const waiting: { operation: string; resolve: (line: string) => void; reject: (error: Error) => void }[] = [];
   const nextLine = (operation: string) =>
@@ -441,7 +470,38 @@ function trackJob(name: string, launcherPid: number): Job {
       if (waiting.length > 0) helper.kill();
       settleAll(new Error("Windows job tracking stopped"));
     },
+    async exited(signal) {
+      // A helper that could not be started never reports an exit.
+      if (helper.pid === undefined) return;
+      const grace = within(signal, HELPER_EXIT_MS);
+      try {
+        await until(exit, grace.signal);
+      } catch {
+        helper.kill();
+        await until(exit, signal).catch(() => {
+          throw new Error("the Windows job helper did not exit");
+        });
+      } finally {
+        grace.release();
+      }
+    },
   };
+}
+
+/** Retries, since a compiler that outlived a killed PowerShell holds its files for a moment. */
+async function removeCompilerDir(dir: string, signal: AbortSignal): Promise<void> {
+  let refusal: Error | undefined;
+  try {
+    while (existsSync(dir)) {
+      await until(rm(dir, { recursive: true, force: true }), signal).catch(async (error: Error) => {
+        signal.throwIfAborted();
+        refusal = error;
+        await delay(POLL_MS, undefined, { signal });
+      });
+    }
+  } catch (error) {
+    throw new Error(`could not remove the compiler directory ${dir}: ${(refusal ?? (error as Error)).message}`);
+  }
 }
 
 /**
@@ -460,7 +520,7 @@ export function trackOwnership(child: ChildProcess, marker?: string): Ownership 
   const lifetime = new AbortController();
   const job =
     process.platform === "win32" && marker !== undefined && child.pid !== undefined && isRunning(child)
-      ? trackJob(jobName(marker), child.pid)
+      ? trackJob(marker, child.pid)
       : undefined;
 
   async function scan(cleanup: boolean, signal: AbortSignal): Promise<number[]> {
@@ -568,6 +628,16 @@ export function trackOwnership(child: ChildProcess, marker?: string): Ownership 
       lifetime.abort();
       clearTimeout(timer);
       job?.stop();
+    },
+    async release(ms) {
+      if (process.platform !== "win32" || marker === undefined) return;
+      const limit = within(NEVER_ABORTED, ms);
+      try {
+        await job?.exited(limit.signal);
+        await removeCompilerDir(compilerDir(marker), limit.signal);
+      } finally {
+        limit.release();
+      }
     },
   };
 }
