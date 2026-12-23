@@ -29,6 +29,7 @@ import {
   ungroupedTurns,
   type CallPlace,
 } from "./src/transcript.js";
+import { reclaimCompilerScratch } from "./src/windows-scratch.js";
 
 type SubagentTool = ReturnType<typeof createSubagentTool>;
 
@@ -61,6 +62,16 @@ function coverableRows(tui: TuiMainScreen): number {
   if (columns !== previousWidth || rows !== previousHeight) return rows;
   const viewportTop = Math.max(0, tui.render(columns).length - rows);
   return Math.max(1, rows - Math.max(0, previousViewportTop - viewportTop));
+}
+
+/** Outlives a replaced session, because the scratch belongs to none, so it takes what it needs from the context now. */
+async function recoverCompilerScratch({ hasUI, ui }: ExtensionContext): Promise<void> {
+  // An error message could name paths. What is left waits for the next start.
+  const { unverified } = await reclaimCompilerScratch().catch(() => ({ unverified: 0 }));
+  if (unverified === 0) return;
+  const message = `Subagents: ${unverified} leftover compiler folder(s) could not be verified or removed.`;
+  if (hasUI) ui.notify(message, "warning");
+  else console.error(message);
 }
 
 export default function subagentExtension(pi: ExtensionAPI): void {
@@ -242,7 +253,10 @@ export default function subagentExtension(pi: ExtensionAPI): void {
     shownSession = sessionManager;
     ungroupedTurns(sessionManager).forEach((group) => pi.appendEntry(GROUP_ENTRY, group));
   }
-  pi.on("session_start", (_event, ctx) => showSession(ctx));
+  pi.on("session_start", ({ reason }, ctx) => {
+    if (reason === "startup" && process.platform === "win32") void recoverCompilerScratch(ctx);
+    showSession(ctx);
+  });
   pi.on("session_tree", (_event, ctx) => showSession(ctx));
 
   pi.registerCommand("subagents", {

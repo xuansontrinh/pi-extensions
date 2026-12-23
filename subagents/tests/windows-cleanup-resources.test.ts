@@ -1,15 +1,18 @@
 import type { ChildProcess } from "node:child_process";
-import { mkdir, readdir } from "node:fs/promises";
+import { readdir } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ownedLaunch } from "../src/process-ownership.js";
-import { createWindowsHost, decodedScript, marker, type WindowsHost } from "./support/cleanup-harness.js";
+import { ownedLaunch, releaseLaunch } from "../src/process-ownership.js";
+import { runAgent } from "../src/runner.js";
+import { compilerScratchArea } from "../src/windows-scratch.js";
+import { createWindowsHost, decodedScript, type WindowsHost } from "./support/cleanup-harness.js";
 import { agentEnd, assistantEnd, jsonl, sessionHeader, settled } from "./support/pi-events.js";
+import { runOptions } from "./support/run-agent.js";
 import { makeTempDir, writeFileIn } from "./support/temp-dir.js";
 
 const mocks = vi.hoisted(() => ({ execFile: vi.fn(), spawn: vi.fn() }));
-const removal = vi.hoisted(() => ({ refusals: 0, attempts: 0 }));
+const removal = vi.hoisted(() => ({ refusals: 0, attempts: 0, stalls: false }));
 
 vi.mock("node:child_process", async (importOriginal) => ({
   ...(await importOriginal<typeof import("node:child_process")>()),
@@ -21,23 +24,27 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   return {
     ...actual,
     rm: async (path: string, options: object) => {
-      if (basename(path).startsWith("pi-compiler-") && ++removal.attempts <= removal.refusals)
-        throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+      if (basename(dirname(path)) === "pi-subagents-compiler") {
+        if (++removal.attempts <= removal.refusals)
+          throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+        if (removal.stalls) return new Promise(() => {});
+      }
       return actual.rm(path, options);
     },
   };
 });
 
+const marker = "0b7c";
 const compilerDirIn = (args: string[]) => /\$compilerDir = '(.+)'/.exec(decodedScript(args))?.[1];
 
 describe("resources of the simulated Windows launcher and job helper", { timeout: 15_000 }, () => {
   let host: WindowsHost;
-  let tmp: string;
+  let area: string;
 
   beforeEach(async () => {
-    tmp = await makeTempDir();
-    for (const variable of ["TMPDIR", "TEMP", "TMP"]) vi.stubEnv(variable, tmp);
-    Object.assign(removal, { refusals: 0, attempts: 0 });
+    vi.stubEnv("LOCALAPPDATA", await makeTempDir());
+    area = compilerScratchArea();
+    Object.assign(removal, { refusals: 0, attempts: 0, stalls: false });
     host = createWindowsHost(mocks);
   });
 
@@ -108,9 +115,33 @@ describe("resources of the simulated Windows launcher and job helper", { timeout
     expect(result.error).toMatch(/job helper did not exit/);
   });
 
-  it("keeps a complete reply when the job helper never exits", async () => {
-    expect(await startRun("nothing").finish("completed")).toMatchObject({ status: "completed", output: "The answer" });
-  });
+  const unconfirmed = {
+    "the job helper never exits": () => startRun("nothing"),
+    "the compiler directory cannot be removed": () => {
+      removal.refusals = Number.POSITIVE_INFINITY;
+      return startRun("end");
+    },
+    "the removal of the compiler directory stalls": () => {
+      removal.stalls = true;
+      return startRun("end");
+    },
+  };
+
+  it.each(Object.keys(unconfirmed) as (keyof typeof unconfirmed)[])(
+    "returns a completed run as failed, with its whole reply and usage, when %s",
+    async (reason) => {
+      const result = await unconfirmed[reason]().finish("completed");
+
+      expect(result).toMatchObject({
+        status: "failed",
+        partialOutput: "The answer",
+        usage: { input: 10, output: 5, turns: 1 },
+      });
+      expect(result.output).toBeUndefined();
+      expect(result.error).toMatch(/clean up after the Windows launcher/);
+      expect(result.error).not.toMatch(/instructions|may still be running/);
+    },
+  );
 
   it.each(["completed", "cancelled"])(
     "removes the one compiler directory of a %s run, although it is busy at first, and nothing else",
@@ -118,22 +149,20 @@ describe("resources of the simulated Windows launcher and job helper", { timeout
       const run = startRun("end");
       const [launcherDir, helperDir] = run.compilerDirs;
       expect(helperDir).toBe(launcherDir);
-      expect(dirname(launcherDir!)).toBe(tmp);
+      expect(dirname(launcherDir!)).toBe(area);
       await writeFileIn(launcherDir!, "abc/abc.dll", "");
-      await mkdir(join(tmp, "pi-compiler-other"));
+      await writeFileIn(area, "other/abc.dll", "");
       removal.refusals = 1;
 
       expect(await run.finish(outcome)).toMatchObject({ status: outcome });
-      expect(await readdir(tmp)).toEqual(["pi-compiler-other"]);
+      expect(await readdir(area)).toEqual(["other"]);
     },
   );
 
   it("reports a compiler directory it cannot remove, but not as instructions, and stops trying once it returns", async () => {
-    const run = startRun("end");
-    await mkdir(run.compilerDirs[0]!);
     removal.refusals = Number.POSITIVE_INFINITY;
 
-    const result = await run.finish("cancelled");
+    const result = await startRun("end").finish("cancelled");
     const { attempts } = removal;
     await sleep(500);
 
@@ -143,13 +172,52 @@ describe("resources of the simulated Windows launcher and job helper", { timeout
     expect(removal.attempts).toBe(attempts);
   });
 
-  it("compiles in the run's directory and restores the temp variables before it starts the command", () => {
+  it("starts no removal when no time is left, and says so", async () => {
+    await expect(releaseLaunch(ownedLaunch("pi", [], marker), undefined, 0)).rejects.toThrow(
+      /could not remove the compiler directory/,
+    );
+    await sleep(50);
+
+    expect(removal.attempts).toBe(0);
+    expect(await readdir(area)).toEqual([marker, `${marker}.lease`]);
+  });
+
+  it("starts no retry at the deadline, even if its timer is late", async () => {
+    removal.refusals = Number.POSITIVE_INFINITY;
+    const launch = ownedLaunch("pi", [], marker);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const released = releaseLaunch(launch, undefined, 5000);
+    const outcome = expect(released).rejects.toThrow(/EBUSY/);
+    await vi.waitFor(() => expect(removal.attempts).toBe(1));
+    vi.setSystemTime(Date.now() + 5000);
+
+    await outcome;
+
+    expect(removal.attempts).toBe(1);
+  });
+
+  it("removes the compiler directory of a launcher that cannot be spawned", async () => {
+    mocks.spawn.mockImplementation(() => {
+      throw new Error("spawn ENAMETOOLONG");
+    });
+
+    const result = await runAgent(runOptions({ dir: await makeTempDir(), pi: { command: "pi", args: [] } }));
+
+    expect(result).toMatchObject({ status: "failed", error: "Failed to launch pi: spawn ENAMETOOLONG" });
+    expect(await readdir(area)).toEqual([]);
+  });
+
+  it("compiles in the run's directory under a lease, and restores the temp variables before it starts the command", () => {
     const script = decodedScript(ownedLaunch("pi", [], marker).args);
     const steps = [
+      "$lease = [IO.File]::Open($leaseFile, 'Open', 'Read', 'ReadWrite')",
+      "throw 'the compiler directory was retired'",
       "$temp = [Environment]::GetEnvironmentVariable('TEMP')",
       "SetEnvironmentVariable('TEMP', $compilerDir)",
       "SetEnvironmentVariable('TMP', $compilerDir)",
+      "$compilerLease = [IO.File]::Open($leaseFile, 'Open', 'Read', 'ReadWrite, Inheritable')",
       "Add-Type",
+      "$compilerLease.Dispose()",
       "SetEnvironmentVariable('TEMP', $temp)",
       "SetEnvironmentVariable('TMP', $tmp)",
       "[PiLaunch]::Run(",
@@ -159,11 +227,11 @@ describe("resources of the simulated Windows launcher and job helper", { timeout
     expect(steps).toEqual(steps.toSorted((a, b) => a - b));
   });
 
-  it("quotes a temp directory whose name holds quotes", () => {
-    for (const variable of ["TMPDIR", "TEMP", "TMP"]) vi.stubEnv(variable, join(tmp, "O'Brien\u2019s"));
+  it("quotes a directory whose name holds quotes", async () => {
+    vi.stubEnv("LOCALAPPDATA", join(await makeTempDir(), "O'Brien\u2019s"));
 
     expect(compilerDirIn(ownedLaunch("pi", [], marker).args)).toBe(
-      join(tmp, "O''Brien\u2019\u2019s", `pi-compiler-${marker}`),
+      join(compilerScratchArea(), marker).replace("O'Brien\u2019s", "O''Brien\u2019\u2019s"),
     );
   });
 });

@@ -96,6 +96,12 @@ truncated: the parent gets an error naming the limit and the complete results st
 ordinary descendant commands, and queued tasks never start. If the extension cannot confirm that commands stopped, the
 task is `failed` and says they may still be running.
 
+**Windows compiler files.** On Windows, each run compiles a small launcher in a directory of its own under
+`%LOCALAPPDATA%\pi-subagents-compiler` and removes it at the end. If that cannot be confirmed, the task is `failed`, even
+after a complete reply, which it then keeps as partial output. If Pi was killed, the next start of Pi removes what is
+left, in the background and for eight seconds at most. It leaves alone what a run still uses and what it cannot
+identify, and shows one count of the folders and links that it could not verify or remove.
+
 ## Configure limits
 
 Create `subagents.json` in the Pi agent directory (`~/.pi/agent/` by default). Both settings are positive integers and
@@ -179,7 +185,8 @@ terminal the tool works and `/subagents` does nothing.
 - **`unsupported tool`**: `tools` names something other than the built-in tools listed above.
 - **`subagents.json` errors**: see [Configure limits](#configure-limits) for the values it accepts.
 - **A size-limit error**: ask the agent for a shorter reply, or split the batch.
-- **A task `failed` with a cleanup warning**: stop any commands the agent started yourself.
+- **A task `failed` with a cleanup warning**: if it says that commands may still be running, stop them yourself.
+- **`leftover compiler folder(s)` at startup**: with no Pi running, delete `%LOCALAPPDATA%\pi-subagents-compiler`.
 
 ## Manual smoke tests
 

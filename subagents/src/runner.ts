@@ -7,7 +7,16 @@ import { basename, join } from "node:path";
 import type { Readable } from "node:stream";
 import { createEventParser } from "./events.js";
 import { createExecutionState } from "./execution-state.js";
-import { BUDGET_MS, isRunning, ownedLaunch, trackOwnership, until, type Ownership } from "./process-ownership.js";
+import {
+  BUDGET_MS,
+  isRunning,
+  ownedLaunch,
+  releaseLaunch,
+  trackOwnership,
+  until,
+  type Launch,
+  type Ownership,
+} from "./process-ownership.js";
 import { terminateProcessTree } from "./process-tree.js";
 import type { ResolvedTask } from "./resolve.js";
 import type { AgentDefinition, Progress, Usage } from "./types.js";
@@ -93,6 +102,7 @@ interface Resources {
   /** When the signal aborted, in any stage of the run; removing `promptDir` shares its deadline. */
   cancelledAt?: number;
   abandoned?: boolean;
+  launch?: Launch;
   owned?: Ownership;
 }
 
@@ -158,10 +168,11 @@ export async function runAgent(options: RunOptions): Promise<RunResult> {
   } finally {
     [removalFailure, releaseFailure] = await Promise.all([
       removeInstructions(resources, signal),
-      resources.owned?.release(Math.min(RELEASE_MS, remainingMs(resources))).then(
-        () => undefined,
-        (error: Error) => error,
-      ),
+      resources.launch &&
+        releaseLaunch(resources.launch, resources.owned, Math.min(RELEASE_MS, remainingMs(resources))).then(
+          () => undefined,
+          (error: Error) => error,
+        ),
     ]);
     signal?.removeEventListener("abort", markCancelled);
   }
@@ -171,8 +182,7 @@ export async function runAgent(options: RunOptions): Promise<RunResult> {
       `Failed to remove the private directory; temporary instructions may remain on disk: ${removalFailure.message}`,
     );
   }
-  // A complete reply stays valid: what is left is no command of pi's and holds nothing private.
-  if (releaseFailure && result.status !== "completed") {
+  if (releaseFailure) {
     result = withCleanupFailure(result, `Failed to clean up after the Windows launcher: ${releaseFailure.message}`);
   }
   return result;
@@ -225,7 +235,11 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
     const marker = randomUUID();
     let child: ChildProcessByStdio<null, Readable, Readable>;
     try {
-      const launch = ownedLaunch(pi.command, [...pi.args, ...piArguments(options, promptFile)], marker);
+      const launch = (resources.launch = ownedLaunch(
+        pi.command,
+        [...pi.args, ...piArguments(options, promptFile)],
+        marker,
+      ));
       launchFailureCode = launch.launchFailureCode;
       child = spawn(launch.command, launch.args, {
         cwd,

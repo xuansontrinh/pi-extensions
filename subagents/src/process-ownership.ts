@@ -1,11 +1,11 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
-import { readdir, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, win32 } from "node:path";
+import { closeSync } from "node:fs";
+import { readdir, readFile } from "node:fs/promises";
+import { win32 } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import { claimScratch, leaseOf, removeScratch, scratchDirectory, type Scratch } from "./windows-scratch-lease.js";
 
 /** The one deadline of a cancellation: every inspection, termination, confirmation and channel release uses what remains of it. */
 export const BUDGET_MS = 8000;
@@ -44,9 +44,9 @@ const NEVER_ABORTED = new AbortController().signal;
 
 /** Settles with the operation, or rejects once the signal aborts, so an operation that never answers holds no caller. */
 export function until<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) return Promise.reject(signal.reason);
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => reject(signal.reason);
+    if (signal.aborted) onAbort();
     signal.addEventListener("abort", onAbort, { once: true });
     operation.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
   });
@@ -166,10 +166,10 @@ export interface Ownership {
   /** Stops the periodic listing and releases the Windows job; `refresh` keeps working without them. */
   stop(): void;
   /**
-   * Windows: waits for the stopped job helper to exit, killing it if it lingers, then removes the compiler directory.
-   * Call it once the launcher is done. Rejects when either is unconfirmed after `ms`, and then starts nothing more.
+   * Windows: resolves once the stopped job helper has exited, killing it if it lingers. Rejects if `signal` aborts
+   * first. Resolves at once without a job.
    */
-  release(ms: number): Promise<void>;
+  helperExited(signal: AbortSignal): Promise<void>;
 }
 
 const MEMBERS_CODE = `
@@ -289,26 +289,32 @@ const powershell = (script: string) => [
   Buffer.from(script, "utf16le").toString("base64"),
 ];
 
-const compilerDir = (marker: string) => join(tmpdir(), `pi-compiler-${marker}`);
-
 /** PowerShell also ends a single-quoted string at a typographic quote. */
 const quoteLiteral = (value: string) => `'${value.replace(/['\u2018-\u201b]/g, "$&$&")}'`;
 
 /**
- * Add-Type leaves a directory in the temp directory until PowerShell exits by itself, and more when it is killed. A
- * directory of the run's own lets `release` remove that without touching anything else.
+ * Add-Type leaves a directory in the temp directory until PowerShell exits by itself, and more when it is killed, so it
+ * gets the run's own. The compiler inherits a lease of its own, since it can outlive a killed PowerShell. Pi must not
+ * inherit one.
  */
-const compile = (code: string, marker: string) => `
+const compile = (code: string, marker: string) => {
+  const directory = scratchDirectory(marker);
+  return `
+  $compilerDir = ${quoteLiteral(directory)}
+  $leaseFile = ${quoteLiteral(leaseOf(directory))}
+  $lease = [IO.File]::Open($leaseFile, 'Open', 'Read', 'ReadWrite')
+  if ((New-Object IO.StreamReader($lease)).ReadToEnd().Trim() -cne '${marker}') { throw 'the compiler directory was retired' }
   $temp = [Environment]::GetEnvironmentVariable('TEMP')
   $tmp = [Environment]::GetEnvironmentVariable('TMP')
-  $compilerDir = ${quoteLiteral(compilerDir(marker))}
-  [void][IO.Directory]::CreateDirectory($compilerDir)
   [Environment]::SetEnvironmentVariable('TEMP', $compilerDir)
   [Environment]::SetEnvironmentVariable('TMP', $compilerDir)
+  $compilerLease = [IO.File]::Open($leaseFile, 'Open', 'Read', 'ReadWrite, Inheritable')
   Add-Type -TypeDefinition @'${code}
 '@
+  $compilerLease.Dispose()
   [Environment]::SetEnvironmentVariable('TEMP', $temp)
   [Environment]::SetEnvironmentVariable('TMP', $tmp)`;
+};
 
 const membersScript = (marker: string, launcherPid: number) => `
 $ErrorActionPreference = 'Stop'
@@ -356,6 +362,8 @@ export interface Launch {
   env: Record<string, string>;
   /** The exit code with which the launcher reports that it could not start the command. Only a launcher has one. */
   launchFailureCode?: number;
+  /** Windows: where the launcher and the job helper compile. `releaseLaunch` removes it. */
+  scratch?: Scratch;
 }
 
 /**
@@ -369,6 +377,7 @@ export function ownedLaunch(command: string, args: string[], marker: string): La
     command: powershellPath(),
     args: powershell(launchScript(marker)),
     launchFailureCode: LAUNCH_FAILED_EXIT_CODE,
+    scratch: claimScratch(marker),
     env: {
       ...env,
       [COMMAND_LINE_VARIABLE]: [command, ...args].map(quoteArgument).join(" "),
@@ -486,22 +495,6 @@ function trackJob(marker: string, launcherPid: number): Job {
       }
     },
   };
-}
-
-/** Retries, since a compiler that outlived a killed PowerShell holds its files for a moment. */
-async function removeCompilerDir(dir: string, signal: AbortSignal): Promise<void> {
-  let refusal: Error | undefined;
-  try {
-    while (existsSync(dir)) {
-      await until(rm(dir, { recursive: true, force: true }), signal).catch(async (error: Error) => {
-        signal.throwIfAborted();
-        refusal = error;
-        await delay(POLL_MS, undefined, { signal });
-      });
-    }
-  } catch (error) {
-    throw new Error(`could not remove the compiler directory ${dir}: ${(refusal ?? (error as Error)).message}`);
-  }
 }
 
 /**
@@ -629,15 +622,43 @@ export function trackOwnership(child: ChildProcess, marker?: string): Ownership 
       clearTimeout(timer);
       job?.stop();
     },
-    async release(ms) {
-      if (process.platform !== "win32" || marker === undefined) return;
-      const limit = within(NEVER_ABORTED, ms);
-      try {
-        await job?.exited(limit.signal);
-        await removeCompilerDir(compilerDir(marker), limit.signal);
-      } finally {
-        limit.release();
-      }
+    async helperExited(signal) {
+      await job?.exited(signal);
     },
   };
+}
+
+/**
+ * Windows: waits for the stopped job helper to exit, then removes the run's compiler files. Call it once the launcher is
+ * done. Rejects when either is unconfirmed after `ms`, and then starts nothing more; a later recovery finds the rest.
+ */
+export async function releaseLaunch({ scratch }: Launch, owned: Ownership | undefined, ms: number): Promise<void> {
+  if (!scratch) return;
+  const deadline = Date.now() + ms;
+  const { signal, release } = within(NEVER_ABORTED, ms);
+  let refusal: Error | undefined;
+  // The timer behind the signal can be late.
+  const mayStart = () => {
+    signal.throwIfAborted();
+    if (Date.now() >= deadline) throw new Error("no time was left");
+  };
+  try {
+    await owned?.helperExited(signal);
+    for (;;) {
+      try {
+        return await until(removeScratch(scratch.directory, mayStart), signal);
+      } catch (error) {
+        if (signal.aborted || Date.now() >= deadline) {
+          const reason = (refusal ?? (error as Error)).message;
+          throw new Error(`could not remove the compiler directory ${scratch.directory}: ${reason}`);
+        }
+        // A compiler that outlived a killed PowerShell holds its files for a moment.
+        refusal = error as Error;
+        await delay(POLL_MS, undefined, { signal }).catch(() => {});
+      }
+    }
+  } finally {
+    release();
+    closeSync(scratch.lease);
+  }
 }
