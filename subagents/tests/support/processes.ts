@@ -33,11 +33,15 @@ export async function expectGone(pid: number): Promise<void> {
 }
 
 // Stops leftovers when an assertion fails before the code under test cleaned up.
-export function killRecordedProcessesOnFinish(dir: string): void {
+export function killRecordedProcessesOnFinish(
+  dir: string,
+  pidFiles = ["leaf.pid", "shell.pid", "pi.pid"],
+  kill: typeof process.kill = (...args) => process.kill(...args),
+): void {
   onTestFinished(() => {
-    for (const name of ["leaf.pid", "shell.pid", "pi.pid"]) {
+    for (const name of pidFiles) {
       try {
-        process.kill(Number.parseInt(readFileSync(join(dir, name), "utf8"), 10), "SIGKILL");
+        kill(Number.parseInt(readFileSync(join(dir, name), "utf8"), 10), "SIGKILL");
       } catch {
         // The pid file was never written or the process already exited.
       }

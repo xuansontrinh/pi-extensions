@@ -27,6 +27,18 @@ describe("Pi-native agent definitions", () => {
     expect(agents[0]).toMatchObject({ name: "a", description: "d" });
     expect(agents[0]?.instructions.trim()).toBe("Body.");
   });
+
+  it.each([
+    ["empty", '""'],
+    ["whitespace-only", '" \\t "'],
+  ])("skips a definition with an %s model, which would let Pi choose another one", async (_what, model) => {
+    const { agents, diagnostics } = await discover(definition.replace("thinkingLevel: max", `model: ${model}`));
+
+    expect(agents).toEqual([]);
+    expect(diagnostics).toEqual([
+      { filePath: expect.stringMatching(/a\.md$/), message: "model must be a non-empty string." },
+    ]);
+  });
 });
 
 describe("resolveTask with Pi-native settings", () => {

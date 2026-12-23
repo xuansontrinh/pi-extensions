@@ -120,6 +120,10 @@ export const savedResults = (turn: Turn): CallResult[] =>
     });
   });
 
+/** The results of the subagent calls of the parent's latest reply, in the order of the calls. */
+export const latestResults = (session: Session): CallResult[] =>
+  turnsOf(session.getBranch()).slice(-1).flatMap(savedResults);
+
 export function sharesIdWithOtherTool({ calls }: Turn): boolean {
   const otherIds = calls.flatMap(({ id, name }) => (name === SUBAGENT_TOOL.name ? [] : [id]));
   return calls.some(({ id, name }) => name === SUBAGENT_TOOL.name && otherIds.includes(id));

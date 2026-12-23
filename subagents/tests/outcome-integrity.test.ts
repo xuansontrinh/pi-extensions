@@ -1,9 +1,10 @@
 import { readFile, writeFile } from "node:fs/promises";
 import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
-import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { RunResult } from "../src/runner.js";
 import { completed, failed } from "./support/delegation.js";
 import {
+  changeDetails,
   expectOneGroup,
   openSavedPi,
   overlappingCalls,
@@ -13,13 +14,21 @@ import {
   shownGroups,
   tasks,
   type Pi,
+  type ResultHook,
 } from "./support/display.js";
+import {
+  inEachLayout,
+  inEveryView,
+  interceptExit,
+  noticesIn,
+  statusesIn,
+  statusIn,
+  type Session,
+} from "./support/outcomes.js";
 
 vi.mock("../src/runner.js");
 
-type Session = Awaited<ReturnType<typeof openSavedPi>>;
 type Calls = Parameters<Pi["delegate"]>[0];
-type Hook = Parameters<typeof rewriteResults>[0];
 
 const using = (input: number, cost: number, result: RunResult): RunResult => ({
   ...result,
@@ -51,9 +60,6 @@ async function finishedSession(calls: Calls, started: number, extensions: Extens
   return session;
 }
 
-const SHOWN_AS = { completed: /completed|✓/, failed: /failed|✗/, cancelled: /cancelled|⊘/ };
-const statusIn = (rows: string) => Object.entries(SHOWN_AS).find(([, shown]) => shown.test(rows))?.[0];
-
 function expectOwnOutcomes(group: string, count: number) {
   for (const [index, task] of tasks.slice(0, count).entries()) {
     const rows = rowsOf(task, group);
@@ -65,40 +71,19 @@ function expectOwnOutcomes(group: string, count: number) {
 }
 
 describe("a result whose details another extension", { timeout: 30_000 }, () => {
-  const changeDetails =
-    (hook: Hook, change: (details: any) => any): ExtensionFactory =>
-    (pi) => {
-      if (hook === "tool_result") pi.on(hook, ({ details }) => ({ details: change(details) }));
-      else {
-        pi.on(hook, ({ message }) =>
-          message.role === "toolResult" ? { message: { ...message, details: change(message.details) } } : undefined,
-        );
-      }
-    };
-
-  const copyFirstDetails = (hook: Hook) => {
+  const copyFirstDetails = (hook: ResultHook) => {
     let first: unknown;
     return changeDetails(hook, (details) => (first ??= details));
   };
 
   // The shape of the details is internal, so this finds the usage objects wherever they are.
-  const changeUsageInPlace = (hook: Hook, changes: object) =>
+  const changeUsageInPlace = (hook: ResultHook, changes: object) =>
     changeDetails(hook, (details) => {
       JSON.stringify(details, (key, value) => (key === "usage" ? Object.assign(value, changes) : value));
       return details;
     });
 
-  async function inEveryView({ pi, resume }: Session, check: (shown: Pi) => Promise<void>) {
-    for (const open of [async () => pi, resume]) {
-      const shown = await open();
-      for (const change of [shown.toggleExpansion, shown.replaceRows]) {
-        await change();
-        await check(shown);
-      }
-    }
-  }
-
-  describe.each<Hook>(["tool_result", "message_end"])("in %s", (hook) => {
+  describe.each<ResultHook>(["tool_result", "message_end"])("in %s", (hook) => {
     it.each<[string, Calls, number]>([
       ["single calls", overlappingCalls, 3],
       ["batches", twoBatches, 4],
@@ -191,18 +176,16 @@ describe("saved outcome records", { timeout: 30_000 }, () => {
     return resume();
   }
 
-  const UNAVAILABLE = /individual\s+(task\s+)?status(es)?\s+((is|are)\s+)?(unavailable|not\s+available)/i;
-
   function expectNoStatuses(group: string) {
-    expect(group).toMatch(UNAVAILABLE);
+    expect(noticesIn(group)).toHaveLength(1);
     expect(statusIn(group)).toBeUndefined();
   }
 
   /** A record can stay verifiable in spite of its damage, so a true status is as good as the notice. */
   function expectNoFalseStatus(group: string) {
-    const statuses = overlappingCalls.map(({ task }) => statusIn(rowsOf(task, group)));
+    const statuses = statusesIn(group);
     statuses.forEach((status, index) => expect([STATUSES[index], undefined]).toContain(status));
-    if (statuses.includes(undefined)) expect(group).toMatch(UNAVAILABLE);
+    if (statuses.includes(undefined)) expect(noticesIn(group)).toHaveLength(1);
   }
 
   const replaced = [rewriteResults("message_end", () => REPLACEMENT)];
@@ -212,10 +195,7 @@ describe("saved outcome records", { timeout: 30_000 }, () => {
     async (_name, damage) => {
       const resumed = await resumeWithFirstTurnDamaged(await finishedSession(batch, 3, replaced), damage);
 
-      for (const change of [resumed.settle, resumed.toggleExpansion, resumed.replaceRows]) {
-        await change();
-        expectNoStatuses(await expectOneGroup(resumed, [REPLACEMENT], KNOWN));
-      }
+      await inEachLayout(resumed, async () => expectNoStatuses(await expectOneGroup(resumed, [REPLACEMENT], KNOWN)));
     },
   );
 
@@ -234,9 +214,7 @@ describe("saved outcome records", { timeout: 30_000 }, () => {
   });
 
   it.each(unusable)("that %s while Pi is open do not break the results on screen", async (_name, damage) => {
-    // Pi exits when a render throws, which would take the other tests down with it.
-    const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never);
-    onTestFinished(() => exit.mockRestore());
+    const exit = interceptExit();
     const { pi, sessionManager } = await finishedSession(batch, 3, replaced);
     for (const entry of sessionManager.getEntries()) {
       if (entry.type === "custom" && isRecord(entry)) [entry.data] = damage(entry.data);
@@ -260,6 +238,6 @@ describe("saved outcome records", { timeout: 30_000 }, () => {
     const [damaged = "", intact = ""] = await shownGroups(resumed);
     expectNoStatuses(damaged);
     expect(statusIn(rowsOf("Review docs", intact))).toBe("completed");
-    expect(intact).not.toMatch(UNAVAILABLE);
+    expect(noticesIn(intact)).toEqual([]);
   });
 });

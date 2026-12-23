@@ -1,4 +1,5 @@
 import { StringDecoder } from "node:string_decoder";
+import { THINKING_LEVELS, type ThinkingLevel } from "./types.js";
 
 export interface MessageUsage {
   input: number;
@@ -19,6 +20,7 @@ export type SubagentEvent =
       /** Set when the message declares a tool call, so it is not a final answer. */
       requestsTool?: true;
       model?: string;
+      thinkingLevel?: ThinkingLevel;
       stopReason?: string;
       errorMessage?: string;
       usage: MessageUsage;
@@ -141,6 +143,7 @@ function assistantMessage(message: Json, line: string): SubagentEvent {
     text,
     ...(requestsTool && { requestsTool }),
     ...(typeof message.model === "string" && { model: message.model }),
+    ...(THINKING_LEVELS.includes(message.thinkingLevel) && { thinkingLevel: message.thinkingLevel }),
     ...(message.stopReason !== undefined && { stopReason: message.stopReason }),
     ...(message.errorMessage !== undefined && { errorMessage: message.errorMessage }),
     usage,

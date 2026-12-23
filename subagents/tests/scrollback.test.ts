@@ -39,7 +39,6 @@ async function finishOutOfOrder(pi: Pi) {
   await pi.parentReplied();
 }
 
-/** A small screen can cut the previews short, so the results are read while expanded. */
 async function expectGroupedAnswers(pi: Pi) {
   await onlyGroup(pi);
   await pi.toggleExpansion();

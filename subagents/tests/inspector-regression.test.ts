@@ -201,12 +201,12 @@ describe("tasks dropped from the session history", () => {
     return { board, screen, press };
   };
 
-  it("leave the open view, which moves on to the oldest one that is kept", () => {
+  it("leave the open view, which moves on to the oldest one that is kept, whose number stays the same", () => {
     const { screen, press } = follow(130);
 
     press(KEYS.up, 100);
 
-    expect(screen(80)[0]).toMatch(/^Task 1\/100 /);
+    expect(screen(80)[0]).toBe("Task 1/100 · scout · completed #run-31");
     expect(screen(80)).toContain("notes 31");
   });
 
@@ -326,7 +326,7 @@ describe("full layout in a narrow terminal", () => {
 
     const title = view.screen(64)[0];
 
-    expect(title).toMatch(/^Task 1\/1 · reviewer-.*\.\.\. · failed$/);
+    expect(title).toMatch(/^Task 1\/1 · reviewer-.*\.\.\. · failed #task-1$/);
     expect(title).toHaveLength(64);
     expect(readable(view, 64).replaceAll(" ", "")).toContain(agent);
   });
@@ -393,7 +393,7 @@ describe("compact layout", () => {
 
     const rows = screen(40);
     expect(rows).toHaveLength(height);
-    expect(rows[0]).toMatch(/^Task 1\/1 · scout · running · Review/);
+    expect(rows[0]).toBe("Task 1/1 · scout · running #task-1 · ...");
     expect(rows.at(-1)).toBe("←→ task · ↑↓ PgUp/PgDn scroll · Esc back");
     const end = shown(40);
     expect(end).toHaveLength(height - 2);
@@ -415,27 +415,28 @@ describe("compact layout", () => {
     height = 26;
 
     const rows = screen(100);
-    expect(rows.slice(0, 3)).toEqual(["Task 1/1 · scout · running", "Review the diff", "─".repeat(100)]);
+    expect(rows.slice(0, 3)).toEqual(["Task 1/1 · scout · running #task-1", "Review the diff", "─".repeat(100)]);
     expect(rows.at(-1)).toMatch(/switch task · .* scroll · .* page · /);
     expect(shown(100)[0]).toBe(top);
   });
 
-  it("keeps the status in sight next to a long agent name", () => {
+  it("keeps the status and the number in sight next to a long agent name", () => {
     const { inspector, screen } = reading("", 6);
 
     inspector.update(taskView({ agent: "reviewer-".repeat(7), status: "cancelled" }));
 
-    expect(screen(40)[0]).toMatch(/^Task 1\/1 · revi.*\.\.\. · cancelled · \.\.\.$/);
+    expect(screen(40)[0]).toBe("Task 1/1 · rev... · cancelled #task-1...");
   });
 
   it.each(["Review auth", "Review asia"])("scrolls up to the whole task %s and its running tool", (task) => {
     const { inspector, screen, press } = reading("", 6);
     const tools = [{ name: "grep", state: "running" as const }];
+    inspector.remove("task-1");
     ["Review docs", task, "Review code"].forEach((name, index) =>
-      inspector.update(taskView({ id: `task-${index + 1}`, task: name, tools, output: lines(1, 20) })),
+      inspector.update(taskView({ id: `${index + 1}`, task: name, tools, output: lines(1, 20) })),
     );
     press(KEYS.right);
-    expect(screen(40)[0]).toBe("Task 2/3 · scout · running · Review a...");
+    expect(screen(40)[0]).toBe("Task 2/3 · scout · running #2 · Revie...");
 
     press(KEYS.pageUp, 20);
 

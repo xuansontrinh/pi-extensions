@@ -46,7 +46,7 @@ const textsOf = (content: CallResult["content"]) =>
 const textOf = (content: CallResult["content"]) => textsOf(content).join("\n");
 
 const withoutReply = (
-  { agent, task, model, thinkingLevel, usage, status, startedAt, endedAt }: TaskResult,
+  { agent, task, model, thinkingLevel, reportedThinkingLevel, usage, status, startedAt, endedAt }: TaskResult,
   position: number,
 ) =>
   ({
@@ -54,6 +54,7 @@ const withoutReply = (
     task,
     model,
     thinkingLevel,
+    reportedThinkingLevel,
     usage: Object.fromEntries(USAGE_FIELDS.map((field) => [field, usage[field]])),
     output: "",
     status,
@@ -96,7 +97,7 @@ const isTask = (task: unknown): task is TaskResult =>
   isRecord(task) &&
   [task.agent, task.task].every((text) => typeof text === "string") &&
   isOptionalString(task.model) &&
-  [undefined, ...THINKING_LEVELS].includes(task.thinkingLevel) &&
+  [task.thinkingLevel, task.reportedThinkingLevel].every((level) => [undefined, ...THINKING_LEVELS].includes(level)) &&
   [task.startedAt, task.endedAt].every(isCount) &&
   FINAL_STATUSES.includes(task.status) &&
   isRecord(task.usage) &&
@@ -187,12 +188,26 @@ function isAsRequested({ mode, tasks }: CallDetails, args: Record<string, unknow
   );
 }
 
+/** Another extension can put a property that throws in the place of a text. That tells as little as a missing one. */
+function textIn(task: unknown, field: keyof Reply): string | undefined {
+  try {
+    const text = isRecord(task) ? task[field] : undefined;
+    return typeof text === "string" ? text : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * The replies and errors that the details of a result hold, if these are still the original ones. An error that another
  * extension added is not, so the digest is compared without those that the task may not have had.
  */
 function originalReplies(details: unknown, { tasks, digest }: CallDetails): Reply[] | undefined {
-  const saved = inOriginalOrder(tasksIn(details), tasks.length).map((task) => (isRecord(task) ? task : {}));
+  const saved = inOriginalOrder(tasksIn(details), tasks.length).map((task) => ({
+    status: isRecord(task) ? task.status : undefined,
+    output: textIn(task, "output") ?? "",
+    error: textIn(task, "error"),
+  }));
   const mayHaveError: ((position: number) => boolean)[] = [
     (position) => saved[position]!.status === "failed",
     (position) => tasks[position]!.status === "failed",
@@ -202,8 +217,8 @@ function originalReplies(details: unknown, { tasks, digest }: CallDetails): Repl
   return mayHaveError
     .map((hasError) =>
       saved.map(({ output, error }, position) => ({
-        output: typeof output === "string" ? output : "",
-        ...(typeof error === "string" && hasError(position) && { error }),
+        output,
+        ...(error !== undefined && hasError(position) && { error }),
       })),
     )
     .find((replies) => repliesDigest(replies) === digest.replies);

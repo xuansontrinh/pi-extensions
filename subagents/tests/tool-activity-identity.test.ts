@@ -1,23 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { SubagentEvent } from "../src/events.js";
-import { createExecutionState } from "../src/execution-state.js";
-
-type Tool = [id: string, name: string];
+import { distinctTools, started, type Tool } from "./support/tool-activity.js";
 
 const READ: Tool = ["shared", "read"];
 const GREP: Tool = ["shared", "grep"];
-const others = Array.from({ length: 49 }, (_, index): Tool => [`call-${index}`, `tool-${index}`]);
-
-function started(tools: Tool[]) {
-  const state = createExecutionState();
-  state.apply(tools.map(([id, name]) => ({ type: "tool_start", id, name, args: {} })));
-  return {
-    ...state,
-    finish: (finished: Tool[], isError = false) =>
-      state.apply(finished.map(([id, name]) => ({ type: "tool_end", id, name, isError }))),
-    running: () => state.tools().flatMap(({ name, state }) => (state === "running" ? [name] : [])),
-  };
-}
+const others = distinctTools(49);
 
 describe("concurrent tools that share an ID", () => {
   describe.each([

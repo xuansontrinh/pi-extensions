@@ -10,24 +10,16 @@ import {
   overlappingCalls,
   scout,
   sequence,
+  sharingId,
   tasks,
   type Pi,
 } from "./support/display.js";
+import { liveAndResumed, SHOWN_AS } from "./support/outcomes.js";
 
 vi.mock("../src/runner.js");
 
-// `delegate` numbers its calls and sends all of them to the subagent tool.
-vi.mock("@earendil-works/pi-ai", async (importOriginal) => {
-  const ai = await importOriginal<typeof import("@earendil-works/pi-ai")>();
-  const fauxToolCall: typeof ai.fauxToolCall = (name, input) =>
-    ai.fauxToolCall("path" in input ? "read" : name, input, { id: "same-id" });
-  return { ...ai, fauxToolCall };
-});
-
 const FINDINGS = ["First finding", "Second finding", "Third finding", "Fourth finding"];
-const COMPLETED = /completed|✓/;
-const FAILED = /failed|✗/;
-const CANCELLED = /cancelled|⊘/;
+const { completed: COMPLETED, failed: FAILED, cancelled: CANCELLED } = SHOWN_AS;
 const SHOWN_STATUSES = [COMPLETED, FAILED, COMPLETED, COMPLETED];
 
 function numberedResult(index: number): RunResult {
@@ -37,9 +29,9 @@ function numberedResult(index: number): RunResult {
 
 const [auth, billing, cache, docs] = tasks.map(scout) as [Call, Call, Call, Call];
 type Call = ReturnType<typeof scout>;
-const identicalCalls = [auth, auth, auth];
+const identicalCalls = [auth, auth, auth].map(sharingId);
 const otherTool = { path: "notes.md" };
-const mixedCalls = [auth, otherTool, { tasks: [billing, cache] }, otherTool, docs];
+const mixedCalls = [auth, otherTool, { tasks: [billing, cache] }, otherTool, docs].map(sharingId);
 
 /** `rowsOf` finds only the first of the tasks that have the same name. */
 const taskRows = (text: string) => text.split(/^(?=.*Review )/m).slice(1);
@@ -71,7 +63,7 @@ async function expectOwnResults(pi: Pi, count: number) {
 
 describe("calls that share an ID in one turn", { timeout: 30_000 }, () => {
   it.each([
-    ["different", overlappingCalls],
+    ["different", overlappingCalls.map(sharingId)],
     ["identical", identicalCalls],
   ])("each show their own live progress when they are %s", async (_name, calls) => {
     const pi = await openPiRunning(calls);
@@ -109,16 +101,15 @@ describe("calls that share an ID in one turn", { timeout: 30_000 }, () => {
     const blockSecondCall: ExtensionFactory = (api) => {
       api.on("tool_call", () => (++calls === 2 ? { block: true, reason: "Blocked by policy" } : undefined));
     };
-    const { pi, resume } = await openSavedPi({ extensions: [blockSecondCall] });
-    await pi.delegate(identicalCalls, 2);
-    await finishInReverse(pi);
+    const session = await openSavedPi({ extensions: [blockSecondCall] });
+    await session.pi.delegate(identicalCalls, 2);
+    await finishInReverse(session.pi);
 
-    for (const open of [async () => pi, resume]) {
-      const shown = await open();
+    await liveAndResumed(session, async (shown) => {
       await shown.toggleExpansion();
       const group = await expectOneGroup(shown, [FINDINGS[0]!, "Blocked by policy", FINDINGS[1]!]);
       expect(group.split("Blocked by policy").map(costsIn)).toEqual([["$0.25"], ["$1.25"]]);
-    }
+    });
   });
 });
 
@@ -160,13 +151,10 @@ describe("a saved turn whose calls share an ID", { timeout: 30_000 }, () => {
   });
 
   it("keeps the status of each task when the results are replaced", async () => {
-    const { pi, resume } = await finishedTurn([replaceResults()]);
-
-    for (const open of [async () => pi, resume]) {
-      const shown = await open();
+    await liveAndResumed(await finishedTurn([replaceResults()]), async (shown) => {
       await shown.replaceRows();
       expectRows(await expectOneGroup(shown, CHANGED, [...CHANGED, ...FINDINGS]), SHOWN_STATUSES);
-    }
+    });
   });
 
   it.each<[string, (pi: Pi, lastReply: string, file: string) => Promise<unknown>]>([

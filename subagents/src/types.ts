@@ -46,6 +46,7 @@ export interface Progress {
   usage: Usage;
   output: string;
   tools: ToolActivity[];
+  reportedThinkingLevel?: ThinkingLevel;
 }
 
 export interface ParentSettings {

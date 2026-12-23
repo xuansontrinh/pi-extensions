@@ -3,10 +3,11 @@ import { existsSync, readFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { expect, onTestFinished, vi } from "vitest";
-import { runAgent } from "../../src/runner.js";
+import { expect, vi } from "vitest";
+import type { RunResult } from "../../src/runner.js";
 import { assistantEnd, jsonl } from "./pi-events.js";
-import { agent } from "./run-agent.js";
+import { killRecordedProcessesOnFinish } from "./processes.js";
+import { startUntilReady } from "./run-agent.js";
 import { makeTempDir } from "./temp-dir.js";
 import { stubTerminationTool } from "./windows-cleanup.js";
 
@@ -21,8 +22,6 @@ export interface Holder {
 export type OwnershipStep =
   { stdout: string } | { holder: Holder } | { spawnOnTerm: true } | { ready: true } | { hang: true };
 
-export type RunResult = Awaited<ReturnType<typeof runAgent>>;
-
 export const CANCEL_LIMIT_MS = 10_000;
 // Longer than every wait a test makes, so a hang fails an assertion before the test itself times out.
 export const suiteTimeout = { timeout: 30_000 };
@@ -35,17 +34,8 @@ const fixture = fileURLToPath(new URL("../fixtures/ownership.mjs", import.meta.u
 // The real kill: a test that fails while process.kill is spied must still stop its processes.
 const realKill = process.kill.bind(process);
 
-function stopRecordedProcessesOnFinish(dir: string): void {
-  onTestFinished(() => {
-    for (const name of ["leaf.pid", "intermediate.pid", "pi.pid"]) {
-      try {
-        realKill(Number.parseInt(readFileSync(join(dir, name), "utf8"), 10), "SIGKILL");
-      } catch {
-        // The pid file was never written or the process already exited.
-      }
-    }
-  });
-}
+const stopRecordedProcessesOnFinish = (dir: string) =>
+  killRecordedProcessesOnFinish(dir, ["leaf.pid", "intermediate.pid", "pi.pid"], realKill);
 
 export const hangingAfter = (...steps: OwnershipStep[]): OwnershipStep[] => [
   { stdout: jsonl(assistantEnd(partialText)) },
@@ -70,21 +60,11 @@ export async function ownershipPi(steps: OwnershipStep[]) {
 
 export type OwnershipPi = Awaited<ReturnType<typeof ownershipPi>>;
 
-export async function startRun({ dir, pi, readyFile }: OwnershipPi) {
-  const controller = new AbortController();
-  onTestFinished(() => controller.abort());
-  const running = runAgent({
-    agent,
-    task: "Review the diff",
-    resolved: { model: undefined, thinkingLevel: undefined, tools: [] },
-    cwd: dir,
-    pi,
-    signal: controller.signal,
-  });
-  await vi.waitFor(() => expect(existsSync(readyFile)).toBe(true), { timeout: 10_000, interval: 5 });
+export async function startRun(standIn: OwnershipPi) {
+  const { running, abort } = await startUntilReady(standIn);
   return {
     async cancel(): Promise<RunResult> {
-      controller.abort();
+      abort();
       let timer: NodeJS.Timeout | undefined;
       const limit = new Promise<never>((_resolve, reject) => {
         timer = setTimeout(

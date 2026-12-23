@@ -22,9 +22,11 @@ export interface RunOptions {
   task: string;
   resolved: ResolvedTask;
   cwd: string;
+  /** False if the parent session does not trust the project; a child left to decide would follow a saved decision. */
+  projectTrusted?: boolean;
   signal?: AbortSignal;
   pi?: PiInvocation;
-  /** Called after each chunk of the child's output, for display only. */
+  /** Called after each chunk of the child's output and once it has ended, for display only. */
   onProgress?: (progress: Progress) => void;
 }
 
@@ -54,7 +56,7 @@ function currentPi(): PiInvocation {
   return isGenericRuntime ? { command: "pi", args: [] } : { command: process.execPath, args: [] };
 }
 
-function piArguments({ task, resolved }: RunOptions, promptFile: string | undefined): string[] {
+function piArguments({ task, resolved, projectTrusted }: RunOptions, promptFile: string | undefined): string[] {
   return [
     "--mode",
     "json",
@@ -64,6 +66,7 @@ function piArguments({ task, resolved }: RunOptions, promptFile: string | undefi
     "--no-mcp",
     "--no-skills",
     "--no-prompt-templates",
+    ...(projectTrusted === false ? ["--no-approve"] : []),
     ...(resolved.model ? ["--model", resolved.model] : []),
     ...(resolved.thinkingLevel ? ["--thinking", resolved.thinkingLevel] : []),
     ...(resolved.tools.length > 0 ? ["--tools", resolved.tools.join(",")] : ["--no-tools"]),
@@ -188,6 +191,15 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
 
   let stderr = "";
   let launchFailureCode: number | undefined;
+  const reportProgress = () => {
+    const reportedThinkingLevel = state.reportedThinkingLevel();
+    options.onProgress?.({
+      usage: state.usage(),
+      output: state.partialText() ?? "",
+      tools: state.tools(),
+      ...(reportedThinkingLevel && { reportedThinkingLevel }),
+    });
+  };
 
   const outcome = await new Promise<Outcome>((resolve) => {
     const parser = createEventParser();
@@ -248,7 +260,7 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
 
     child.stdout.on("data", (chunk: Buffer) => {
       state.apply(parser.write(chunk));
-      options.onProgress?.({ usage: state.usage(), output: state.partialText() ?? "", tools: state.tools() });
+      reportProgress();
     });
     child.stderr.on("data", (chunk: Buffer) => {
       stderr = (stderr + chunk.toString()).slice(-STDERR_LIMIT);
@@ -287,6 +299,8 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
     signal?.addEventListener("abort", cancel, { once: true });
     if (signal?.aborted) cancel();
   });
+  // A last record without a line end is only read when the child closes. A child that closes later is not reported.
+  reportProgress();
 
   const partialText = state.partialText();
   const partialOutput = partialText ? { partialOutput: partialText } : {};

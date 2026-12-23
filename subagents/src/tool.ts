@@ -2,6 +2,7 @@ import {
   DEFAULT_MAX_BYTES,
   DEFAULT_MAX_LINES,
   ProjectTrustStore,
+  truncateHead,
   type ExtensionToolContext,
 } from "@earendil-works/pi-coding-agent";
 import { discoverAgents, resolveAgent, UnknownAgentError, type Discovery, type ProjectTrust } from "./agents.js";
@@ -28,11 +29,14 @@ import {
   type ToolActivity,
   type Usage,
 } from "./types.js";
+import { finalizedCall, type CallResult } from "./verification.js";
 
 /** While a task runs and in the inspector, only the end of a long reply is kept. */
 const MAX_VIEW_CHARS = 50_000;
 /** A long session keeps only its most recent tasks. */
 const MAX_BOARD_TASKS = 100;
+const REPLY_WITHHELD =
+  "The final result of the call, shown in the conversation, does not tell reliably what this task replied.";
 
 const taskProperties = {
   agent: { type: "string", description: "Name of the agent to delegate to." },
@@ -102,6 +106,23 @@ export function createTaskBoard() {
         removed.push(id);
       }
       for (const listener of listeners) listener(view, removed);
+    },
+
+    /** Replaces the replies of a call's tasks by those in the result that Pi saved, which other extensions can change. */
+    finalize(tasks: readonly TaskView[], result: CallResult | undefined): void {
+      const finalized = result ? finalizedCall(result).tasks : [];
+      for (const [index, { id }] of tasks.entries()) {
+        const view = views.get(id);
+        if (!view) continue;
+        const { output: oldOutput, error: oldError, ...rest } = view;
+        const { output = "", error } = finalized[index] ?? {};
+        const isWithheld = !output && !error && (oldOutput || oldError);
+        this.set({
+          ...rest,
+          output: isWithheld ? REPLY_WITHHELD : output.slice(-MAX_VIEW_CHARS),
+          ...(error && { error }),
+        });
+      }
     },
 
     subscribe(listener: BoardListener): () => void {
@@ -247,13 +268,14 @@ function newView(id: string, item: Prepared): TaskView {
 
 interface Run {
   cwd: string;
+  projectTrusted: boolean;
   scheduler: Scheduler;
   signal: AbortSignal;
   track(change: Partial<TaskView>): void;
 }
 
 /** Returns the complete output, of which the tracked view keeps only the end. */
-async function runPrepared(item: Prepared, { cwd, scheduler, signal, track }: Run): Promise<string> {
+async function runPrepared(item: Prepared, { cwd, projectTrusted, scheduler, signal, track }: Run): Promise<string> {
   if ("unknownAgent" in item) return "";
   const { agent, resolved, request } = item;
   let tools: ToolActivity[] = [];
@@ -264,10 +286,11 @@ async function runPrepared(item: Prepared, { cwd, scheduler, signal, track }: Ru
       task: request.task,
       resolved,
       cwd,
+      projectTrusted,
       signal,
-      onProgress({ usage, output, tools: latest }) {
-        tools = latest;
-        track({ usage, tools, output: output.slice(-MAX_VIEW_CHARS) });
+      onProgress(progress) {
+        tools = progress.tools;
+        track({ ...progress, output: progress.output.slice(-MAX_VIEW_CHARS) });
       },
     });
   };
@@ -298,11 +321,10 @@ function errorText({ status, error }: TaskResult): string {
 }
 
 function sizeProblem(text: string): string | undefined {
-  const bytes = Buffer.byteLength(text);
-  const lines = text.split("\n").length;
-  if (bytes <= DEFAULT_MAX_BYTES && lines <= DEFAULT_MAX_LINES) return undefined;
+  const { truncated, totalBytes, totalLines } = truncateHead(text);
+  if (!truncated) return undefined;
   return (
-    `${TOO_LONG}${bytes} bytes and ${lines} lines, over the limit of ${DEFAULT_MAX_BYTES} bytes and ${DEFAULT_MAX_LINES} lines for tool output, ` +
+    `${TOO_LONG}${totalBytes} bytes and ${totalLines} lines, over the limit of ${DEFAULT_MAX_BYTES} bytes and ${DEFAULT_MAX_LINES} lines for tool output, ` +
     "so nothing is returned. The complete results are kept in the tool details."
   );
 }
@@ -386,6 +408,7 @@ export function createSubagentTool({ agentDir, config, scheduler, signal: sessio
         running = prepared.map((item, index) =>
           runPrepared(item, {
             cwd: ctx.cwd,
+            projectTrusted: ctx.isProjectTrusted(),
             scheduler,
             signal,
             track(change) {

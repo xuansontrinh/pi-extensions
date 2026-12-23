@@ -1,19 +1,23 @@
 import { describe, expect, it } from "vitest";
-import { createEventParser } from "../src/events.js";
+import { parse, updatesReporting } from "./support/parse-events.js";
 import { agentEnd, assistantEnd, jsonl, settled } from "./support/pi-events.js";
 import { cancelOnceReady, runToEnd } from "./support/run-agent.js";
 import { standInPi, type Step } from "./support/stand-in-pi.js";
 
-const progress = (assistantMessageEvent: unknown, input: number, output: number) => ({
-  type: "message_update",
-  usage: { input, output, cacheRead: 0, cacheWrite: 0, totalTokens: input + output, cost: { total: 0.5 } },
-  assistantMessageEvent,
+const usageOf = (input: number, output: number) => ({
+  input,
+  output,
+  cacheRead: 0,
+  cacheWrite: 0,
+  totalTokens: input + output,
+  cost: { total: 0.5 },
 });
+const progress = updatesReporting(usageOf(50, 1));
 
 const delta = (text: string, input: number, output: number) =>
-  progress({ type: "text_delta", contentIndex: 0, delta: text }, input, output);
+  progress({ type: "text_delta", contentIndex: 0, delta: text }, usageOf(input, output));
 
-const privateReasoning = progress({ type: "thinking_delta", contentIndex: 0, delta: "private" }, 50, 1);
+const privateReasoning = progress({ type: "thinking_delta", contentIndex: 0, delta: "private" });
 
 const overloaded = { stopReason: "error", errorMessage: "529 overloaded" };
 
@@ -187,8 +191,6 @@ describe("runAgent malformed message records", () => {
 });
 
 describe("createEventParser message records", () => {
-  const parse = (...records: unknown[]) => createEventParser().write(Buffer.from(jsonl(...records)));
-
   it.each(malformedRecords)("reports %s as malformed", (_name, record) => {
     expect(parse(record)).toEqual([{ type: "malformed", line: JSON.stringify(record) }]);
   });

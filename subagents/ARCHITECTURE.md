@@ -21,7 +21,7 @@ flowchart TD
   index --> inspector["src/inspector.ts: read-only task view"]
   index --> renderer["src/renderer.ts: labels, live area and result lines"]
   index --> transcript["src/transcript.ts: saved results of each turn"]
-  tool --> config["src/config.ts: subagents.json limits"]
+  index --> config["src/config.ts: subagents.json limits"]
   tool --> agents["src/agents.ts: discovery and project trust"]
   tool --> resolve["src/resolve.ts: model, thinking level, tools"]
   tool --> scheduler["src/scheduler.ts: concurrency and FIFO queue"]
@@ -99,8 +99,9 @@ sequenceDiagram
 - **Cancellation.** [Call the tool](README.md#call-the-tool) has the contract. Ownership of the child's processes is
   recorded from launch, so only those are stopped, under one shared deadline. Linux, macOS and Windows use different
   mechanisms behind `process-ownership.ts` and `process-tree.ts`.
-- **Inspector.** `tool.ts` keeps the latest bounded view of each task, keyed by task. `/subagents` renders those views
-  and writes nothing back, so opening, switching and closing cannot start, change or interrupt a task.
+- **Inspector.** `tool.ts` keeps the latest bounded view of each task, keyed by task. `/subagents` renders those views.
+  Rendering also refreshes the replies in them, in memory only, from the verified replies that Pi saved. It never touches
+  execution, so opening, switching and closing cannot start, change or interrupt a task.
 
 ## Where to look
 

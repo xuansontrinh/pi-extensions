@@ -116,9 +116,10 @@ export function createInspector({ now, height, onClose }: InspectorOptions): Ins
     // A long model identifier takes further rows, as long as some output stays in sight. The rest scrolls with it.
     const metaRows = compact ? 0 : Math.max(1, rows - hints.length - FULL_HEADER_ROWS - 1);
     const position = `Task ${[...views.keys()].indexOf(view.id) + 1}/${views.size} · `;
-    const status = ` · ${view.status}`;
+    // The position changes as older tasks are dropped, unlike the number, which the live area shows in the same way.
+    const status = ` · ${view.status} #${view.id}`;
     // Only the name is cut, so that the status stays in sight. The compact line goes on after it, and is cut itself.
-    const rest = compact ? " · ..." : "";
+    const rest = compact ? "..." : "";
     const agentWidth = Math.max(0, width - position.length - status.length - rest.length);
     const title = position + truncateToWidth(printable(view.agent), agentWidth) + status;
     const tools = toolLabels ? [`Tools: ${toolLabels}`] : [];

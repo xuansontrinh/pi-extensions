@@ -1,5 +1,5 @@
-import { readdir, readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { readdir, readFile, stat } from "node:fs/promises";
+import { basename, join } from "node:path";
 import { parse } from "yaml";
 import { THINKING_LEVELS, type AgentDefinition, type ThinkingLevel } from "./types.js";
 
@@ -47,7 +47,9 @@ function parseAgent(content: string, source: AgentDefinition["source"], filePath
   const { name, description, model, thinkingLevel, tools } = frontmatter as Record<string, unknown>;
   if (typeof name !== "string" || !name) throw new Error("Frontmatter needs a non-empty name.");
   if (typeof description !== "string" || !description) throw new Error("Frontmatter needs a non-empty description.");
-  if (model !== undefined && typeof model !== "string") throw new Error("model must be a string.");
+  if (model !== undefined && (typeof model !== "string" || !model.trim())) {
+    throw new Error("model must be a non-empty string.");
+  }
   if (thinkingLevel !== undefined && !THINKING_LEVELS.includes(thinkingLevel as ThinkingLevel)) {
     throw new Error(
       `Unknown thinkingLevel ${JSON.stringify(thinkingLevel)}; use one of ${THINKING_LEVELS.join(", ")}.`,
@@ -76,6 +78,8 @@ async function readAgents(dir: string, source: AgentDefinition["source"]): Promi
   for (const entry of entries.filter((e) => e.name.endsWith(".md") && (e.isFile() || e.isSymbolicLink()))) {
     const filePath = join(dir, entry.name);
     try {
+      // Reading a link to a device or pipe might never end, and projects are read before the user trusts them.
+      if (!(await stat(filePath)).isFile()) throw new Error("Not a regular file; link to a Markdown file instead.");
       result.agents.push(parseAgent(await readFile(filePath, "utf8"), source, filePath));
     } catch (error) {
       result.diagnostics.push({ filePath, message: (error as Error).message });
@@ -97,6 +101,21 @@ export async function discoverAgents({ agentDir, cwd }: { agentDir: string; cwd:
 
 export class UnknownAgentError extends Error {}
 
+/** Every task that names an unknown agent repeats the list, which must leave room for the replies of the others. */
+const MAX_SKIPPED_CHARS = 2000;
+
+function describeSkipped(name: string, diagnostics: Diagnostic[]): string {
+  const isNamedAfter = ({ filePath }: Diagnostic) => Number(basename(filePath, ".md") === name);
+  const list = diagnostics
+    // The most likely cause comes first, because a long list is cut.
+    .toSorted((a, b) => isNamedAfter(b) - isNamedAfter(a))
+    // YAML errors go on with an excerpt of the file.
+    .map(({ filePath, message }) => `${filePath}: ${message.replace(/:?\n.*/s, "")}`)
+    .join("; ");
+  if (!list) return "";
+  return ` Skipped files: ${list.length > MAX_SKIPPED_CHARS ? `${list.slice(0, MAX_SKIPPED_CHARS)}…` : list}`;
+}
+
 export async function resolveAgent({
   name,
   discovery,
@@ -112,7 +131,8 @@ export async function resolveAgent({
   const agent = named.find((a) => a.source === "project") ?? named[0];
   if (!agent) {
     const available = discovery.agents.map((a) => `${a.name} (${a.source})`).join(", ") || "none";
-    throw new UnknownAgentError(`Unknown agent "${name}". Available agents: ${available}.`);
+    const skipped = describeSkipped(name, discovery.diagnostics);
+    throw new UnknownAgentError(`Unknown agent "${name}". Available agents: ${available}.${skipped}`);
   }
 
   if (agent.source === "project" && projectTrust !== "explicit" && !(await approve?.(agent))) {

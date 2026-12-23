@@ -13,6 +13,7 @@ import {
   tasks,
   type Pi,
 } from "./support/display.js";
+import { inEveryView, liveAndResumed, statusesIn, type Session } from "./support/outcomes.js";
 
 vi.mock("../src/runner.js");
 
@@ -22,8 +23,6 @@ const ERROR = "Model overloaded";
 const KNOWN = [REPLACEMENT, ERROR, ...REPLIES];
 const HOOKS = ["tool_result", "message_end"] as const;
 const batch = [{ tasks: overlappingCalls }];
-
-type Session = Awaited<ReturnType<typeof openSavedPi>>;
 
 const squash = (text: string) => text.replace(/[\s│├└─]+/g, "");
 
@@ -40,15 +39,8 @@ async function finishAll(pi: Pi, outcomes = REPLIES.map(completed)) {
   for (const [index, outcome] of outcomes.entries()) await pi.finish(tasks[index]!, outcome);
 }
 
-async function expectInEveryView({ pi, resume }: Session, finalized: string[], check = (_group: string) => {}) {
-  for (const open of [async () => pi, resume]) {
-    const shown = await open();
-    for (const change of [shown.settle, shown.toggleExpansion, shown.replaceRows]) {
-      await change();
-      check(await expectOneGroup(shown, finalized, KNOWN));
-    }
-  }
-}
+const expectInEveryView = (session: Session, finalized: string[], check = (_group: string) => {}) =>
+  inEveryView(session, async (shown) => check(await expectOneGroup(shown, finalized, KNOWN)));
 
 function expectOwnReplies(group: string, replies: string[]) {
   replies.forEach((reply, index) => expect(rowsOf(tasks[index]!, group)).toContain(reply));
@@ -70,9 +62,7 @@ describe("results that another extension changes", { timeout: 30_000 }, () => {
     await session.pi.parentReplied();
 
     await expectInEveryView(session, [REPLACEMENT], (group) => {
-      expect(rowsOf("Review auth", group)).toMatch(/completed|✓/);
-      expect(rowsOf("Review billing", group)).toMatch(/failed|✗/);
-      expect(rowsOf("Review cache", group)).toMatch(/completed|✓/);
+      expect(statusesIn(group)).toEqual(["completed", "failed", "completed"]);
     });
   });
 
@@ -94,8 +84,7 @@ describe("results that another extension changes", { timeout: 30_000 }, () => {
     const entries = REPLIES.map((output) => ({ agent: "scout", status: "completed", output }));
     const combined = squash(reverse(JSON.stringify(entries)));
 
-    for (const open of [async () => session.pi, session.resume]) {
-      const shown = await open();
+    await liveAndResumed(session, async (shown) => {
       await shown.toggleExpansion();
       const group = await onlyGroup(shown);
       expect(sequence(group, REPLIES).toSorted()).toEqual(REPLIES.toSorted());
@@ -104,7 +93,7 @@ describe("results that another extension changes", { timeout: 30_000 }, () => {
         const others = REPLIES.filter((other) => other !== reply);
         expect(others.filter((other) => ownRows.includes(squash(other)))).toEqual([]);
       });
-    }
+    });
   });
 
   it.each([
@@ -118,12 +107,11 @@ describe("results that another extension changes", { timeout: 30_000 }, () => {
     await finishAll(session.pi, [completed(REPLIES[0]!), failed(ERROR), completed(REPLIES[2]!)]);
     await session.pi.parentReplied();
 
-    for (const open of [async () => session.pi, session.resume]) {
-      const shown = await open();
+    await liveAndResumed(session, async (shown) => {
       await shown.toggleExpansion();
       const group = await expectOneGroup(shown, [REPLIES[0]!, ERROR, REPLIES[2]!], KNOWN);
       expect(sequence(group, ["Checked by policy"])).toHaveLength(calls.length);
-    }
+    });
   });
 
   it("stay hidden while their replacement is delayed, however Pi redraws them, and then appear once", async () => {

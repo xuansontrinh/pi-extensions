@@ -29,7 +29,9 @@ export interface TaskView {
   task: string;
   status: TaskStatus;
   model?: string;
+  /** The requested level, which Pi adapts to what the model supports. */
   thinkingLevel?: ThinkingLevel;
+  reportedThinkingLevel?: ThinkingLevel;
   startedAt?: number;
   endedAt?: number;
   usage: Usage;
@@ -81,10 +83,11 @@ function formatUsage({ input, output, cacheRead, cacheWrite, cost }: Usage): str
 }
 
 export function metaLine(view: TaskResult, now: number): string {
+  const thinkingLevel = view.reportedThinkingLevel ?? view.thinkingLevel;
   return [
     view.startedAt !== undefined && formatDuration((view.endedAt ?? now) - view.startedAt),
     formatUsage(view.usage),
-    view.thinkingLevel && `thinking ${view.thinkingLevel}`,
+    thinkingLevel && `thinking ${thinkingLevel}`,
     // Last, because a long identifier would push the rest off a line cut to the terminal's width.
     view.model,
   ]
@@ -92,26 +95,49 @@ export function metaLine(view: TaskResult, now: number): string {
     .join(" · ");
 }
 
-function statusLine(view: TaskResult, now: number, { activity = "", width = Infinity } = {}): string {
-  const icon = ICONS[view.status];
-  const rest = printable(` ${view.status}${activity} — ${oneLine(view.task, 80)}`);
+function taskLabel({ agent, task, status }: TaskResult, { activity = "", width = Infinity } = {}): string {
+  const icon = ICONS[status];
+  const rest = printable(` ${status}${activity} — ${oneLine(task, 80)}`);
   const agentWidth = Math.max(MIN_AGENT_WIDTH, width - visibleWidth(`${icon} ${rest}`));
-  const agent = truncateToWidth(printable(view.agent), agentWidth, "…");
-  return printable([`${icon} ${agent}${rest}`, metaLine(view, now)].filter(Boolean).join(" · "));
+  return `${icon} ${truncateToWidth(printable(agent), agentWidth, "…")}${rest}`;
 }
+
+const statusLine = (view: TaskResult, now: number, room?: Parameters<typeof taskLabel>[1]) =>
+  printable([taskLabel(view, room), metaLine(view, now)].filter(Boolean).join(" · "));
+
+/** Many running tools must not push the task off a narrow row. */
+const maxActivity = (width: number) => Math.min(30, Math.floor(width / 4));
 
 export function renderProgress(
   views: readonly TaskView[],
-  { now, width = Infinity }: { now: number; width?: number },
+  { now, width = Infinity, numbered = [] }: { now: number; width?: number; numbered?: readonly TaskView[] },
 ): string[] {
-  // Many running tools must not push the task off a narrow row.
-  const maxActivity = Math.min(30, Math.floor(width / 4));
   return views.map((view) => {
     const tools = view.tools.flatMap(({ name, state }) => (state === "running" ? [name] : []));
+    const number = numbered.includes(view) ? ` #${view.id}` : "";
     const activity =
-      view.status === "running" && tools.length > 0 ? ` (${oneLine(tools.join(", "), maxActivity)})` : "";
-    return statusLine(view, now, { activity, width });
+      view.status === "running" && tools.length > 0 ? ` (${oneLine(tools.join(", "), maxActivity(width))})` : "";
+    return statusLine(view, now, { activity: number + activity, width });
   });
+}
+
+/**
+ * The tasks whose rows can look the same once cut to the width. Judged by the least room that a task can get, and among
+ * all tasks, so that a task does not gain or lose its number as tools and rows come and go.
+ */
+function lookalikes(views: readonly TaskView[], width: number): TaskView[] {
+  const activity = ` (${"x".repeat(maxActivity(width))})`;
+  const visibleLabel = (view: TaskView, room: number) => {
+    const label = truncateToWidth(taskLabel({ ...view, status: "running" }, { activity, width: room }), width, "");
+    // Only a label that was cut ends in a reset sequence, which nobody can see, and maybe in a blank.
+    return stripTerminalSequences(label).trimEnd();
+  };
+  const labels = views.map((view) => visibleLabel(view, width));
+  // How much of an agent's name fits depends on the task, but does not tell which task of that agent a row shows.
+  const tasksOfAgent = views.map((view) => `${view.agent}\n${visibleLabel(view, 0)}`);
+  return views.filter((_view, index) =>
+    [labels, tasksOfAgent].some((keys) => keys.indexOf(keys[index]!) !== keys.lastIndexOf(keys[index]!)),
+  );
 }
 
 function renderText(text: string, expanded: boolean): string[] {
@@ -124,17 +150,27 @@ function renderText(text: string, expanded: boolean): string[] {
   ];
 }
 
-const renderReply = ({ output, error }: Pick<TaskResult, "output" | "error">, expanded: boolean) => [
+const COMPLETENESS_LABELS: Record<VerifiedReply["completeness"], string> = {
+  complete: "Reply of a task",
+  partial: "Partial reply of a task",
+  unknown: "Reply of a task (completeness unknown)",
+};
+
+const renderReply = (
+  { output, error }: Pick<TaskResult, "output" | "error">,
+  expanded: boolean,
+  outputLabel: string[] = [],
+) => [
   ...(error ? renderText(`Error: ${error}`, expanded) : []),
-  ...(output ? renderText(output, expanded) : []),
+  ...(output ? [...outputLabel, ...renderText(output, expanded)] : []),
 ];
 
-export function renderResult(views: readonly TaskResult[], { expanded = false } = {}): string[] {
+export function renderResult(views: readonly TaskResult[], { expanded = false, marksPartial = false } = {}): string[] {
   const now = Date.now();
   return views.flatMap((view, index) => [
     ...(expanded && index > 0 ? [""] : []),
     expanded ? statusLine(view, now) : oneLine(statusLine(view, now), 200),
-    ...renderReply(view, expanded),
+    ...renderReply(view, expanded, marksPartial && view.status !== "completed" ? [COMPLETENESS_LABELS.partial] : []),
   ]);
 }
 
@@ -155,17 +191,12 @@ export function renderCall(args: Record<string, unknown>, { expanded }: { expand
   return lines.map(printable);
 }
 
-const COMPLETENESS_LABELS: Record<VerifiedReply["completeness"], string> = {
-  complete: "Reply of a task",
-  partial: "Partial reply of a task",
-  unknown: "Reply of a task (completeness unknown)",
-};
-
 export function renderCallResult(result: CallResult, { expanded }: { expanded: boolean }): string[] {
   const { tasks, text } = finalizedCall(result);
   return [
     ...(text ? [`${result.isError ? `${ICONS.failed} ` : ""}Result of the call`, ...renderText(text, expanded)] : []),
-    ...renderResult(tasks, { expanded }),
+    // Tasks have replies next to a text of the whole call only if these were too long to return.
+    ...renderResult(tasks, { expanded, marksPartial: text !== undefined }),
   ];
 }
 
@@ -201,13 +232,14 @@ export function renderLive(
   views: readonly TaskView[],
   { now, rows, width = Infinity }: { now: number; rows: number; width?: number },
 ): string[] {
-  if (views.length <= rows) return [...renderProgress(views, { now, width }), INSPECT_HINT].slice(0, rows);
+  const options = { now, width, numbered: lookalikes(views, width) };
+  if (views.length <= rows) return [...renderProgress(views, options), INSPECT_HINT].slice(0, rows);
   const kept = views
     .toSorted((a, b) => LIVE_PRIORITY.indexOf(a.status) - LIVE_PRIORITY.indexOf(b.status))
     .slice(0, Math.max(0, rows - 1));
   const shown = views.filter((view) => kept.includes(view));
   const more = `+${views.length - shown.length} more · ${INSPECT_HINT}`;
-  return [...renderProgress(shown, { now, width }), more].slice(0, rows);
+  return [...renderProgress(shown, options), more].slice(0, rows);
 }
 
 export function refreshElapsedTimes(tui: TUI): () => void {

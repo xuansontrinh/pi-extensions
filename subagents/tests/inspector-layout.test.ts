@@ -88,7 +88,8 @@ async function openInspector({ pi }: Pick<Session, "pi">, tui: TUI): Promise<Com
       if (options?.overlay) overlay = tui.showOverlay(view, options.overlayOptions);
       else tui.setFocus(view);
     });
-  const handled = pi.extension.commands.get("subagents")?.handler("", { hasUI: true, ui: { custom } } as never);
+  const ctx = { mode: "tui", hasUI: true, ui: { custom } };
+  const handled = pi.extension.commands.get("subagents")?.handler("", ctx as never);
   await vi.waitFor(() => expect(view).toBeDefined(), patient);
   onTestFinished(async () => {
     tui.stop();
@@ -168,6 +169,19 @@ async function openRegular(session: Pick<Session, "pi">, { popupRows = 0 } = {})
     },
   };
 }
+
+it("opens no view and sends no notification in RPC mode, before or after a task has run", async () => {
+  const { home, pi } = await scoutSession({ released: true });
+  const ui = { custom: vi.fn(), notify: vi.fn() };
+  const inspect = () => pi.extension.commands.get("subagents")!.handler("", { mode: "rpc", hasUI: true, ui } as never);
+
+  await inspect();
+  await pi.execute({ agent: "scout", task: "Review auth" }, interactiveContext(home.cwd));
+  await inspect();
+
+  expect(ui.custom).not.toHaveBeenCalled();
+  expect(ui.notify).not.toHaveBeenCalled();
+});
 
 describe("the inspector in Pi's fullscreen layout", { timeout: 20_000 }, () => {
   it.each([2, 3])("shows the task title and every key hint at each size above a %i-row footer", async (footerRows) => {

@@ -1,45 +1,24 @@
 import { existsSync } from "node:fs";
 import { readdir, realpath } from "node:fs/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ResolvedTask } from "../src/resolve.js";
-import { runAgent } from "../src/runner.js";
-import type { AgentDefinition } from "../src/types.js";
+import { runAgent, type RunOptions } from "../src/runner.js";
 import { agentEnd, assistantEnd, jsonl, sessionHeader, settled } from "./support/pi-events.js";
 import { expectGone, readPid } from "./support/processes.js";
+import { agent, cancelOnceReady, runOptions, runToEnd } from "./support/run-agent.js";
 import { standInPi, type Step } from "./support/stand-in-pi.js";
 import { makeTempDir } from "./support/temp-dir.js";
-
-const agent: AgentDefinition = {
-  name: "reviewer",
-  description: "Reviews changes",
-  instructions: "Review carefully and report findings.",
-  source: "global",
-  filePath: "/agents/reviewer.md",
-};
-const unset: ResolvedTask = { model: undefined, thinkingLevel: undefined, tools: [] };
 
 const completed = (text: string): Step[] => [
   { stdout: jsonl(sessionHeader, assistantEnd(text), agentEnd(), settled()) },
 ];
 
-type StandIn = Awaited<ReturnType<typeof standInPi>>;
-
-function options(standIn: StandIn, overrides: Partial<Parameters<typeof runAgent>[0]> = {}) {
-  return { agent, task: "Review the diff", resolved: unset, cwd: standIn.dir, pi: standIn.pi, ...overrides };
-}
-
-async function launchedWith(overrides: Partial<Parameters<typeof runAgent>[0]> = {}) {
+async function launchedWith(overrides: Partial<RunOptions> = {}) {
   const standIn = await standInPi(completed("done"));
-  await runAgent(options(standIn, overrides));
+  await runAgent(runOptions(standIn, overrides));
   return standIn.readInvocation();
 }
 
 const flagValue = (args: string[], flag: string) => args[args.indexOf(flag) + 1];
-
-async function runAndReport(steps: Step[]) {
-  const standIn = await standInPi(steps);
-  return runAgent(options(standIn));
-}
 
 afterEach(() => vi.unstubAllEnvs());
 
@@ -93,7 +72,7 @@ describe("runAgent launch", () => {
     const cwd = await makeTempDir();
     const standIn = await standInPi(completed("done"));
 
-    await runAgent(options(standIn, { cwd }));
+    await runAgent(runOptions(standIn, { cwd }));
 
     expect((await standIn.readInvocation()).cwd).toBe(await realpath(cwd));
   });
@@ -101,9 +80,9 @@ describe("runAgent launch", () => {
   it("starts a separate process for every task", async () => {
     const standIn = await standInPi(completed("done"));
 
-    await runAgent(options(standIn));
+    await runAgent(runOptions(standIn));
     const first = await standIn.readInvocation();
-    await runAgent(options(standIn));
+    await runAgent(runOptions(standIn));
     const second = await standIn.readInvocation();
 
     expect(second.pid).not.toBe(first.pid);
@@ -133,13 +112,13 @@ describe("runAgent outcomes", () => {
   it("returns the final reply exactly as written, including JSON text and surrounding whitespace", async () => {
     const reply = '  {"verdict":"pass","notes":["é","😀"]}\n\n';
 
-    const result = await runAndReport(completed(reply));
+    const result = await runToEnd(completed(reply));
 
     expect(result).toMatchObject({ status: "completed", output: reply });
   });
 
   it("returns the reply of the last assistant message after tool-using turns", async () => {
-    const result = await runAndReport([
+    const result = await runToEnd([
       {
         stdout: jsonl(
           assistantEnd("Let me look.", { stopReason: "toolUse" }),
@@ -154,7 +133,7 @@ describe("runAgent outcomes", () => {
   });
 
   it("waits through a retry after a failed attempt and returns the settled reply", async () => {
-    const result = await runAndReport([
+    const result = await runToEnd([
       {
         stdout: jsonl(
           assistantEnd("", { stopReason: "error", errorMessage: "529 overloaded" }),
@@ -173,14 +152,14 @@ describe("runAgent outcomes", () => {
   });
 
   it("does not treat a reply followed by a retrying agent_end as final", async () => {
-    const result = await runAndReport([{ stdout: jsonl(assistantEnd("Draft before compaction"), agentEnd(true)) }]);
+    const result = await runToEnd([{ stdout: jsonl(assistantEnd("Draft before compaction"), agentEnd(true)) }]);
 
     expect(result.status).toBe("failed");
     expect(result.output).toBeUndefined();
   });
 
   it("fails when the stream ends without agent_settled even after a final agent_end", async () => {
-    const result = await runAndReport([{ stdout: jsonl(assistantEnd("Looks done"), agentEnd()) }]);
+    const result = await runToEnd([{ stdout: jsonl(assistantEnd("Looks done"), agentEnd()) }]);
 
     expect(result).toMatchObject({ status: "failed", partialOutput: "Looks done" });
     expect(result.output).toBeUndefined();
@@ -188,7 +167,7 @@ describe("runAgent outcomes", () => {
   });
 
   it("fails with the model's error message when the model errors", async () => {
-    const result = await runAndReport([
+    const result = await runToEnd([
       {
         stdout: jsonl(assistantEnd("", { stopReason: "error", errorMessage: "529 overloaded" }), agentEnd(), settled()),
       },
@@ -200,7 +179,7 @@ describe("runAgent outcomes", () => {
   });
 
   it.each([[""], ["  \n"]])("fails when the final reply is empty (%j)", async (reply) => {
-    const result = await runAndReport(completed(reply));
+    const result = await runToEnd(completed(reply));
 
     expect(result.status).toBe("failed");
     expect(result.output).toBeUndefined();
@@ -208,7 +187,7 @@ describe("runAgent outcomes", () => {
   });
 
   it("fails when the stream contains a malformed JSON event, even if it later settles", async () => {
-    const result = await runAndReport([
+    const result = await runToEnd([
       { stdout: `{"type":"message_end","mess\n${jsonl(assistantEnd("Looks fine"), agentEnd(), settled())}` },
     ]);
 
@@ -218,7 +197,7 @@ describe("runAgent outcomes", () => {
   });
 
   it("fails on a nonzero exit even after a settled reply, reporting the exit code and stderr", async () => {
-    const result = await runAndReport([...completed("Finished"), { stderr: "kaboom\n" }, { exit: 3 }]);
+    const result = await runToEnd([...completed("Finished"), { stderr: "kaboom\n" }, { exit: 3 }]);
 
     expect(result.status).toBe("failed");
     expect(result.output).toBeUndefined();
@@ -229,7 +208,7 @@ describe("runAgent outcomes", () => {
   it("fails with the launch error when the pi executable cannot be started", async () => {
     const standIn = await standInPi([]);
 
-    const result = await runAgent(options(standIn, { pi: { command: `${standIn.dir}/missing-pi`, args: [] } }));
+    const result = await runAgent(runOptions(standIn, { pi: { command: `${standIn.dir}/missing-pi`, args: [] } }));
 
     expect(result.status).toBe("failed");
     expect(result.output).toBeUndefined();
@@ -239,7 +218,7 @@ describe("runAgent outcomes", () => {
   it("does not start a child when already cancelled", async () => {
     const standIn = await standInPi(completed("done"));
 
-    const result = await runAgent(options(standIn, { signal: AbortSignal.abort() }));
+    const result = await runAgent(runOptions(standIn, { signal: AbortSignal.abort() }));
 
     expect(result.status).toBe("cancelled");
     expect(existsSync(standIn.invocationFile)).toBe(false);
@@ -248,14 +227,6 @@ describe("runAgent outcomes", () => {
 
 describe("runAgent cancellation and cleanup", () => {
   const partialWork: Step[] = [{ stdout: jsonl(assistantEnd("Half an answer")) }, { ready: true }, { hang: true }];
-
-  async function cancelOnceReady(standIn: StandIn) {
-    const controller = new AbortController();
-    const running = runAgent(options(standIn, { signal: controller.signal }));
-    await vi.waitFor(() => expect(existsSync(standIn.readyFile)).toBe(true), { timeout: 10_000 });
-    controller.abort();
-    return running;
-  }
 
   it("ends the child and reports partial output and usage as cancelled, not as a reply", async () => {
     const standIn = await standInPi(partialWork);
@@ -288,13 +259,13 @@ describe("runAgent cancellation and cleanup", () => {
     const tmp = await makeTempDir();
     for (const variable of ["TMPDIR", "TEMP", "TMP"]) vi.stubEnv(variable, tmp);
 
-    await (name === "cancellation" ? cancelOnceReady(standIn) : runAgent(options(standIn)));
+    await (name === "cancellation" ? cancelOnceReady(standIn) : runAgent(runOptions(standIn)));
 
     expect(await readdir(tmp)).toEqual([]);
   });
 
   it("keeps partial output and usage when the child fails", async () => {
-    const result = await runAndReport([{ stdout: jsonl(assistantEnd("Some findings")) }, { exit: 1 }]);
+    const result = await runToEnd([{ stdout: jsonl(assistantEnd("Some findings")) }, { exit: 1 }]);
 
     expect(result).toMatchObject({
       status: "failed",

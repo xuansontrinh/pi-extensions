@@ -1,8 +1,9 @@
+import { existsSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { runAgent } from "../src/runner.js";
+import { runAgent, type RunOptions } from "../src/runner.js";
 import { malformedMessageRecords } from "./support/malformed-records.js";
 import { agentEnd, assistantEnd, jsonl, settled } from "./support/pi-events.js";
-import { agent, cancelOnceReady, runToEnd, type StandIn } from "./support/run-agent.js";
+import { agent, cancelOnceReady, runOptions, runToEnd, type StandIn } from "./support/run-agent.js";
 import { standInPi, type Step } from "./support/stand-in-pi.js";
 import { writeFileIn } from "./support/temp-dir.js";
 
@@ -200,6 +201,50 @@ describe("runAgent in-progress reply", () => {
       output: "Recovered",
       usage: { input: 110, output: 8, turns: 1 },
     });
+  });
+});
+
+describe("runAgent last record without a line end", () => {
+  const reply = assistantEnd("Notes", { thinkingLevel: "minimal" });
+  const complete = jsonl({ type: "agent_start" }, reply).trimEnd();
+
+  async function run(steps: Step[], signal?: AbortSignal) {
+    const standIn = await standInPi(steps);
+    const levels: unknown[] = [];
+    const onProgress: RunOptions["onProgress"] = (progress) => levels.push(progress.reportedThinkingLevel);
+    const running = runAgent(runOptions(standIn, { onProgress, ...(signal && { signal }) }));
+    return { standIn, levels, running };
+  }
+
+  it("reports the thinking level it names, without passing off the interrupted stream as a success", async () => {
+    const { levels, running } = await run([{ stdout: complete }]);
+
+    const result = await running;
+
+    expect(result).toMatchObject({ status: "failed", partialOutput: "Notes", usage: { input: 10, turns: 1 } });
+    expect(result.output).toBeUndefined();
+    expect(result.error).toMatch(/incomplete/i);
+    expect(levels.at(-1)).toBe("minimal");
+  });
+
+  it("reports the thinking level it names when the run is cancelled", async () => {
+    const cancel = new AbortController();
+    const { standIn, levels, running } = await run(
+      [{ stdout: complete }, { ready: true }, { hang: true }],
+      cancel.signal,
+    );
+    await vi.waitFor(() => expect(existsSync(standIn.readyFile)).toBe(true), { timeout: 10_000 });
+    cancel.abort();
+
+    expect(await running).toMatchObject({ status: "cancelled", partialOutput: "Notes" });
+    expect(levels.at(-1)).toBe("minimal");
+  });
+
+  it("reports no thinking level from a record that was cut, and fails", async () => {
+    const { levels, running } = await run([{ stdout: complete.slice(0, -5) }]);
+
+    expect(await running).toMatchObject({ status: "failed", error: expect.stringMatching(/malformed/) });
+    expect(levels.at(-1)).toBeUndefined();
   });
 });
 

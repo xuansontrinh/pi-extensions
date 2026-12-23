@@ -201,6 +201,88 @@ describe("the live area", { timeout: 20_000 }, () => {
     expect(row.slice(0, 40)).toMatch(/^▶ aut… running \(read_file…\) — Review/);
   });
 
+  const similarTasks = ["auth", "billing", "cache", "docs"].map((part) => `Review changes in ${part}`);
+  const tasksOf = (tasks: string[], agent = "scout") =>
+    tasks.map((task, index) => taskView({ id: `${index + 1}`, agent, task }));
+  const similar = tasksOf(similarTasks);
+  const numbers = (tasks: TaskView[], width: number, rows = 10) =>
+    renderLive(tasks, { now: NOW, rows, width }).flatMap((row) => row.slice(0, width).match(/ #\d+/) ?? []);
+
+  const takingTurns = (tasks: TaskView[], tool: string) => {
+    const tools = [{ name: tool, state: "running" as const }];
+    return tasks.map((_task, turn) =>
+      renderLive(
+        tasks.map((task, index) => (index < turn ? { ...task, status: "completed" } : { ...task, tools })),
+        { now: NOW, rows: 2, width: 40 },
+      ).map((row) => row.slice(0, 40)),
+    );
+  };
+
+  it("tells similar tasks of one agent apart as they take turns on the only row next to the count", () => {
+    expect(takingTurns(similar, "grep")).toEqual(
+      similar.map(({ id }) => [
+        expect.stringMatching(`^▶ sco… running #${id} \\(grep\\) — Review`),
+        expect.stringMatching(/^\+3 more/),
+      ]),
+    );
+  });
+
+  it.each([
+    ["one that just fits and one that is cut to the same text", "Review API"],
+    ["those whose rows differ only in how much of the agent's name fits", "Review UI"],
+  ])("tells tasks of one agent apart, such as %s", (_which, task) => {
+    const tasks = tasksOf([task, `${task} docs`, "Check auth", "Check tests"]);
+
+    expect(takingTurns(tasks, "powershell").map(([row]) => row)).toEqual([
+      expect.stringMatching(/^▶ sco… running #1 \(powershell\) — Review/),
+      expect.stringMatching(/^▶ sco… running #2 \(powershell\) — Review/),
+      "▶ sco… running (powershell) — Check auth",
+      "▶ sco… running (powershell) — Check test",
+    ]);
+    expect(numbers(tasks, 40)).toEqual([" #1", " #2"]);
+    expect(numbers(tasks, 100)).toEqual([]);
+  });
+
+  it("does not number the same task of two agents whose names start alike while the names can be told apart", () => {
+    const tasks = ["scout", "scorer"].flatMap((agent) => tasksOf(["Review UI"], agent));
+
+    expect(numbers(tasks, 40)).toEqual([]);
+    expect(numbers(tasks, 100)).toEqual([]);
+  });
+
+  it("numbers tasks whose rows differ only in a blank at the end", () => {
+    expect(numbers(tasksOf(["Review UI", "Review UI docs"], "docs"), 40)).toEqual([" #1", " #2"]);
+  });
+
+  it("keeps the number of a task whatever its status and tools, and however few rows there are", () => {
+    const tools = [{ name: "search_everything", state: "running" as const }];
+    const [auth, billing, cache, docs] = similar as [TaskView, TaskView, TaskView, TaskView];
+    const later = [{ ...auth, status: "completed" as const }, { ...billing, tools }, cache, docs];
+
+    expect(numbers(similar, 40)).toEqual([" #1", " #2", " #3", " #4"]);
+    expect(numbers(later, 40)).toEqual([" #1", " #2", " #3", " #4"]);
+    expect(numbers(later, 40, 3)).toEqual([" #2", " #3"]);
+    expect(numbers(similar, 20)).toEqual([" #1", " #2", " #3", " #4"]);
+  });
+
+  it("numbers only the tasks that cannot be told apart in the width", () => {
+    const [auth, , , docs] = similar as [TaskView, TaskView, TaskView, TaskView];
+
+    expect(numbers(similar, 100)).toEqual([]);
+    expect(numbers([auth, docs, { ...auth, id: "5" }], 100)).toEqual([" #1", " #5"]);
+    expect(numbers([auth, { ...docs, task: "Update the docs" }, { ...docs, agent: "writer" }], 40)).toEqual([]);
+  });
+
+  it("names the running one of four similar tasks on a small screen as each of them finishes", async () => {
+    const pi = await openPiRunning([{ tasks: similarTasks.map(scout) }], { size: SMALL, started: 4 });
+    for (const task of similarTasks) await pi.report(task, "grep");
+
+    for (const [index, task] of similarTasks.entries()) {
+      expect(pi.screen()).toMatch(new RegExp(`^▶ sco\\S* running #${index + 1} \\(grep\\) — Review`, "m"));
+      await pi.finish(task);
+    }
+  });
+
   it("lists a finished task as completed until the conversation shows its result", async () => {
     const pi = await openPiRunning(overlappingCalls);
 
@@ -731,6 +813,13 @@ describe("the saved outcomes of a call", () => {
       "Done",
     ],
     [
+      "a reported thinking level that does not exist",
+      auth,
+      "single",
+      [{ ...ended(auth), reportedThinkingLevel: "fake" as ThinkingLevel }],
+      "Done",
+    ],
+    [
       "a batch that was a single task whose reply looks like that of a batch",
       auth,
       "parallel",
@@ -972,6 +1061,7 @@ describe("the saved outcomes of a call", () => {
     ...digestChanges,
     ["no position for its only task", withoutPositions] as const,
     ...withOddTraces,
+    ["a reply that cannot be read", withUnreadableReply] as const,
   ])("are confirmed by details that another extension gave %s", (_what, change) => {
     // The call asked for another task, so that nothing but the details can confirm the record.
     const turn = parentTurn(billing);
@@ -1023,6 +1113,7 @@ describe("the saved outcomes of a call", () => {
       "1 completed",
       [],
     ],
+    ["out when it cannot be read from the details", "Auth is fine", withUnreadableReply, "1 completed", []],
     [
       "not replaced by another one in the details",
       "Auth is broken",
@@ -1152,6 +1243,20 @@ describe("the saved outcomes of a call", () => {
       expectOnceInOrder(rows, testCase[5]);
       expect(rows.join("\n")).toContain("$123.0000");
       expect(rows.join("\n")).not.toContain("$99");
+    });
+
+    it("of a batch that was too long, and marks those of tasks that did not complete as partial", () => {
+      const tasks = [
+        { ...ended(auth), output: report },
+        { ...ended(billing, "failed"), ...partial, error: "Overloaded" },
+        { ...ended(auth, "cancelled"), ...partial },
+        { ...ended(billing, "failed"), error: "Overloaded" },
+      ];
+      const rows = groupAfter(["", { tasks: [auth, billing, auth, billing] }, "parallel", tasks, tooLong, []]);
+
+      expect(rows[0]).toBe("Subagents: 1 completed · 2 failed · 1 cancelled");
+      const labeled = ["Partial reply of a task", partial.output];
+      expectOnceInOrder(rows, ["END REPORT", "Error: Overloaded", ...labeled, ...labeled, "Error: Overloaded"]);
     });
 
     const otherRequest = scout("Review docs");

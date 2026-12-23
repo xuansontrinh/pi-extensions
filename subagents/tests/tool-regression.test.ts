@@ -1,6 +1,7 @@
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import { DEFAULT_MAX_LINES } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
 import { runAgent } from "../src/runner.js";
 import type { SubagentConfig } from "../src/types.js";
@@ -149,6 +150,53 @@ describe("request validation", () => {
   });
 });
 
+describe("a call that names an agent whose definition was skipped", () => {
+  const broken = { agent: "broken", task: "Look" };
+
+  async function sessionWithBrokenAgent() {
+    const { home, call } = await session();
+    answerRuns(() => completed("done"));
+    const filePath = await writeAgent(globalAgentsDir(home), "broken", ["thinkingLevel: extreme"]);
+    return { home, call, filePath, reason: `${filePath}: Unknown thinkingLevel "extreme"` };
+  }
+
+  it("fails with the agents there are and the reason why the file was skipped", async () => {
+    const { call, reason } = await sessionWithBrokenAgent();
+
+    const error = await call(broken).catch((thrown: Error) => thrown.message);
+
+    expect(error).toContain(
+      'Unknown agent "broken". Available agents: scout (global), local (project). Skipped files:',
+    );
+    expect(error).toContain(reason);
+    expect(runAgent).not.toHaveBeenCalled();
+  });
+
+  it("fails only its own task in a batch, and does not affect calls of other agents", async () => {
+    const { call, reason } = await sessionWithBrokenAgent();
+
+    expect(textOf(await call())).toBe("done");
+    expect(JSON.parse(textOf(await call({ tasks: [broken, { agent: "scout", task: "Look" }] })))).toEqual([
+      { agent: "broken", status: "failed", error: expect.stringContaining(reason) },
+      { agent: "scout", status: "completed", output: "done" },
+    ]);
+  });
+
+  it("names the file of the agent first and cuts the rest of a long list, without excerpts of the files", async () => {
+    const { home, call, reason } = await sessionWithBrokenAgent();
+    for (let index = 0; index < 40; index++) {
+      await writeFileIn(globalAgentsDir(home), `another-${index}.md`, "---\nname: [SECRET\n---\n");
+    }
+
+    const error = await call(broken).catch((thrown: Error) => thrown.message);
+
+    expect(error).toContain(`Skipped files: ${reason}`);
+    expect(error).toMatch(/another-\d+\.md: Invalid YAML frontmatter: .* at line \d+, column \d+; /);
+    expect(error).toMatch(/^.{2000,2200}…$/);
+    expect(error).not.toContain("SECRET");
+  });
+});
+
 describe("a failed single task", () => {
   it("returns the error to the parent as an error result, without a copy of it in the details", async () => {
     const { call } = await session();
@@ -160,6 +208,29 @@ describe("a failed single task", () => {
     expect(textOf(result)).toContain("model exploded");
     expect(result.details).toMatchObject({ tasks: [{ status: "failed" }] });
     expect(JSON.stringify(result.details)).not.toContain("model exploded");
+  });
+});
+
+describe("a reply that ends with a newline", () => {
+  it("is returned unchanged at Pi's line limit", async () => {
+    const { call } = await session();
+    const reply = "x\n".repeat(DEFAULT_MAX_LINES);
+    answerRuns(() => completed(reply));
+
+    const result = await call();
+
+    expect(result.content).toEqual([{ type: "text", text: reply }]);
+    expect(result.isError).not.toBe(true);
+  });
+
+  it("is refused one line over Pi's line limit, with the line count Pi would report", async () => {
+    const { call } = await session();
+    answerRuns(() => completed("x\n".repeat(DEFAULT_MAX_LINES + 1)));
+
+    const result = await call();
+
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain(`${DEFAULT_MAX_LINES + 1} lines, over the limit`);
   });
 });
 

@@ -8,6 +8,8 @@ import {
   openPiRunning,
   scout,
   sequence,
+  SHARED_ID,
+  sharingId,
   shownGroups,
   type Pi,
 } from "./support/display.js";
@@ -15,18 +17,8 @@ import { scoutHome } from "./support/inspection.js";
 
 vi.mock("../src/runner.js");
 
-// `delegate` numbers its calls and sends all of them to the subagent tool.
-vi.mock("@earendil-works/pi-ai", async (importOriginal) => {
-  const ai = await importOriginal<typeof import("@earendil-works/pi-ai")>();
-  const fauxToolCall: typeof ai.fauxToolCall = (name, { id, ...input }, options) =>
-    ai.fauxToolCall("path" in input ? "read" : name, input, id ? { id: String(id) } : options);
-  return { ...ai, fauxToolCall };
-});
-
-const SHARED = "shared-id";
 const NOTES = "Contents of the notes";
 const readNotes = { path: "notes.md" };
-const sharing = <T extends object>(call: T) => ({ ...call, id: SHARED });
 
 /** The wording is free, but has to say that something shown may be wrong. */
 const WARNING =
@@ -45,8 +37,8 @@ const answerReads =
 
 describe("a subagent call and a call of another tool that share an ID in one turn", { timeout: 30_000 }, () => {
   const ANSWER = answerTo("Review auth");
-  const subagentCall = sharing(scout("Review auth"));
-  const readCall = sharing(readNotes);
+  const subagentCall = sharingId(scout("Review auth"));
+  const readCall = sharingId(readNotes);
 
   describe.each([
     ["the subagent call first", [subagentCall, readCall]],
@@ -75,7 +67,7 @@ describe("a subagent call and a call of another tool that share an ID in one tur
       expect(
         replies.map(({ toolName, content }) => [toolName, ...sequence(JSON.stringify(content), [ANSWER, NOTES])]),
       ).toEqual(expected);
-      expect(replies.map(({ toolCallId }) => toolCallId)).toEqual([SHARED, SHARED]);
+      expect(replies.map(({ toolCallId }) => toolCallId)).toEqual([SHARED_ID, SHARED_ID]);
       expect(context.map(({ role }) => role)).toEqual(["user", "assistant", "toolResult", "toolResult"]);
       expect(JSON.stringify(context)).not.toMatch(WARNING);
     });
@@ -99,9 +91,9 @@ describe("the warning about a shared ID", { timeout: 30_000 }, () => {
 
   it.each<[string, Calls[]]>([
     ["calls with different IDs", [[scout("Review auth"), readNotes]]],
-    ["subagent calls that share an ID", [[sharing(scout("Review auth")), sharing(scout("Review billing"))]]],
-    ["an ID that another tool uses in a later turn", [[sharing(scout("Review auth"))], [sharing(readNotes)]]],
-    ["calls of other tools that share an ID", [[sharing(readNotes), sharing(readNotes), scout("Review auth")]]],
+    ["subagent calls that share an ID", [[sharingId(scout("Review auth")), sharingId(scout("Review billing"))]]],
+    ["an ID that another tool uses in a later turn", [[sharingId(scout("Review auth"))], [sharingId(readNotes)]]],
+    ["calls of other tools that share an ID", [[sharingId(readNotes), sharingId(readNotes), scout("Review auth")]]],
   ])("is not given for %s, but is for a later collision", async (_name, turns) => {
     const pi = await openPi(await scoutHome(), { extensions: [answerReads()] });
     async function run(calls: Calls) {
@@ -114,7 +106,7 @@ describe("the warning about a shared ID", { timeout: 30_000 }, () => {
     for (const calls of turns) await run(calls);
     expect(shownText(pi)).not.toMatch(WARNING);
 
-    await run([sharing(scout("Review docs")), sharing(readNotes)]);
+    await run([sharingId(scout("Review docs")), sharingId(readNotes)]);
     expect(shownText(pi)).toMatch(WARNING);
     expect(sequence((await shownGroups(pi)).at(-1)!, [answerTo("Review docs"), NOTES])).toEqual([
       answerTo("Review docs"),

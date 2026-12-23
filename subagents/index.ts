@@ -21,6 +21,7 @@ import {
   GROUP_ENTRY,
   isSavedRun,
   latestReplyId,
+  latestResults,
   OUTCOMES_ENTRY,
   savedResults,
   sharesIdWithOtherTool,
@@ -43,6 +44,8 @@ interface StartedCall {
   /** Whether its tasks have ended, so that their outcomes were recorded. */
   isRecorded: boolean;
   hasResult: boolean;
+  /** Whether the inspector has the result that Pi saved. */
+  isFinalized: boolean;
 }
 
 /** Fullscreen keeps one row for the transcript and up to three for Pi's footer: the third holds extension statuses. */
@@ -90,6 +93,23 @@ export default function subagentExtension(pi: ExtensionAPI): void {
       if (session?.tool === tool) session = undefined;
     });
     return { tool, controller, calls: new Set<Promise<unknown>>() };
+  }
+
+  const currentBoard = () => session?.tool.then(({ board }) => board).catch(() => undefined);
+
+  /**
+   * Pi has no event for a saved result, and other extensions can change it until then. But Pi saves it before the redraw
+   * that it requests for the result, so the inspector calls this whenever it is drawn.
+   */
+  function finalizeSavedCalls(board: SubagentTool["board"], session: ExtensionContext["sessionManager"]) {
+    if (!startedCalls.some(({ isSubagent, hasResult, isFinalized }) => isSubagent && hasResult && !isFinalized)) return;
+    const subagentCalls = startedCalls.filter(({ isSubagent }) => isSubagent);
+    for (const [index, result] of latestResults(session).entries()) {
+      const call = subagentCalls[index]!;
+      if (call.isFinalized) continue;
+      call.isFinalized = true;
+      board.finalize(call.tasks, result);
+    }
   }
 
   pi.registerTool<typeof SUBAGENT_TOOL.parameters, unknown>({
@@ -174,7 +194,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
     if (parentToolCallId) return;
     const place = { replyId: latestReplyId(ctx.sessionManager), position: startedCalls.length };
     const isSubagent = toolName === SUBAGENT_TOOL.name;
-    startedCalls.push({ place, isSubagent, tasks: [], isRecorded: false, hasResult: false });
+    startedCalls.push({ place, isSubagent, tasks: [], isRecorded: false, hasResult: false, isFinalized: false });
     if (ctx.mode !== "tui" || !isSubagent || hasLiveArea) return;
     hasLiveArea = true;
     ctx.ui.setWidget(LIVE_AREA, (tui, theme) =>
@@ -195,11 +215,18 @@ export default function subagentExtension(pi: ExtensionAPI): void {
     pi.appendEntry(OUTCOMES_ENTRY, describeOutcomes(call.place, describeCall("none", [], message)));
   });
   // Pi has saved the results by then, and other extensions can no longer change them.
-  pi.on("turn_end", ({ entries }, ctx) => {
+  pi.on("turn_end", async ({ entries }, ctx) => {
+    const subagentCalls = startedCalls.filter(({ isSubagent }) => isSubagent);
     startedCalls = [];
     if (hasLiveArea) {
       hasLiveArea = false;
       ctx.ui.setWidget(LIVE_AREA, undefined);
+    }
+    if (subagentCalls.length > 0) {
+      const board = await currentBoard();
+      const results = latestResults(ctx.sessionManager);
+      // Also those already finalized, because a record that was saved since can contradict theirs.
+      subagentCalls.forEach(({ tasks }, index) => board?.finalize(tasks, results[index]));
     }
     const groups = ungroupedTurns(ctx.sessionManager).map((data) => ({
       type: "custom" as const,
@@ -221,12 +248,13 @@ export default function subagentExtension(pi: ExtensionAPI): void {
   pi.registerCommand("subagents", {
     description: "Inspect the tasks of the subagent tool, read-only. Escape returns.",
     async handler(_args, ctx) {
-      if (!ctx.hasUI) return;
-      const board = await session?.tool.then(({ board }) => board).catch(() => undefined);
+      if (ctx.mode !== "tui") return;
+      const board = await currentBoard();
       if (!board || board.list().length === 0) {
         ctx.ui.notify("No subagent tasks have run in this session.", "info");
         return;
       }
+      const { sessionManager } = ctx;
       const open = (overlay: boolean) =>
         ctx.ui.custom<"needs overlay" | void>(
           (tui, _theme, _keybindings, done) => {
@@ -252,8 +280,11 @@ export default function subagentExtension(pi: ExtensionAPI): void {
               // Without this, the page keys scroll the fullscreen transcript instead.
               capturesViewportInput: true,
               // A dialog that takes the focus is drawn below the overlay, so the overlay makes way for it.
-              render: (width) =>
-                regular && regular.getFocusedComponent() !== component ? [] : inspector.render(width),
+              render(width) {
+                if (regular && regular.getFocusedComponent() !== component) return [];
+                finalizeSavedCalls(board, sessionManager);
+                return inspector.render(width);
+              },
               handleInput(data) {
                 inspector.handleInput(data);
                 tui.requestRender();

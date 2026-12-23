@@ -191,6 +191,7 @@ async function openInspector(command: RegisteredCommand | undefined, home: Home,
   );
   const ctx = lenient({
     cwd: home.cwd,
+    mode: hasUI ? "tui" : "print",
     hasUI,
     isProjectTrusted: () => true,
     ui: lenient({ custom, notify: vi.fn() }),

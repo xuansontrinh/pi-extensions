@@ -1,5 +1,5 @@
 import type { MessageUsage, SubagentEvent } from "./events.js";
-import type { ToolActivity, Usage } from "./types.js";
+import type { ThinkingLevel, ToolActivity, Usage } from "./types.js";
 
 type AssistantMessage = Extract<SubagentEvent, { type: "assistant_message" }>;
 
@@ -45,6 +45,7 @@ export function createExecutionState() {
   let attempt = newAttempt();
   let aborted = false;
   let protocolError: string | undefined;
+  let reportedThinkingLevel: ThinkingLevel | undefined;
   /** Only those of the latest attempt can be running. */
   let tools: Tool[] = [];
 
@@ -125,6 +126,7 @@ export function createExecutionState() {
               addUsage(total, streaming && isZero(event.usage) ? streaming.usage : event.usage).turns++;
               attempt.draft = event.text || streamedText() || attempt.draft;
               attempt.message = event;
+              reportedThinkingLevel = event.thinkingLevel ?? reportedThinkingLevel;
               attempt.awaitsReply = event.requestsTool === true || (attempt.awaitsReply && !isComplete(event));
               attempt.streaming = undefined;
             } else {
@@ -142,6 +144,9 @@ export function createExecutionState() {
     usage(): Usage {
       return attempt.streaming ? addUsage({ ...total }, attempt.streaming.usage) : { ...total };
     },
+
+    /** The level of the latest response that names one. */
+    reportedThinkingLevel: () => reportedThinkingLevel,
 
     /** Text of the latest attempt, whether or not it completed. */
     partialText(): string | undefined {

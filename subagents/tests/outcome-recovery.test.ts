@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
-import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { completed, failed } from "./support/delegation.js";
 import {
   countsIn,
@@ -13,18 +13,10 @@ import {
   tasks,
   type Pi,
 } from "./support/display.js";
+import { inEveryView, interceptExit, noticesIn, statusesIn, statusIn, type Session } from "./support/outcomes.js";
 
 vi.mock("../src/runner.js");
 
-// `delegate` sends all calls to the subagent tool.
-vi.mock("@earendil-works/pi-ai", async (importOriginal) => {
-  const ai = await importOriginal<typeof import("@earendil-works/pi-ai")>();
-  const fauxToolCall: typeof ai.fauxToolCall = (name, input, options) =>
-    ai.fauxToolCall("path" in input ? "read" : name, input, options);
-  return { ...ai, fauxToolCall };
-});
-
-type Session = Awaited<ReturnType<typeof openSavedPi>>;
 type Calls = Parameters<Pi["delegate"]>[0];
 
 const REPLIES = ["Tokens expire late", "Totals are right", "Keys may collide", "Links work"];
@@ -32,24 +24,9 @@ const REPLACEMENT = "Two findings, details withheld";
 const KNOWN = [REPLACEMENT, ...REPLIES];
 const batch = [{ tasks: overlappingCalls }];
 
-const UNAVAILABLE = /individual\s+(task\s+)?status(es)?\s+((is|are)\s+)?(unavailable|not\s+available)/gi;
-const SHOWN_AS = { completed: /completed|✓/, failed: /failed|✗/, cancelled: /cancelled|⊘/ };
-const statusIn = (rows: string) => Object.entries(SHOWN_AS).find(([, shown]) => shown.test(rows))?.[0];
-const noticesIn = (group: string) => group.match(UNAVAILABLE) ?? [];
-
 async function finishAll(pi: Pi, outcomes = REPLIES.map(completed)) {
   for (const run of [...pi.runs]) await pi.finish(run.options.task, outcomes[tasks.indexOf(run.options.task)]);
   await pi.parentReplied();
-}
-
-async function inEveryView({ pi, resume }: Session, check: (shown: Pi) => Promise<void>) {
-  for (const open of [async () => pi, resume]) {
-    const shown = await open();
-    for (const change of [shown.settle, shown.toggleExpansion, shown.replaceRows]) {
-      await change();
-      await check(shown);
-    }
-  }
 }
 
 interface SavedRecord {
@@ -97,9 +74,8 @@ function interceptRecords({ sessionManager }: Session, task: string, change: (re
 
 /** All tasks have completed, so any other status is a guess. */
 function expectStatuses(group: string, unavailable: string[]) {
-  for (const { task } of overlappingCalls) {
-    expect(statusIn(rowsOf(task, group))).toBe(unavailable.includes(task) ? undefined : "completed");
-  }
+  const expected = overlappingCalls.map(({ task }) => (unavailable.includes(task) ? undefined : "completed"));
+  expect(statusesIn(group)).toEqual(expected);
   expect(noticesIn(group)).toHaveLength(unavailable.length);
   expect(group).not.toMatch(/failed|✗|cancelled|⊘/);
 }
@@ -213,9 +189,7 @@ describe("a saved outcome record with matching checksums", { timeout: 30_000 }, 
     ["text as usage", each({ usage: "free" })],
     ["text as cost", (saved) => saved.map((task) => ({ ...task, usage: { ...task.usage, cost: "free" } }))],
   ])("but %s leaves the combined result once, with a notice instead of statuses", async (_name, change) => {
-    // Pi exits when a render throws, which would take the other tests down with it.
-    const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never);
-    onTestFinished(() => exit.mockRestore());
+    const exit = interceptExit();
     const session = await openSavedPi({ extensions: [rewriteResults("message_end", () => REPLACEMENT)] });
     const records = interceptRecords(session, tasks[0]!, (record) => withTasks(record, change(record.outcomes.tasks)));
     await session.pi.delegate(batch, 3);
@@ -257,8 +231,7 @@ describe("a result whose tool name another extension changes", { timeout: 30_000
 
       await inEveryView(session, async (shown) => {
         const group = await expectOneGroup(shown, shownReplies, KNOWN);
-        const statuses = overlappingCalls.map(({ task }) => statusIn(rowsOf(task, group)));
-        expect(statuses).toEqual(outcomes.map(({ status }) => status));
+        expect(statusesIn(group)).toEqual(outcomes.map(({ status }) => status));
         expect(noticesIn(group)).toEqual([]);
       });
     });

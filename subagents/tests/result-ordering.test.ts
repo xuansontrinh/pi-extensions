@@ -95,7 +95,6 @@ describe("results of overlapping calls", { timeout: 20_000 }, () => {
     await pi.finish("Review auth");
     await pi.parentReplied();
 
-    // A small screen can cut the previews short, so the group is read there while expanded.
     await pi.toggleExpansion();
     await expectOneGroup(pi, answers);
     pi.resize(LARGE);

@@ -48,8 +48,9 @@ You are a scout. Report the files and functions involved, with line numbers. Do 
 The Markdown body is the agent's instructions, added to its system prompt.
 
 - With no `tools` field the agent gets no tools. Wildcards, `+name`/`-name` selections and unknown names are rejected.
-- A file with invalid frontmatter is skipped. If a call names an agent that was not found, the error lists the agents
-  that were.
+- A file that cannot be read or has invalid frontmatter is skipped. If a call names an agent that was not found, the
+  error lists the agents that were, then each skipped file with the reason. A long list of skipped files is cut; a file
+  named after the agent, such as `scout.md` for `scout`, comes first.
 - A project agent with the same name as a global one replaces it.
 
 Each child starts with a fresh conversation, the agent's instructions and its tools. Extensions, MCP, skills and prompt
@@ -118,7 +119,8 @@ project agent that has no explicit trust.
 
 While tasks run, an area above the editor shows each one as queued, running, completed, failed or cancelled, with its
 live tool activity, elapsed time, token usage, cost, thinking level and model. On a small screen it lists the running
-tasks first, counts the rest and shortens long agent names.
+tasks first, counts the rest and shortens long agent names. The thinking level shows what the child Pi process reports.
+Until it reports a level, the display shows the requested level.
 
 The conversation keeps a label for each call. Once all calls of a parent turn have finished, one group shows their
 results in the order the calls were made, with the outcome, usage and cost of each task and the start of its reply.
@@ -160,14 +162,19 @@ Run `/subagents` in the interactive terminal to open a read-only view of one tas
 | PgUp / PgDn  | Scroll the output by a page         |
 | Escape       | Return to the parent                |
 
+The title, such as `Task 2/100 · scout · completed #7`, starts with the task's position among the tasks that are still kept
+and ends with its number. The view keeps the latest 100 tasks and drops the oldest finished ones first, so the position
+can change. The number stays the same until the session is reloaded or replaced. The area above the editor adds it to
+tasks that would otherwise look alike.
+
 The view shows only the user-visible output, never private reasoning, and tasks keep running while it is open. It
 cannot steer, message, cancel or take over a task. It has no keyboard shortcut of its own. Without an interactive
 terminal the tool works and `/subagents` does nothing.
 
 ## Troubleshooting
 
-- **`Unknown agent`**: the file is not in `~/.pi/agent/agents/` or `.pi/agents/`, has no `.md` extension, or its
-  frontmatter lacks `name` or `description`.
+- **`Unknown agent`**: the file is not in `~/.pi/agent/agents/` or `.pi/agents/`, has no `.md` extension, or was
+  skipped. The error gives the reason for each file under `Skipped files`.
 - **`requires user approval`**: a project agent needs explicit trust or your approval; see Trust and permissions.
 - **`unsupported tool`**: `tools` names something other than the built-in tools listed above.
 - **`subagents.json` errors**: see [Configure limits](#configure-limits) for the values it accepts.

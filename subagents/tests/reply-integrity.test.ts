@@ -1,9 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { createEventParser } from "../src/events.js";
+import { parse, updatesReporting } from "./support/parse-events.js";
 import { agentEnd, assistantEnd, jsonl, settled } from "./support/pi-events.js";
 import { runToEnd } from "./support/run-agent.js";
-
-const parse = (...records: unknown[]) => createEventParser().write(Buffer.from(jsonl(...records)));
 
 const toolCall = { type: "toolCall", id: "call_1", name: "bash", arguments: { command: "ls" } };
 const requestingTool = (stopReason: string) =>
@@ -13,11 +11,7 @@ const toolStart = { type: "tool_execution_start", toolCallId: "call_1", toolName
 const toolUpdate = { ...toolStart, type: "tool_execution_update", partialResult: { content: [] } };
 const toolEnd = { type: "tool_execution_end", toolCallId: "call_1", toolName: "bash", isError: false };
 
-const streamUpdate = (assistantMessageEvent: unknown, usage: unknown = { input: 100, output: 1 }) => ({
-  type: "message_update",
-  usage,
-  assistantMessageEvent,
-});
+const streamUpdate = updatesReporting({ input: 100, output: 1 });
 
 const thinkingDelta = { type: "thinking_delta", contentIndex: 0, delta: "considering" };
 

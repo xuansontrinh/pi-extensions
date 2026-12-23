@@ -22,12 +22,14 @@ import { completed, holdRuns, startedTasks, type Home } from "./delegation.js";
 import { KEYS, patient, scoutHome } from "./inspection.js";
 
 export const LARGE = { columns: 100, rows: 30 };
+/** Can cut previews short, so results are read there while expanded. */
 export const SMALL = { columns: 40, rows: 10 };
 export const EXPAND = "\x0f";
 export const PARENT_REPLY = "The parent has replied.";
 
 type Size = typeof LARGE;
-type Call = Parameters<typeof fauxToolCall>[1];
+/** Calls are numbered unless they have an `id`, and go to the read tool instead of a subagent if they have a `path`. */
+type Call = Parameters<typeof fauxToolCall>[1] & { id?: string };
 
 const TOKEN = /\x1b\[([0-9;?]*)[ -/]*([@-~])|\x1b[\]_P^][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[^[]|[\r\n]|[^\x1b\r\n]+/g;
 
@@ -211,7 +213,9 @@ export async function openPi(
 
     async delegate(calls: Call[], started = calls.length, ...laterTurns: Call[][]) {
       const turns = [calls, ...laterTurns].map((turnCalls) => {
-        const toolCalls = turnCalls.map((call, index) => fauxToolCall("subagent", call, { id: `call-${index + 1}` }));
+        const toolCalls = turnCalls.map(({ id, ...input }, index) =>
+          fauxToolCall("path" in input ? "read" : "subagent", input, { id: id ?? `call-${index + 1}` }),
+        );
         return fauxAssistantMessage(toolCalls, { stopReason: "toolUse" });
       });
       parent.setResponses([...turns, reply]);
@@ -304,8 +308,21 @@ export function gate() {
   return { open, opened };
 }
 
+export type ResultHook = "tool_result" | "message_end";
+
+export const changeDetails =
+  (hook: ResultHook, change: (details: any) => any): ExtensionFactory =>
+  (pi) => {
+    if (hook === "tool_result") pi.on(hook, ({ details }) => ({ details: change(details) }));
+    else {
+      pi.on(hook, ({ message }) =>
+        message.role === "toolResult" ? { message: { ...message, details: change(message.details) } } : undefined,
+      );
+    }
+  };
+
 export const rewriteResults =
-  (hook: "tool_result" | "message_end", change: (text: string) => string, ready?: Promise<void>): ExtensionFactory =>
+  (hook: ResultHook, change: (text: string) => string, ready?: Promise<void>): ExtensionFactory =>
   (pi) => {
     const rewrite = async (content: readonly { type: string; text?: string }[]) => {
       await ready;
@@ -324,6 +341,9 @@ export const rewriteResults =
 export const answerTo = (task: string) => `Answer to ${task}`;
 
 export const scout = (task: string) => ({ agent: "scout", task });
+
+export const SHARED_ID = "shared-id";
+export const sharingId = <T extends object>(call: T) => ({ ...call, id: SHARED_ID });
 
 export const tasks = ["Review auth", "Review billing", "Review cache", "Review docs"];
 export const overlappingCalls = tasks.slice(0, 3).map(scout);
