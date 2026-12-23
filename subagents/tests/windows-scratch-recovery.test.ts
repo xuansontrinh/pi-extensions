@@ -11,7 +11,7 @@ import { checkAndRetireScratch, listScratchEntries, removeRetiredScratch } from 
 import { isolateTempDir } from "./support/isolated-run.js";
 import { agentEnd, assistantEnd, jsonl, sessionHeader, settled } from "./support/pi-events.js";
 import { onPlatform } from "./support/platform.js";
-import { expectGone, readPid } from "./support/processes.js";
+import { expectGone, isAlive, killRecordedProcessesOnFinish, readPid } from "./support/processes.js";
 import { standInPi, type Step } from "./support/stand-in-pi.js";
 import { makeTempDir, writeFileIn } from "./support/temp-dir.js";
 
@@ -238,23 +238,65 @@ describe.skipIf(process.platform !== "win32")("native Windows compiler scratch r
   const hanging: Step[] = [{ ready: true }, { hang: true }];
   const answering: Step[] = [{ stdout: jsonl(sessionHeader, assistantEnd("The answer"), agentEnd(), settled()) }];
 
+  /**
+   * Windows ends the children of a Node process with it, unless they are detached. A detached process has no console,
+   * which PowerShell may need, so what gets detached is a Node process that starts the launcher.
+   */
+  const relay = `
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const [command, ...args] = process.argv.slice(1);
+writeFileSync("relay.pid", String(process.pid));
+const launcher = spawn(command, args, { stdio: "inherit", windowsHide: true });
+writeFileSync("launcher.pid", String(launcher.pid));`;
+  // The launcher is the first process that a run spawns.
+  const relayLauncher = `
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+const { spawn } = childProcess;
+childProcess.spawn = (command, args, options) => {
+  childProcess.spawn = spawn;
+  syncBuiltinESMExports();
+  const relayed = ["-e", ${JSON.stringify(relay)}, "--", command, ...args];
+  return spawn(process.execPath, relayed, { ...options, detached: true });
+};
+syncBuiltinESMExports();`;
+  const launcherOutlivesParent = ["--import", `data:text/javascript,${encodeURIComponent(relayLauncher)}`];
+
   /** Delegates from a parent process of its own, which can be killed without any of its cleanup. */
-  async function startParent(steps: Step[]) {
+  async function startParent(steps: Step[], nodeOptions: string[] = []) {
     const { dir, pi, readyFile } = await standInPi(steps);
-    const parent = spawn(process.execPath, [session, "run", dir, JSON.stringify(pi)], { stdio: "ignore" });
+    const parent = spawn(process.execPath, [...nodeOptions, session, "run", dir, JSON.stringify(pi)], {
+      stdio: "ignore",
+    });
     const exited = once(parent, "exit");
     async function kill() {
       parent.kill("SIGKILL");
       if (parent.exitCode === null && parent.signalCode === null) await exited;
     }
     onTestFinished(kill);
+    const piPid = () => readPid(join(dir, "pi.pid"));
     return {
+      dir,
       kill,
+      piPid,
       piReady: () => vi.waitFor(() => expect(existsSync(readyFile)).toBe(true), patient),
       async killPi() {
-        const pid = await readPid(join(dir, "pi.pid"));
-        process.kill(pid, "SIGKILL");
-        await expectGone(pid);
+        const pid = await piPid();
+        let refusal: unknown;
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch (error) {
+          // Windows may have ended it with its parent, or be doing so. Reported below unless it is gone.
+          refusal = error;
+        }
+        await vi.waitFor(
+          () =>
+            expect(() => process.kill(pid, 0), `Pi is still there. Killing it: ${refusal ?? "accepted"}`).toThrow(
+              expect.objectContaining({ code: "ESRCH" }),
+            ),
+          patient,
+        );
       },
       result: async () => {
         await exited;
@@ -300,15 +342,19 @@ describe.skipIf(process.platform !== "win32")("native Windows compiler scratch r
 
   it("keeps the scratch of a Pi that outlives its killed parent, however old, and does not report it", async () => {
     const area = await isolateArea();
-    const parent = await startParent(hanging);
+    const parent = await startParent(hanging, launcherOutlivesParent);
+    killRecordedProcessesOnFinish(parent.dir, ["relay.pid", "launcher.pid"]);
     await parent.piReady();
+    const pi = await parent.piPid();
     await parent.kill();
     const live = await directoriesIn(area);
     expect(live).not.toEqual([]);
     for (const name of live) await utimes(join(area, name), LONG_AGO, LONG_AGO);
+    expect(isAlive(pi)).toBe(true);
 
     expect(await reclaimCompilerScratch()).toEqual({ unverified: 0 });
     expect(await directoriesIn(area)).toEqual(live);
+    expect(isAlive(pi)).toBe(true);
   });
 
   it("removes an abandoned run while another Pi session is active and keeps the active one", async () => {
