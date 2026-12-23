@@ -104,7 +104,11 @@ export async function runningReviews(onUpdate?: (update: ToolResult) => void) {
   const session = await scoutSession();
   const cancel = new AbortController();
   const call = session.pi.execute(reviewTasks, interactiveContext(session.home.cwd), cancel.signal, onUpdate);
-  void call.catch(() => undefined);
+  const ended = call.catch(() => undefined);
+  onTestFinished(async () => {
+    await session.children.release();
+    await ended;
+  });
   await vi.waitFor(() => expect(session.children.launches()).toHaveLength(2), patient);
   return { ...session, cancel, call };
 }

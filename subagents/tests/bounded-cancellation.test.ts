@@ -40,7 +40,7 @@ describe("runAgent cancellation while a command holds the output channel", suite
     const run = await startRun(standIn);
 
     expectUnconfirmedCleanup(await run.cancel());
-    expect(await readdir(tmp)).toEqual([]);
+    expect(await readdir(tmp, { recursive: true, withFileTypes: true })).toEqual([]);
   });
 
   it("returns without success, with partial output and usage, when a command it cannot find keeps the channel open", async () => {
@@ -53,6 +53,6 @@ describe("runAgent cancellation while a command holds the output channel", suite
     expect(result.status).not.toBe("completed");
     expect(result).toMatchObject(partialResult);
     expect(result.output).toBeUndefined();
-    expect(await readdir(tmp)).toEqual([]);
+    expect(await readdir(tmp, { recursive: true, withFileTypes: true })).toEqual([]);
   });
 });

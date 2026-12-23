@@ -74,7 +74,7 @@ describe("runAgent launch", () => {
 
     await runAgent(runOptions(standIn, { cwd }));
 
-    expect((await standIn.readInvocation()).cwd).toBe(await realpath(cwd));
+    expect(await realpath((await standIn.readInvocation()).cwd)).toBe(await realpath(cwd));
   });
 
   it("starts a separate process for every task", async () => {
@@ -261,7 +261,7 @@ describe("runAgent cancellation and cleanup", () => {
 
     await (name === "cancellation" ? cancelOnceReady(standIn) : runAgent(runOptions(standIn)));
 
-    expect(await readdir(tmp)).toEqual([]);
+    expect(await readdir(tmp, { recursive: true, withFileTypes: true })).toEqual([]);
   });
 
   it("keeps partial output and usage when the child fails", async () => {

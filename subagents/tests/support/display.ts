@@ -360,7 +360,7 @@ export const rowsOf = (task: string, text: string) =>
  * expanded call, so a heading also needs a count or an outcome.
  */
 const GROUP_HEADING =
-  /^(?!.*Review )(?:(?=.*(?<!\/)\bsubagents?\b)(?=.*(?:[\d✓✗⊘]|completed|failed|cancelled|finished))|(?=.*\b\d+ (?:\w+ )?(?:agents?|tasks?|results?)\b)|(?=.*\b(?:agents|tasks|results)\b[^\w\n]*\d))/im;
+  /^(?!.*Review )(?:(?=.*(?<![\\/])\bsubagents?\b)(?=.*(?:[\d✓✗⊘]|completed|failed|cancelled|finished))|(?=.*\b\d+ (?:\w+ )?(?:agents?|tasks?|results?)\b)|(?=.*\b(?:agents|tasks|results)\b[^\w\n]*\d))/im;
 
 export const shownGroups = async (pi: Pi) =>
   (await pi.panes()).conversation

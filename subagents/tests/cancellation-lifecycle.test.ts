@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { suiteTimeout } from "./support/ownership.js";
 import { assistantEnd, jsonl } from "./support/pi-events.js";
 import { expectGone, isAlive, readPid } from "./support/processes.js";
 import { cancelOnceReady, type StandIn } from "./support/run-agent.js";
@@ -38,17 +39,21 @@ describe("runAgent cancellation waits for cleanup", () => {
     expect(isAlive(await readPid(standIn.leafPidFile))).toBe(false);
   });
 
-  it("returns cancelled after termination finishes successfully when the child exits before it does", async () => {
-    const standIn = await standInPi(exitsDuringCleanup);
-    const terminationFinished = join(standIn.dir, "termination-finished");
-    await stubTerminationTool("succeeds", terminationFinished);
+  it(
+    "returns cancelled after termination finishes successfully when the child exits before it does",
+    suiteTimeout,
+    async () => {
+      const standIn = await standInPi(exitsDuringCleanup);
+      const terminationFinished = join(standIn.dir, "termination-finished");
+      await stubTerminationTool("succeeds", terminationFinished);
 
-    const result = await cancelOnceReady(standIn);
+      const result = await cancelOnceReady(standIn);
 
-    expect(existsSync(terminationFinished)).toBe(true);
-    expect(result).toMatchObject({ status: "cancelled", ...partialResult });
-    expect(result.error).toBeUndefined();
-  });
+      expect(existsSync(terminationFinished)).toBe(true);
+      expect(result).toMatchObject({ status: "cancelled", ...partialResult });
+      expect(result.error).toBeUndefined();
+    },
+  );
 });
 
 async function cancelAndExpectUnconfirmed(standIn: StandIn, tmp: string): Promise<void> {
@@ -60,7 +65,7 @@ async function cancelAndExpectUnconfirmed(standIn: StandIn, tmp: string): Promis
   expect(result.error).toMatch(/may still be running/i);
   expect(result.output).toBeUndefined();
   await expectGone((await standIn.readInvocation()).pid);
-  expect(await readdir(tmp)).toEqual([]);
+  expect(await readdir(tmp, { recursive: true, withFileTypes: true })).toEqual([]);
 }
 
 describe("runAgent cancellation that cannot confirm termination", () => {
@@ -76,7 +81,7 @@ describe("runAgent cancellation that cannot confirm termination", () => {
   it.each([
     ["while the child is still running", partialWork],
     ["after the child has already exited", exitsDuringCleanup],
-  ])("returns failed with a warning when the termination tool fails %s", async (_when, steps) => {
+  ])("returns failed with a warning when the termination tool fails %s", suiteTimeout, async (_when, steps) => {
     const standIn = await standInPi(steps);
     const terminationFinished = join(standIn.dir, "termination-finished");
     await stubTerminationTool("fails", terminationFinished);

@@ -103,17 +103,16 @@ async function terminateUnix(
   signal: AbortSignal,
 ): Promise<void> {
   let signalFailure: Error | undefined;
-  const send = (target: number, name: NodeJS.Signals) => {
-    if (signal.aborted) return;
+  const send = (target: number, name: NodeJS.Signals): boolean => {
+    if (signal.aborted) return false;
     try {
-      process.kill(target, name);
+      return process.kill(target, name);
     } catch (error) {
       if (errorCode(error) !== "ESRCH") signalFailure ??= error as Error;
+      return false;
     }
   };
-  const signalGroup = (name: NodeJS.Signals) => {
-    if (alive) send(-pid, name);
-  };
+  const signalGroup = (name: NodeJS.Signals) => alive && send(-pid, name);
   const signalAll = (name: NodeJS.Signals, targets: number[]) => targets.forEach((target) => send(target, name));
 
   // Listed before anything is signalled: once the child exits, its descendants no longer link to it. A listing that
@@ -127,8 +126,9 @@ async function terminateUnix(
   } finally {
     inspection.release();
   }
-  signalGroup("SIGTERM");
-  signalAll("SIGTERM", found);
+  // Pi abandons its orderly shutdown on a second SIGTERM, so a child that the group signal reached gets no other.
+  const reached = signalGroup("SIGTERM");
+  signalAll("SIGTERM", reached ? found.filter((target) => target !== pid) : found);
   await waitForExit(exited, GRACE_MS, signal);
 
   // Descendants that ignore SIGTERM, or start during shutdown, outlive the child. Cleanup is only confirmed

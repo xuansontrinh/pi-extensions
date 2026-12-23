@@ -42,6 +42,18 @@ async function startChild(exitWhenStarted: boolean) {
 }
 
 describe.skipIf(process.platform === "win32")("terminateProcessTree descendants", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("asks the child to stop only once, and a descendant in its own process group individually", async () => {
+    const { child, marker, grandchild } = await startChild(false);
+    const kill = vi.spyOn(process, "kill");
+
+    await terminateProcessTree(child, marker);
+
+    const asked = kill.mock.calls.filter(([, signal]) => signal === "SIGTERM").map(([target]) => target);
+    expect(asked).toEqual([-child.pid!, grandchild]);
+  });
+
   it("has stopped a descendant that ignores SIGTERM by the time it resolves", async () => {
     const { child, marker, grandchild } = await startChild(false);
 

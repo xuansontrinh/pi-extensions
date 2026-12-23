@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, onTestFinished, vi } from "vitest";
 
@@ -32,19 +32,25 @@ export async function expectGone(pid: number): Promise<void> {
   await vi.waitFor(() => expect(isAlive(pid)).toBe(false), { timeout: 10_000 });
 }
 
-// Stops leftovers when an assertion fails before the code under test cleaned up.
+// Stops leftovers when an assertion fails before the code under test cleaned up. Waits for them to exit, since Windows
+// cannot remove the working directory of a running process.
 export function killRecordedProcessesOnFinish(
   dir: string,
   pidFiles = ["leaf.pid", "shell.pid", "pi.pid"],
   kill: typeof process.kill = (...args) => process.kill(...args),
 ): void {
-  onTestFinished(() => {
-    for (const name of pidFiles) {
+  onTestFinished(async () => {
+    const pids = pidFiles
+      .map((name) => join(dir, name))
+      .filter((file) => existsSync(file))
+      .map((file) => Number.parseInt(readFileSync(file, "utf8"), 10));
+    for (const pid of pids) {
       try {
-        kill(Number.parseInt(readFileSync(join(dir, name), "utf8"), 10), "SIGKILL");
+        kill(pid, "SIGKILL");
       } catch {
-        // The pid file was never written or the process already exited.
+        // The process already exited.
       }
     }
+    await Promise.all(pids.map(expectGone));
   });
 }
