@@ -10,7 +10,7 @@ import { createExecutionState } from "./execution-state.js";
 import { BUDGET_MS, isRunning, ownedLaunch, trackOwnership, until } from "./process-ownership.js";
 import { terminateProcessTree } from "./process-tree.js";
 import type { ResolvedTask } from "./resolve.js";
-import type { AgentDefinition, Usage } from "./types.js";
+import type { AgentDefinition, Progress, Usage } from "./types.js";
 
 export interface PiInvocation {
   command: string;
@@ -24,6 +24,8 @@ export interface RunOptions {
   cwd: string;
   signal?: AbortSignal;
   pi?: PiInvocation;
+  /** Called after each chunk of the child's output, for display only. */
+  onProgress?: (progress: Progress) => void;
 }
 
 export interface RunResult {
@@ -244,7 +246,10 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
       releaseChannelsAfterCleanup();
     };
 
-    child.stdout.on("data", (chunk: Buffer) => state.apply(parser.write(chunk)));
+    child.stdout.on("data", (chunk: Buffer) => {
+      state.apply(parser.write(chunk));
+      options.onProgress?.({ usage: state.usage(), output: state.partialText() ?? "", tools: state.tools() });
+    });
     child.stderr.on("data", (chunk: Buffer) => {
       stderr = (stderr + chunk.toString()).slice(-STDERR_LIMIT);
     });

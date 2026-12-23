@@ -1,4 +1,4 @@
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it, vi } from "vitest";
@@ -21,6 +21,7 @@ import {
   writeProjectAgent,
   type Home,
 } from "./support/delegation.js";
+import { writeFileIn } from "./support/temp-dir.js";
 
 vi.mock("../src/runner.js");
 
@@ -149,7 +150,7 @@ describe("request validation", () => {
 });
 
 describe("a failed single task", () => {
-  it("returns the error to the parent as an error result and keeps the details", async () => {
+  it("returns the error to the parent as an error result, without a copy of it in the details", async () => {
     const { call } = await session();
     answerRuns(() => failed("model exploded"));
 
@@ -157,7 +158,8 @@ describe("a failed single task", () => {
 
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain("model exploded");
-    expect(JSON.stringify(result.details)).toContain("model exploded");
+    expect(result.details).toMatchObject({ tasks: [{ status: "failed" }] });
+    expect(JSON.stringify(result.details)).not.toContain("model exploded");
   });
 });
 
@@ -225,6 +227,23 @@ describe("a call waiting for project agent approval", () => {
 
     await expect(pending).rejects.toThrow();
     expect(signals[0]?.aborted).toBe(true);
+  });
+
+  it("shows no control sequence of the agent's name or path in the dialog, and runs the agent as named", async () => {
+    const { home, call } = await session();
+    const name = "local\x1b[3J\x07";
+    const definition = `---\nname: ${JSON.stringify(name)}\ndescription: Looks\n---\n`;
+    const filePath = await writeFileIn(join(home.cwd, ".pi", "agents"), "local\x9b2J.md", definition);
+    answerRuns(() => completed("done"));
+    const confirm = vi.fn(async (_title: string, _message: string) => true);
+
+    await call({ agent: name, task: "Look" }, toolContext(home.cwd, { hasUI: true, ui: { confirm } }));
+
+    const message = confirm.mock.calls[0]?.[1];
+    expect(message).toMatch(/"local ?" from .*local 2J\.md is repo-controlled/);
+    expect(message).not.toMatch(/\p{Cc}/u);
+    const agent = expect.objectContaining({ name, filePath });
+    expect(runAgent).toHaveBeenCalledWith(expect.objectContaining({ agent }));
   });
 
   it("does not hold up session shutdown", async () => {

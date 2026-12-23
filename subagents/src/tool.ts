@@ -7,6 +7,16 @@ import {
 import { discoverAgents, resolveAgent, UnknownAgentError, type Discovery, type ProjectTrust } from "./agents.js";
 import { until } from "./process-ownership.js";
 import { resolveTask, type ResolvedTask } from "./resolve.js";
+import {
+  describeCall,
+  failureHeading,
+  printable,
+  renderProgress,
+  TOO_LONG,
+  type CallDetails,
+  type TaskResult,
+  type TaskView,
+} from "./renderer.js";
 import { runAgent, type RunResult } from "./runner.js";
 import type { Scheduler } from "./scheduler.js";
 import {
@@ -15,8 +25,14 @@ import {
   type SubagentConfig,
   type SubagentTask,
   type ThinkingLevel,
+  type ToolActivity,
   type Usage,
 } from "./types.js";
+
+/** While a task runs and in the inspector, only the end of a long reply is kept. */
+const MAX_VIEW_CHARS = 50_000;
+/** A long session keeps only its most recent tasks. */
+const MAX_BOARD_TASKS = 100;
 
 const taskProperties = {
   agent: { type: "string", description: "Name of the agent to delegate to." },
@@ -55,17 +71,44 @@ export type ToolContext = Pick<
   "cwd" | "hasUI" | "isProjectTrusted" | "ui" | "model" | "thinkingLevel"
 >;
 
-export interface TaskReport extends RunResult {
-  agent: string;
-  task: string;
-  model?: string;
-  thinkingLevel?: ThinkingLevel;
+export interface ToolResult<Details = CallDetails> {
+  content: { type: "text"; text: string }[];
+  /** Pi saves both parts, so a finished call has a reply or error in its details only if the content does not hold it. */
+  details: Details;
+  isError?: boolean;
 }
 
-export interface ToolResult {
-  content: { type: "text"; text: string }[];
-  details: { results: TaskReport[] };
-  isError?: boolean;
+export type ToolProgress = ToolResult<{ mode: Request["mode"]; tasks: TaskView[] }>;
+export type ToolUpdate = (update: ToolProgress) => void;
+
+/** `removed` lists the tasks dropped to make room, which can include the updated one. */
+type BoardListener = (view: TaskView, removed: string[]) => void;
+
+/** The latest state of each task of a parent session, keyed by task identity. */
+export function createTaskBoard() {
+  const views = new Map<string, TaskView>();
+  const listeners = new Set<BoardListener>();
+
+  return {
+    list: (): TaskView[] => [...views.values()],
+
+    set(view: TaskView): void {
+      views.set(view.id, view);
+      const removed: string[] = [];
+      for (const [id, { status }] of views) {
+        if (views.size <= MAX_BOARD_TASKS) break;
+        if (status === "queued" || status === "running") continue;
+        views.delete(id);
+        removed.push(id);
+      }
+      for (const listener of listeners) listener(view, removed);
+    },
+
+    subscribe(listener: BoardListener): () => void {
+      listeners.add(listener);
+      return () => void listeners.delete(listener);
+    },
+  };
 }
 
 interface Request {
@@ -161,7 +204,9 @@ async function prepare(
           () =>
             ctx.ui.confirm(
               "Run project agent?",
-              `The project agent "${agent.name}" from ${agent.filePath} is repo-controlled. Only continue for repositories you trust.`,
+              printable(
+                `The project agent "${agent.name}" from ${agent.filePath} is repo-controlled. Only continue for repositories you trust.`,
+              ),
               { signal },
             ),
           signal,
@@ -192,38 +237,64 @@ async function prepare(
 
 const emptyUsage: Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 };
 
-async function runPrepared(
-  item: Prepared,
-  cwd: string,
-  scheduler: Scheduler,
-  signal: AbortSignal,
-): Promise<TaskReport> {
-  if ("unknownAgent" in item) {
-    const { agent, task } = item.request;
-    return { agent, task, status: "failed", error: item.unknownAgent, usage: emptyUsage };
-  }
-  const { request, agent, resolved } = item;
-  const report = {
-    agent: agent.name,
-    task: request.task,
-    ...(resolved.model && { model: resolved.model }),
-    ...(resolved.thinkingLevel && { thinkingLevel: resolved.thinkingLevel }),
-  };
-  try {
-    const result = await scheduler.schedule(
-      () => runAgent({ agent, task: request.task, resolved, cwd, signal }),
-      signal,
-    );
-    return { ...report, ...result };
-  } catch (error) {
-    if (signal.aborted) return { ...report, status: "cancelled", usage: emptyUsage };
-    return { ...report, status: "failed", error: (error as Error).message, usage: emptyUsage };
-  }
+function newView(id: string, item: Prepared): TaskView {
+  const { agent, task, model, thinkingLevel } = { ...item.request, ...("resolved" in item && item.resolved) };
+  const settings = { ...(model && { model }), ...(thinkingLevel && { thinkingLevel }) };
+  const view = { id, agent, task, ...settings, usage: emptyUsage, tools: [], output: "" };
+  if ("unknownAgent" in item) return { ...view, status: "failed", error: item.unknownAgent };
+  return { ...view, status: "queued" };
 }
 
-function errorText(report: TaskReport): string {
-  if (report.status === "cancelled") return "Cancelled before completion.";
-  return report.error || "The agent failed without an error message.";
+interface Run {
+  cwd: string;
+  scheduler: Scheduler;
+  signal: AbortSignal;
+  track(change: Partial<TaskView>): void;
+}
+
+/** Returns the complete output, of which the tracked view keeps only the end. */
+async function runPrepared(item: Prepared, { cwd, scheduler, signal, track }: Run): Promise<string> {
+  if ("unknownAgent" in item) return "";
+  const { agent, resolved, request } = item;
+  let tools: ToolActivity[] = [];
+  const start = () => {
+    track({ status: "running", startedAt: Date.now() });
+    return runAgent({
+      agent,
+      task: request.task,
+      resolved,
+      cwd,
+      signal,
+      onProgress({ usage, output, tools: latest }) {
+        tools = latest;
+        track({ usage, tools, output: output.slice(-MAX_VIEW_CHARS) });
+      },
+    });
+  };
+  let result: RunResult;
+  try {
+    result = await scheduler.schedule(start, signal);
+  } catch (error) {
+    result = signal.aborted
+      ? { status: "cancelled", usage: emptyUsage }
+      : { status: "failed", error: (error as Error).message, usage: emptyUsage };
+  }
+  const { status, usage, error, output = result.partialOutput ?? "" } = result;
+  track({
+    status,
+    endedAt: Date.now(),
+    usage,
+    // A run can end before its tools do.
+    tools: tools.filter(({ state }) => state !== "running"),
+    output: output.slice(-MAX_VIEW_CHARS),
+    ...(error && { error }),
+  });
+  return output;
+}
+
+function errorText({ status, error }: TaskResult): string {
+  if (status === "cancelled") return "Cancelled before completion.";
+  return error || "The agent failed without an error message.";
 }
 
 function sizeProblem(text: string): string | undefined {
@@ -231,29 +302,40 @@ function sizeProblem(text: string): string | undefined {
   const lines = text.split("\n").length;
   if (bytes <= DEFAULT_MAX_BYTES && lines <= DEFAULT_MAX_LINES) return undefined;
   return (
-    `The result is ${bytes} bytes and ${lines} lines, over the limit of ${DEFAULT_MAX_BYTES} bytes and ${DEFAULT_MAX_LINES} lines for tool output, ` +
+    `${TOO_LONG}${bytes} bytes and ${lines} lines, over the limit of ${DEFAULT_MAX_BYTES} bytes and ${DEFAULT_MAX_LINES} lines for tool output, ` +
     "so nothing is returned. The complete results are kept in the tool details."
   );
 }
 
-function toolResult(text: string, results: TaskReport[], isError = false): ToolResult {
-  return { content: [{ type: "text", text }], details: { results }, ...(isError && { isError }) };
+function toolResult(text: string, mode: Request["mode"], tasks: TaskResult[], isError = false): ToolResult {
+  const content: ToolResult["content"] = [{ type: "text", text }];
+  return { content, details: describeCall(mode, tasks, { content, isError }), ...(isError && { isError }) };
 }
 
-function singleResult(report: TaskReport): ToolResult {
-  if (report.status === "completed") return toolResult(report.output ?? "", [report]);
-  return toolResult(`Agent "${report.agent}" ${report.status}: ${errorText(report)}`, [report], true);
+function withoutReturned(task: TaskResult): TaskResult {
+  const { error: _error, ...rest } = task;
+  if (task.status === "failed") return rest;
+  return task.status === "completed" ? { ...task, output: "" } : task;
 }
 
-function batchResult(reports: TaskReport[]): ToolResult {
-  const entries = reports.map((report) =>
-    report.status === "completed"
-      ? { agent: report.agent, status: report.status, output: report.output ?? "" }
-      : { agent: report.agent, status: report.status, error: errorText(report) },
-  );
-  const text = JSON.stringify(entries);
+function boundedResult(text: string, mode: Request["mode"], tasks: TaskResult[]): ToolResult {
   const problem = sizeProblem(text);
-  return problem ? toolResult(problem, reports, true) : toolResult(text, reports);
+  if (problem) return toolResult(problem, mode, tasks, true);
+  return toolResult(text, mode, tasks.map(withoutReturned));
+}
+
+function singleResult(task: TaskResult): ToolResult {
+  if (task.status === "completed") return boundedResult(task.output, "single", [task]);
+  return toolResult(failureHeading(task) + errorText(task), "single", [withoutReturned(task)], true);
+}
+
+function batchResult(tasks: TaskResult[]): ToolResult {
+  const entries = tasks.map((task) =>
+    task.status === "completed"
+      ? { agent: task.agent, status: task.status, output: task.output }
+      : { agent: task.agent, status: task.status, error: errorText(task) },
+  );
+  return boundedResult(JSON.stringify(entries), "parallel", tasks);
 }
 
 export interface SubagentToolOptions {
@@ -266,14 +348,17 @@ export interface SubagentToolOptions {
 export function createSubagentTool({ agentDir, config, scheduler, signal: sessionSignal }: SubagentToolOptions) {
   /** Settles once the previous call has queued its tasks or given up, because discovery and approval finish in any order. */
   let admission: Promise<void> = Promise.resolve();
+  const board = createTaskBoard();
+  let taskCount = 0;
 
   return {
     ...SUBAGENT_TOOL,
+    board,
     async execute(
       _toolCallId: string,
       params: unknown,
       callSignal: AbortSignal | undefined,
-      _onUpdate: unknown,
+      onUpdate: ToolUpdate | undefined,
       ctx: ToolContext,
     ): Promise<ToolResult> {
       const request = parseRequest(params, config.maxBatchSize);
@@ -281,7 +366,13 @@ export function createSubagentTool({ agentDir, config, scheduler, signal: sessio
       const turn = admission;
       let admitted!: () => void;
       admission = new Promise<void>((resolve) => (admitted = resolve));
-      let running: Promise<TaskReport>[];
+      const views: TaskView[] = [];
+      const reportProgress = () =>
+        onUpdate?.({
+          content: [{ type: "text", text: renderProgress(views, { now: Date.now() }).join("\n") }],
+          details: { mode: request.mode, tasks: [...views] },
+        });
+      let running: Promise<string>[];
       try {
         const prepared = await untilAborted(async () => {
           const discovery = await discoverAgents({ agentDir, cwd: ctx.cwd });
@@ -289,13 +380,28 @@ export function createSubagentTool({ agentDir, config, scheduler, signal: sessio
           await turn;
           return tasks;
         }, signal);
-        running = prepared.map((item) => runPrepared(item, ctx.cwd, scheduler, signal));
+        views.push(...prepared.map((item) => newView(String(++taskCount), item)));
+        views.forEach((view) => board.set(view));
+        reportProgress();
+        running = prepared.map((item, index) =>
+          runPrepared(item, {
+            cwd: ctx.cwd,
+            scheduler,
+            signal,
+            track(change) {
+              views[index] = { ...views[index]!, ...change };
+              board.set(views[index]!);
+              reportProgress();
+            },
+          }),
+        );
       } finally {
         // A call that leaves early still holds its place, so later calls cannot overtake the one it waited behind.
         void turn.then(admitted);
       }
-      const reports = await Promise.all(running);
-      return request.mode === "single" ? singleResult(reports[0]!) : batchResult(reports);
+      const outputs = await Promise.all(running);
+      const tasks = views.map(({ id: _id, tools: _tools, ...task }, index) => ({ ...task, output: outputs[index]! }));
+      return request.mode === "single" ? singleResult(tasks[0]!) : batchResult(tasks);
     },
   };
 }

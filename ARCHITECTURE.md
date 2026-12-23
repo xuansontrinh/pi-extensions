@@ -8,8 +8,9 @@ its own internals next to its code.
 ```mermaid
 flowchart TD
   root["pi-extensions/"] --> docs["README.md, AGENTS.md, GLOSSARY.md, ARCHITECTURE.md"]
-  root --> subagents["subagents/ (in development)"]
+  root --> subagents["subagents/"]
   subagents --> pkg["package.json, lockfile, tsconfig.json"]
+  subagents --> subdocs["README.md, ARCHITECTURE.md"]
   subagents --> src["src/ and index.ts"]
   subagents --> tests["tests/"]
 ```
@@ -37,9 +38,8 @@ Each extension defines its own scripts. For `subagents/`, run from the repositor
 
 ## Status
 
-| Area | State |
-| --- | --- |
-| `subagents/` configuration, agent discovery, trust and task resolution | In development |
-| `subagents/` process execution, scheduling, tool and terminal UI | Planned |
-| Per-extension architecture map (`subagents/ARCHITECTURE.md`) | Planned |
-| Continuous integration | Planned |
+| Area                                                                                      | State                                                      |
+| ----------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| `subagents/` configuration, discovery, trust, execution, scheduling, tool and terminal UI | Implemented                                                |
+| Per-extension architecture map ([subagents/ARCHITECTURE.md](subagents/ARCHITECTURE.md))   | Available                                                  |
+| Continuous integration                                                                    | Workflow defined; hosted macOS and Windows results pending |

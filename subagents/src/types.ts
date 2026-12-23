@@ -36,6 +36,18 @@ export interface Usage {
   turns: number;
 }
 
+export interface ToolActivity {
+  name: string;
+  state: "running" | "done" | "failed";
+}
+
+/** What a running child has shown so far, for display only. */
+export interface Progress {
+  usage: Usage;
+  output: string;
+  tools: ToolActivity[];
+}
+
 export interface ParentSettings {
   model?: string;
   thinkingLevel?: ThinkingLevel;

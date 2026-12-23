@@ -1,3 +1,204 @@
 # Subagents
 
-Planned Pi extension for delegating work to separate Pi processes. The extension is not yet available to install.
+A Pi extension that adds a `subagent` tool. The parent delegates a task, or a parallel batch of tasks, to agents that
+each run in a separate Pi process with a fresh conversation. The extension coordinates execution and shows progress in
+the terminal. Roles, prompts, workflows and decisions belong to the caller (a skill such as Loopwright); see
+[ARCHITECTURE.md](ARCHITECTURE.md) for the boundary.
+
+The extension ships no agents, prompts, skills or workflow presets. It runs the agents you supply.
+
+## Install
+
+Pi loads `index.ts` directly; there is no build step.
+
+```sh
+npm --prefix subagents ci
+mkdir -p ~/.pi/agent/extensions
+ln -s "$PWD/subagents" ~/.pi/agent/extensions/subagents
+```
+
+Restart Pi or run `/reload`. For a trial without installing, start Pi with `pi -e ./subagents/index.ts`. The extension
+needs Pi 1.10.0 or later; Pi supplies its own packages at runtime.
+
+## Define agents
+
+An agent is a Markdown file with YAML frontmatter. Put it in `~/.pi/agent/agents/` (every project) or `.pi/agents/` in a
+project. Only files ending in `.md` are read.
+
+```markdown
+---
+name: scout
+description: Finds the code a change touches.
+model: acme/fast
+thinkingLevel: high
+tools: read, grep, find
+---
+
+You are a scout. Report the files and functions involved, with line numbers. Do not change anything.
+```
+
+| Field           | Required | Meaning                                                                                                                 |
+| --------------- | -------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `name`          | yes      | The name the parent passes as `agent`.                                                                                  |
+| `description`   | yes      | What the agent is for.                                                                                                  |
+| `model`         | no       | `provider/id`. Defaults to the parent session's model.                                                                  |
+| `thinkingLevel` | no       | `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. Defaults to the parent session's level. There is no alias. |
+| `tools`         | no       | Comma-separated string or list of built-in tools: `read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`, `powershell`.  |
+
+The Markdown body is the agent's instructions, added to its system prompt.
+
+- With no `tools` field the agent gets no tools. Wildcards, `+name`/`-name` selections and unknown names are rejected.
+- A file with invalid frontmatter is skipped. If a call names an agent that was not found, the error lists the agents
+  that were.
+- A project agent with the same name as a global one replaces it.
+
+Each child starts with a fresh conversation, the agent's instructions and its tools. Extensions, MCP, skills and prompt
+templates are disabled, so a child cannot delegate further. Pi's normal project instructions (`AGENTS.md`) still apply.
+This is not a sandbox: an agent with `bash`, `edit` or `write` can change files.
+
+### Use a Loopwright role
+
+Loopwright's roles are Claude Code agents; the extension does not read them. To use one, copy the file to the agents
+directory and adapt its frontmatter by hand: keep `name` and `description`, write `tools` as the lowercase names above,
+set `model` as `provider/id` and, if wanted, `thinkingLevel`. Keep the body as it is.
+
+## Call the tool
+
+One task:
+
+```json
+{ "agent": "scout", "task": "Find where sessions are validated.", "model": "acme/slow", "thinkingLevel": "low" }
+```
+
+A parallel batch, in which each task may override `model` and `thinkingLevel` on its own:
+
+```json
+{
+  "tasks": [
+    { "agent": "scout", "task": "Review auth" },
+    { "agent": "scout", "task": "Review billing" }
+  ]
+}
+```
+
+`model` and `thinkingLevel` resolve independently: the task, then the agent definition, then the parent session. Do not
+combine `agent`/`task` with `tasks`.
+
+**Results.** A single task returns the agent's final reply exactly as written. A batch returns a JSON array in input
+order, one object per task with `agent` and `status` (`completed`, `failed` or `cancelled`), plus `output` (the reply)
+or `error`. One failing task does not discard the others. An unknown agent name fails only its own task in a batch.
+
+**Size limit.** Pi limits tool output to 50 KB and 2,000 lines. A reply, or a serialized batch, over either limit is not
+truncated: the parent gets an error naming the limit and the complete results stay in the tool details.
+
+**Cancellation.** Cancelling a call, quitting, reloading, or replacing the session stops the children and their
+ordinary descendant commands, and queued tasks never start. If the extension cannot confirm that commands stopped, the
+task is `failed` and says they may still be running.
+
+## Configure limits
+
+Create `subagents.json` in the Pi agent directory (`~/.pi/agent/` by default). Both settings are positive integers and
+only the user sets them; the parent model cannot.
+
+```json
+{ "maxConcurrency": 4, "maxBatchSize": 8 }
+```
+
+- `maxConcurrency`: subagents running at once across all calls in a parent session (default 4). Extra tasks queue in
+  first-in, first-out order.
+- `maxBatchSize`: tasks per call (default 8). A larger batch is rejected before any task starts.
+
+## Trust and permissions
+
+Global agents are always available. A project agent runs only if Pi has an explicit trust decision recorded for the
+project, or you approve it in a prompt. Pi's implicit trust is not enough, and a non-interactive session refuses a
+project agent that has no explicit trust.
+
+## Watch and inspect
+
+While tasks run, an area above the editor shows each one as queued, running, completed, failed or cancelled, with its
+live tool activity, elapsed time, token usage, cost, thinking level and model. On a small screen it lists the running
+tasks first, counts the rest and shortens long agent names.
+
+The conversation keeps a label for each call. Once all calls of a parent turn have finished, one group shows their
+results in the order the calls were made, with the outcome, usage and cost of each task and the start of its reply.
+Ctrl+O expands it to the full replies. A resumed session shows the same groups, including the results that an
+interrupted turn had saved. This only concerns the display: replies to the parent model are neither held back nor
+changed.
+
+If another extension changes a result, the group shows only the changed one. For a batch that is the combined result,
+next to the status of each task, because it no longer tells reliably which reply belongs to which task. The status,
+usage and cost stay those of the task itself, even if the extension copies details between identical calls.
+
+For this, the session holds a record of how each call ended, without the reply. The group uses it only if the reply, the
+call's own details and, without those, the agent, task, model and thinking level that the parent asked for agree with
+it. Otherwise it shows the reply once, says that the individual task statuses are unavailable and counts the call as
+neither completed nor failed.
+
+Replies are checked apart from the statuses. If they are the ones on record, and the call's own details do not
+contradict that, replies and errors over the size limit are still shown without statuses, and so is the partial reply of
+a single task that failed or was cancelled. A reply is marked as partial only if that is certain. In a batch over the
+limit, one that came without an error is marked "completeness unknown", because a cancelled task may have left it.
+
+All this detects records that are missing, damaged or contradictory, but not forged ones: if an extension replaces a
+reply, removes its details and saves a false record that is consistent in itself, nothing is left that could tell.
+
+If a subagent call and a call to another tool have the same ID in one parent turn, the group starts with a warning. Pi
+matches results to its own conversation rows, `/tree` labels and HTML exports by that ID alone. These can then miss a
+result, show it twice or for the wrong call, or keep text that another extension replaced later. The extension cannot
+correct them, but the group, the area above the editor and `/subagents` stay correct.
+
+In Pi's regular mode, expanding a group, resizing, changing the theme and Pi's own command suggestions on a very small
+screen can clear the terminal's scrollback. Running and inspecting tasks does not.
+
+Run `/subagents` in the interactive terminal to open a read-only view of one task:
+
+| Key          | Action                              |
+| ------------ | ----------------------------------- |
+| Left / Right | Switch to the previous or next task |
+| Up / Down    | Scroll the output by a line         |
+| PgUp / PgDn  | Scroll the output by a page         |
+| Escape       | Return to the parent                |
+
+The view shows only the user-visible output, never private reasoning, and tasks keep running while it is open. It
+cannot steer, message, cancel or take over a task. It has no keyboard shortcut of its own. Without an interactive
+terminal the tool works and `/subagents` does nothing.
+
+## Troubleshooting
+
+- **`Unknown agent`**: the file is not in `~/.pi/agent/agents/` or `.pi/agents/`, has no `.md` extension, or its
+  frontmatter lacks `name` or `description`.
+- **`requires user approval`**: a project agent needs explicit trust or your approval; see Trust and permissions.
+- **`unsupported tool`**: `tools` names something other than the built-in tools listed above.
+- **`subagents.json` errors**: see [Configure limits](#configure-limits) for the values it accepts.
+- **A size-limit error**: ask the agent for a shorter reply, or split the batch.
+- **A task `failed` with a cleanup warning**: stop any commands the agent started yourself.
+
+## Manual smoke tests
+
+Routine tests need no credentials. These checks use a real model, so run them by hand with your own agents, on Linux at
+minimum:
+
+1. A scout agent returns a reply for one task.
+2. A batch of two scouts runs in parallel; `/subagents` shows both, switches between them, and Escape returns without
+   stopping them.
+3. A review agent whose reply is a JSON verdict returns that JSON unchanged.
+4. Cancelling a running batch stops the children and any command they started.
+5. A task-level `model` and `thinkingLevel` take effect, in a single task and in a batch.
+6. A project agent is refused without trust and runs once trusted or approved.
+
+Verification on macOS and Windows comes from the hosted CI runs.
+
+## Develop
+
+From the repository root:
+
+```sh
+npm --prefix subagents ci
+npm --prefix subagents run typecheck
+npm --prefix subagents run format:check
+npm --prefix subagents test
+```
+
+Tests use a stand-in Pi process and need no credentials or model calls. Third-party notices are in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

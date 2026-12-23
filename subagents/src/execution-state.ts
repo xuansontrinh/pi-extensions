@@ -1,22 +1,27 @@
 import type { MessageUsage, SubagentEvent } from "./events.js";
-import type { Usage } from "./types.js";
+import type { ToolActivity, Usage } from "./types.js";
 
 type AssistantMessage = Extract<SubagentEvent, { type: "assistant_message" }>;
 
 type Phase = "running" | "ended" | "settled";
 
+type Tool = ToolActivity & { id: string };
+
 interface Attempt {
   message?: AssistantMessage;
   draft: string;
   streaming?: { text: Map<number, string>; usage: MessageUsage } | undefined;
-  /** Tool calls that started and have not ended. */
-  openTools: Set<string>;
   /** Set by a declared tool call or any tool activity, until a later complete reply arrives. */
   awaitsReply: boolean;
   willRetry: boolean;
 }
 
-const newAttempt = (): Attempt => ({ draft: "", openTools: new Set(), awaitsReply: false, willRetry: false });
+/** The child decides how many tools it runs, so the oldest finished ones are dropped. */
+const MAX_TOOLS = 50;
+
+const newAttempt = (): Attempt => ({ draft: "", awaitsReply: false, willRetry: false });
+
+const isRunning = ({ state }: Tool) => state === "running";
 
 const noUsage: MessageUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0 };
 
@@ -40,6 +45,8 @@ export function createExecutionState() {
   let attempt = newAttempt();
   let aborted = false;
   let protocolError: string | undefined;
+  /** Only those of the latest attempt can be running. */
+  let tools: Tool[] = [];
 
   // Content indexes come from the child, so they key a map rather than size an array.
   const streamedText = () =>
@@ -48,9 +55,24 @@ export function createExecutionState() {
       .map(([, text]) => text)
       .join("");
 
+  function recordTool(event: Extract<SubagentEvent, { type: "tool_start" | "tool_end" }>) {
+    const { id, name } = event;
+    if (event.type === "tool_start") tools.push({ id, name, state: "running" });
+    else {
+      const state = event.isError ? "failed" : "done";
+      // Providers can repeat an ID, even among tools that run at once.
+      const tool = tools.find((other) => other.id === id && other.name === name && isRunning(other));
+      if (tool) tool.state = state;
+      else tools.push({ id, name, state });
+    }
+    const finished = tools.findIndex((tool) => !isRunning(tool));
+    if (tools.length > MAX_TOOLS && finished !== -1) tools.splice(finished, 1);
+  }
+
   function startAttempt() {
     if (attempt.streaming) addUsage(total, attempt.streaming.usage);
     attempt = newAttempt();
+    tools = tools.filter((tool) => !isRunning(tool));
     phase = "running";
   }
 
@@ -59,15 +81,15 @@ export function createExecutionState() {
       for (const event of events) {
         switch (event.type) {
           case "malformed":
-            protocolError ??= `pi emitted a malformed JSON event: ${event.line}`;
+            // Without the event itself, which can hold private reasoning.
+            protocolError ??= "pi emitted a malformed JSON event";
             break;
           case "tool_start":
           case "tool_update":
           case "tool_end":
             if (phase !== "running") startAttempt();
             attempt.awaitsReply = true;
-            if (event.type === "tool_start") attempt.openTools.add(event.id);
-            else if (event.type === "tool_end") attempt.openTools.delete(event.id);
+            if (event.type !== "tool_update") recordTool(event);
             break;
           case "agent_start":
             startAttempt();
@@ -113,6 +135,10 @@ export function createExecutionState() {
       }
     },
 
+    tools(): ToolActivity[] {
+      return tools.map(({ name, state }) => ({ name, state }));
+    },
+
     usage(): Usage {
       return attempt.streaming ? addUsage({ ...total }, attempt.streaming.usage) : { ...total };
     },
@@ -128,8 +154,9 @@ export function createExecutionState() {
       if (phase !== "settled") return { error: "pi ended before agent_settled; the event stream is incomplete" };
       if (aborted) return { error: "pi aborted the run" };
       if (attempt.streaming) return { error: "pi settled while a reply was still streaming; the reply is incomplete" };
-      if (attempt.openTools.size > 0)
+      if (tools.some(isRunning)) {
         return { error: "pi settled while a tool call was unfinished; the reply is incomplete" };
+      }
       if (message?.stopReason === "error" || message?.stopReason === "aborted") {
         return { error: `Model error: ${message.errorMessage ?? message.stopReason}` };
       }

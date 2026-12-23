@@ -44,7 +44,7 @@ export type SubagentEvent =
 
 type Json = Record<string, any>;
 
-const isRecord = (value: unknown): value is Json =>
+export const isRecord = (value: unknown): value is Json =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
 const TOKEN_FIELDS = [
@@ -60,7 +60,7 @@ const TOKEN_FIELDS = [
 const COST_FIELDS = ["input", "output", "cacheRead", "cacheWrite", "total"];
 
 /** A missing field counts as zero; a present one must be a finite, non-negative number. */
-const isCount = (value: unknown) =>
+export const isCount = (value: unknown) =>
   value === undefined || (typeof value === "number" && Number.isFinite(value) && value >= 0);
 
 function usageOf(usage: unknown): MessageUsage | undefined {
@@ -118,7 +118,7 @@ function blockTexts(content: unknown): string[] | undefined {
 
 const textOf = (content: unknown) => blockTexts(content)?.join("");
 
-const isOptionalString = (value: unknown) => value === undefined || typeof value === "string";
+export const isOptionalString = (value: unknown) => value === undefined || typeof value === "string";
 
 /** Completion fields of a finished assistant message, whether it ends the run or arrives in a nested update. */
 const hasCompletionFields = ({ stopReason, errorMessage }: Json) =>
