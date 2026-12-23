@@ -21,6 +21,13 @@ const session = fileURLToPath(new URL("./fixtures/scratch-session.mjs", import.m
 const LONG_AGO = new Date("2020-01-01");
 const stall = () => new Promise<never>(() => {});
 
+/**
+ * Windows still refuses to remove the files and the working directory of a killed process for a moment after its pid is
+ * gone. A directory that stays in use fails the test.
+ */
+const removeOnceReleasedOnFinish = (dir: string) =>
+  onTestFinished(() => rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }), 30_000);
+
 /** Points the user's directories at fresh ones, so no test can reach the scratch area of the person running it. */
 async function isolateArea(): Promise<string> {
   const local = await realpath(await makeTempDir());
@@ -28,8 +35,7 @@ async function isolateArea(): Promise<string> {
   await isolateTempDir();
   const area = compilerScratchArea();
   if (!area.startsWith(local + sep)) throw new Error(`The scratch area ${area} is not in LOCALAPPDATA.`);
-  // Windows refuses to remove a killed compiler's files for a moment.
-  onTestFinished(() => rm(area, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }), 30_000);
+  removeOnceReleasedOnFinish(area);
   return area;
 }
 
@@ -266,6 +272,9 @@ syncBuiltinESMExports();`;
   /** Delegates from a parent process of its own, which can be killed without any of its cleanup. */
   async function startParent(steps: Step[], nodeOptions: string[] = []) {
     const { dir, pi, readyFile } = await standInPi(steps);
+    // These run in reverse, after the parent is killed: every process that works in the directory ends before its removal.
+    removeOnceReleasedOnFinish(dir);
+    killRecordedProcessesOnFinish(dir, ["relay.pid", "launcher.pid", "pi.pid"]);
     const parent = spawn(process.execPath, [...nodeOptions, session, "run", dir, JSON.stringify(pi)], {
       stdio: "ignore",
     });
@@ -277,7 +286,6 @@ syncBuiltinESMExports();`;
     onTestFinished(kill);
     const piPid = () => readPid(join(dir, "pi.pid"));
     return {
-      dir,
       kill,
       piPid,
       piReady: () => vi.waitFor(() => expect(existsSync(readyFile)).toBe(true), patient),
@@ -343,7 +351,6 @@ syncBuiltinESMExports();`;
   it("keeps the scratch of a Pi that outlives its killed parent, however old, and does not report it", async () => {
     const area = await isolateArea();
     const parent = await startParent(hanging, launcherOutlivesParent);
-    killRecordedProcessesOnFinish(parent.dir, ["relay.pid", "launcher.pid"]);
     await parent.piReady();
     const pi = await parent.piPid();
     await parent.kill();
