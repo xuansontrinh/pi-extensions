@@ -1,0 +1,46 @@
+import { existsSync } from "node:fs";
+import { expect, onTestFinished, vi } from "vitest";
+import { runAgent, type RunOptions } from "../../src/runner.js";
+import type { AgentDefinition } from "../../src/types.js";
+import { standInPi, type Step } from "./stand-in-pi.js";
+
+export const agent: AgentDefinition = {
+  name: "reviewer",
+  description: "Reviews changes",
+  instructions: "Review carefully and report findings.",
+  source: "global",
+  filePath: "/agents/reviewer.md",
+};
+
+export type StandIn = Awaited<ReturnType<typeof standInPi>>;
+
+export const runOptions = (
+  { dir, pi }: Pick<StandIn, "dir" | "pi">,
+  overrides: Partial<RunOptions> = {},
+): RunOptions => ({
+  agent,
+  task: "Review the diff",
+  resolved: { model: undefined, thinkingLevel: undefined, tools: [] },
+  cwd: dir,
+  pi,
+  ...overrides,
+});
+
+export async function runToEnd(steps: Step[]) {
+  return runAgent(runOptions(await standInPi(steps)));
+}
+
+/** Starts a run whose child has a `ready` step, and returns once the child has reached it. */
+export async function startUntilReady(standIn: Pick<StandIn, "dir" | "pi" | "readyFile">) {
+  const controller = new AbortController();
+  onTestFinished(() => controller.abort());
+  const running = runAgent(runOptions(standIn, { signal: controller.signal }));
+  await vi.waitFor(() => expect(existsSync(standIn.readyFile)).toBe(true), { timeout: 10_000, interval: 5 });
+  return { running, abort: () => controller.abort() };
+}
+
+export async function cancelOnceReady(standIn: StandIn) {
+  const { running, abort } = await startUntilReady(standIn);
+  abort();
+  return running;
+}

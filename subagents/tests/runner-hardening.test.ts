@@ -1,0 +1,289 @@
+import { existsSync } from "node:fs";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { runAgent, type RunOptions } from "../src/runner.js";
+import { malformedMessageRecords } from "./support/malformed-records.js";
+import { agentEnd, assistantEnd, jsonl, settled } from "./support/pi-events.js";
+import { agent, cancelOnceReady, runOptions, runToEnd, type StandIn } from "./support/run-agent.js";
+import { standInPi, type Step } from "./support/stand-in-pi.js";
+import { writeFileIn } from "./support/temp-dir.js";
+
+const textDelta = (delta: string, input: number, output: number, contentIndex = 0) => ({
+  type: "message_update",
+  usage: { input, output, cacheRead: 0, cacheWrite: 0, totalTokens: input + output, cost: { total: 0.5 } },
+  assistantMessageEvent: { type: "text_delta", contentIndex, delta },
+});
+
+describe("runAgent final reply", () => {
+  it.each(["length", "toolUse"])("fails when the last message stopped with %s", async (stopReason) => {
+    const result = await runToEnd([{ stdout: jsonl(assistantEnd('{"test":', { stopReason }), agentEnd(), settled()) }]);
+
+    expect(result).toMatchObject({ status: "failed", partialOutput: '{"test":' });
+    expect(result.output).toBeUndefined();
+    expect(result.error).toContain(stopReason);
+  });
+
+  it("fails when an assistant message arrives after the last settlement", async () => {
+    const result = await runToEnd([
+      { stdout: jsonl(assistantEnd("First"), agentEnd(), settled(), assistantEnd("Second")) },
+    ]);
+
+    expect(result).toMatchObject({ status: "failed", partialOutput: "Second" });
+    expect(result.error).toMatch(/incomplete/i);
+  });
+
+  it("fails when pi settles after announcing a retry that never produced a reply", async () => {
+    const result = await runToEnd([{ stdout: jsonl(assistantEnd("Draft"), agentEnd(true), settled()) }]);
+
+    expect(result).toMatchObject({ status: "failed", partialOutput: "Draft" });
+    expect(result.error).toMatch(/retry/i);
+  });
+});
+
+describe("runAgent attempt boundaries", () => {
+  const starts = [
+    ["agent_start", { type: "agent_start" }],
+    ["an assistant message_start", { type: "message_start", message: { role: "assistant", content: [] } }],
+  ] as const;
+
+  it.each(starts)("a settled reply cannot succeed once %s begins another attempt", async (_name, start) => {
+    const result = await runToEnd([{ stdout: jsonl(assistantEnd("Old answer"), agentEnd(), settled(), start) }]);
+
+    expect(result.status).toBe("failed");
+    expect(result.output).toBeUndefined();
+    expect(result.partialOutput).toBeUndefined();
+  });
+
+  it.each(starts)("an interrupted retry keeps no text of the attempt it replaced after %s", async (_name, start) => {
+    const retried = assistantEnd("Earlier", { stopReason: "error", errorMessage: "529 overloaded" });
+    const result = await runToEnd([{ stdout: jsonl(retried, agentEnd(true), start) }]);
+
+    expect(result.status).toBe("failed");
+    expect(result.partialOutput).toBeUndefined();
+  });
+
+  it("fails when a reply is still streaming after an earlier one completed in the same attempt", async () => {
+    const result = await runToEnd([
+      { stdout: jsonl(assistantEnd("Old", { stopReason: "toolUse" }), textDelta("New", 1, 1), agentEnd(), settled()) },
+    ]);
+
+    expect(result).toMatchObject({ status: "failed", partialOutput: "New" });
+    expect(result.output).toBeUndefined();
+    expect(result.error).toMatch(/incomplete/i);
+  });
+
+  it("fails when pi settles a run that never ended", async () => {
+    const result = await runToEnd([{ stdout: jsonl(assistantEnd("Answer"), settled()) }]);
+
+    expect(result.status).toBe("failed");
+    expect(result.output).toBeUndefined();
+  });
+
+  it.each(malformedMessageRecords)("fails instead of keeping an earlier answer after %s", async (_name, record) => {
+    const result = await runToEnd([{ stdout: jsonl(assistantEnd("Earlier"), record, agentEnd(), settled()) }]);
+
+    expect(result.status).toBe("failed");
+    expect(result.output).toBeUndefined();
+    expect(result.error).toMatch(/malformed/i);
+  });
+});
+
+describe("runAgent tool calls", () => {
+  const toolStart = { type: "tool_execution_start", toolCallId: "call_1", toolName: "bash", args: {} };
+  const toolEnd = { type: "tool_execution_end", toolCallId: "call_1", toolName: "bash", isError: false };
+
+  it("a settled reply cannot succeed once a tool call starts again", async () => {
+    const result = await runToEnd([{ stdout: jsonl(assistantEnd("Old answer"), agentEnd(), settled(), toolStart) }]);
+
+    expect(result.status).toBe("failed");
+    expect(result.output).toBeUndefined();
+    expect(result.partialOutput).toBeUndefined();
+  });
+
+  it("fails when a tool call is still unfinished at settlement", async () => {
+    const result = await runToEnd([
+      { stdout: jsonl(assistantEnd("Let me check", { stopReason: "stop" }), toolStart, agentEnd(), settled()) },
+    ]);
+
+    expect(result).toMatchObject({ status: "failed", partialOutput: "Let me check" });
+    expect(result.output).toBeUndefined();
+    expect(result.error).toMatch(/tool call/i);
+  });
+
+  it("completes once every tool call has finished", async () => {
+    const result = await runToEnd([
+      {
+        stdout: jsonl(
+          assistantEnd("Checking", { stopReason: "toolUse" }),
+          toolStart,
+          toolEnd,
+          assistantEnd("Done"),
+          agentEnd(),
+          settled(),
+        ),
+      },
+    ]);
+
+    expect(result).toMatchObject({ status: "completed", output: "Done" });
+  });
+});
+
+describe("runAgent in-progress reply", () => {
+  const streamed: Step[] = [
+    {
+      stdout: jsonl(
+        assistantEnd("Earlier", { stopReason: "toolUse" }),
+        textDelta("Hel", 100, 1),
+        textDelta("lo", 100, 2),
+      ),
+    },
+  ];
+
+  it("keeps streamed text and cumulative usage when cancelled", async () => {
+    const result = await cancelOnceReady(await standInPi([...streamed, { ready: true }, { hang: true }]));
+
+    expect(result).toMatchObject({
+      status: "cancelled",
+      partialOutput: "Hello",
+      usage: { input: 110, output: 7, turns: 1 },
+    });
+  });
+
+  it("keeps streamed text and usage when the child fails", async () => {
+    const result = await runToEnd([...streamed, { exit: 1 }]);
+
+    expect(result).toMatchObject({ status: "failed", partialOutput: "Hello", usage: { input: 110, output: 7 } });
+  });
+
+  it.each([20_000_000, 4_294_967_294, 4_294_967_295])(
+    "keeps streamed text at content index %i without allocating for it",
+    async (index) => {
+      const started = performance.now();
+      const result = await runToEnd([{ stdout: jsonl(textDelta("Hi", 1, 1, index)) }, { exit: 1 }]);
+
+      expect(result).toMatchObject({ status: "failed", partialOutput: "Hi" });
+      expect(performance.now() - started).toBeLessThan(2000);
+    },
+  );
+
+  it("keeps streamed blocks in content order", async () => {
+    const result = await runToEnd([
+      { stdout: jsonl(textDelta("world", 1, 1, 5), textDelta("Hello ", 1, 2, 2)) },
+      { exit: 1 },
+    ]);
+
+    expect(result.partialOutput).toBe("Hello world");
+  });
+
+  it("drops the streamed text once the message completes", async () => {
+    const result = await runToEnd([
+      { stdout: jsonl(textDelta("Hel", 100, 1), assistantEnd("Hello"), agentEnd(), settled()) },
+    ]);
+
+    expect(result).toMatchObject({ status: "completed", output: "Hello", usage: { input: 10, output: 5, turns: 1 } });
+  });
+
+  it("counts the usage of an attempt abandoned mid-stream once", async () => {
+    const result = await runToEnd([
+      {
+        stdout: jsonl(
+          textDelta("Dra", 100, 1),
+          textDelta("ft", 100, 3),
+          agentEnd(true),
+          assistantEnd("Recovered"),
+          agentEnd(),
+          settled(),
+        ),
+      },
+    ]);
+
+    expect(result).toMatchObject({
+      status: "completed",
+      output: "Recovered",
+      usage: { input: 110, output: 8, turns: 1 },
+    });
+  });
+});
+
+describe("runAgent last record without a line end", () => {
+  const reply = assistantEnd("Notes", { thinkingLevel: "minimal" });
+  const complete = jsonl({ type: "agent_start" }, reply).trimEnd();
+
+  async function run(steps: Step[], signal?: AbortSignal) {
+    const standIn = await standInPi(steps);
+    const levels: unknown[] = [];
+    const onProgress: RunOptions["onProgress"] = (progress) => levels.push(progress.reportedThinkingLevel);
+    const running = runAgent(runOptions(standIn, { onProgress, ...(signal && { signal }) }));
+    return { standIn, levels, running };
+  }
+
+  it("reports the thinking level it names, without passing off the interrupted stream as a success", async () => {
+    const { levels, running } = await run([{ stdout: complete }]);
+
+    const result = await running;
+
+    expect(result).toMatchObject({ status: "failed", partialOutput: "Notes", usage: { input: 10, turns: 1 } });
+    expect(result.output).toBeUndefined();
+    expect(result.error).toMatch(/incomplete/i);
+    expect(levels.at(-1)).toBe("minimal");
+  });
+
+  it("reports the thinking level it names when the run is cancelled", async () => {
+    const cancel = new AbortController();
+    const { standIn, levels, running } = await run(
+      [{ stdout: complete }, { ready: true }, { hang: true }],
+      cancel.signal,
+    );
+    await vi.waitFor(() => expect(existsSync(standIn.readyFile)).toBe(true), { timeout: 10_000 });
+    cancel.abort();
+
+    expect(await running).toMatchObject({ status: "cancelled", partialOutput: "Notes" });
+    expect(levels.at(-1)).toBe("minimal");
+  });
+
+  it("reports no thinking level from a record that was cut, and fails", async () => {
+    const { levels, running } = await run([{ stdout: complete.slice(0, -5) }]);
+
+    expect(await running).toMatchObject({ status: "failed", error: expect.stringMatching(/malformed/) });
+    expect(levels.at(-1)).toBeUndefined();
+  });
+});
+
+describe("runAgent launch failures", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  const run = (standIn: StandIn, task: string, pi?: { command: string; args: string[] }) =>
+    runAgent({
+      agent,
+      task,
+      resolved: { model: undefined, thinkingLevel: undefined, tools: [] },
+      cwd: standIn.dir,
+      pi: pi ?? standIn.pi,
+    });
+
+  const launch = async (task: string, pi?: { command: string; args: string[] }) => run(await standInPi([]), task, pi);
+
+  it("reports a task the operating system rejects as a failed result", async () => {
+    const result = await launch("contains a null \0 character");
+
+    expect(result.status).toBe("failed");
+    expect(result.error).toMatch(/Failed to launch pi/);
+  });
+
+  it("reports unavailable temporary storage as a failed result", async () => {
+    const standIn = await standInPi([]);
+    const notADirectory = await writeFileIn(standIn.dir, "not-a-directory", "");
+    for (const name of ["TMPDIR", "TMP", "TEMP"]) vi.stubEnv(name, notADirectory);
+
+    const result = await run(standIn, "Review the diff");
+
+    expect(result.status).toBe("failed");
+    expect(result.error).toMatch(/instructions/);
+  });
+
+  it.skipIf(process.platform === "win32")("reports an oversized task as a failed result", async () => {
+    const result = await launch("x".repeat(4 * 1024 * 1024), { command: "/bin/true", args: [] });
+
+    expect(result.status).toBe("failed");
+    expect(result.error).toMatch(/Failed to launch pi/);
+  });
+});

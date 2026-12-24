@@ -1,0 +1,34 @@
+import { onTestFinished, vi } from "vitest";
+import { overlappingCalls, rowsOf, type openSavedPi, type Pi } from "./display.js";
+
+export type Session = Awaited<ReturnType<typeof openSavedPi>>;
+type Check = (shown: Pi) => Promise<void>;
+
+export const SHOWN_AS = { completed: /completed|✓/, failed: /failed|✗/, cancelled: /cancelled|⊘/ };
+export const statusIn = (rows: string) => Object.entries(SHOWN_AS).find(([, shown]) => shown.test(rows))?.[0];
+export const statusesIn = (group: string) => overlappingCalls.map(({ task }) => statusIn(rowsOf(task, group)));
+
+const UNAVAILABLE = /individual\s+(task\s+)?status(es)?\s+((is|are)\s+)?(unavailable|not\s+available)/gi;
+export const noticesIn = (group: string) => group.match(UNAVAILABLE) ?? [];
+
+export async function liveAndResumed({ pi, resume }: Pick<Session, "pi" | "resume">, check: Check) {
+  await check(pi);
+  await check(await resume());
+}
+
+export async function inEachLayout(pi: Pi, check: Check) {
+  for (const change of [pi.settle, pi.toggleExpansion, pi.replaceRows]) {
+    await change();
+    await check(pi);
+  }
+}
+
+export const inEveryView = (session: Session, check: Check) =>
+  liveAndResumed(session, (shown) => inEachLayout(shown, check));
+
+/** Pi exits when a render throws, which would take the other tests down with it. */
+export function interceptExit() {
+  const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never);
+  onTestFinished(() => exit.mockRestore());
+  return exit;
+}

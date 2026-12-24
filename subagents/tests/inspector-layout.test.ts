@@ -1,0 +1,305 @@
+import { initTheme, ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
+import {
+  Container,
+  ScrollView,
+  Text,
+  TuiAltScreen,
+  TuiMainScreen,
+  VStack,
+  type Component,
+  type OverlayHandle,
+  type OverlayOptions,
+  type Terminal,
+  type TUI,
+} from "@earendil-works/pi-tui";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { describeCall, type TaskView } from "../src/renderer.js";
+import { LARGE, SMALL } from "./support/display.js";
+import {
+  interactiveContext,
+  KEYS,
+  patient,
+  plain,
+  runningReviews,
+  scoutSession,
+  taskView,
+} from "./support/inspection.js";
+
+type Session = Awaited<ReturnType<typeof scoutSession>>;
+
+const SIZES = [LARGE, { rows: 18, columns: 64 }, SMALL, { rows: 45, columns: 110 }];
+const HINTS = [/switch\s+task/, /scroll/, /PgUp\/PgDn\s+page/, /Esc\s+back/];
+const COMPACT_HINTS = [/←→ task · ↑↓ PgUp\/PgDn scroll · Esc back/];
+const hintsAt = (size: typeof LARGE) => (size === SMALL ? COMPACT_HINTS : HINTS);
+
+const filler = (rows: number) => new Text(Array<string>(rows).fill("filler").join("\n"), 0, 0);
+
+function fakeTerminal() {
+  const size = { ...LARGE };
+  let onInput = (_data: string) => {};
+  let onResize = () => {};
+  const terminal = new Proxy(size, {
+    get: (target, key) => {
+      if (key === "start") {
+        return (input: typeof onInput, resized: typeof onResize) => {
+          onInput = input;
+          onResize = resized;
+        };
+      }
+      return key in target ? Reflect.get(target, key) : () => undefined;
+    },
+  }) as unknown as Terminal;
+  return {
+    terminal,
+    press: (key: string) => onInput(key),
+    resize(next: typeof size) {
+      Object.assign(size, next);
+      onResize();
+    },
+  };
+}
+
+async function finishedReview() {
+  const reply = Array.from({ length: 200 }, (_, index) => `row-${index + 1}`).join("\n");
+  const session = await scoutSession({ reply, released: true });
+  await session.pi.execute({ agent: "scout", task: "Review auth" }, interactiveContext(session.home.cwd));
+  return session;
+}
+
+/** Runs /subagents as Pi does: the view takes the focus, and is disposed of once it calls `done`. */
+async function openInspector({ pi }: Pick<Session, "pi">, tui: TUI): Promise<Component> {
+  let view: (Component & { dispose?(): void }) | undefined;
+  const custom = (
+    factory: (...args: unknown[]) => Component,
+    options?: { overlay?: boolean; overlayOptions?: OverlayOptions },
+  ) =>
+    new Promise<unknown>((resolve) => {
+      let closed = false;
+      let overlay: OverlayHandle | undefined;
+      const built = factory(tui, undefined, undefined, (result: unknown) => {
+        closed = true;
+        if (overlay) overlay.hide();
+        else if (view) tui.setFocus(null);
+        resolve(result);
+        view?.dispose?.();
+      });
+      if (closed) return;
+      view = built;
+      if (options?.overlay) overlay = tui.showOverlay(view, options.overlayOptions);
+      else tui.setFocus(view);
+    });
+  const ctx = { mode: "tui", hasUI: true, ui: { custom } };
+  const handled = pi.extension.commands.get("subagents")?.handler("", ctx as never);
+  await vi.waitFor(() => expect(view).toBeDefined(), patient);
+  onTestFinished(async () => {
+    tui.stop();
+    view?.handleInput?.(KEYS.escape);
+    await handled;
+  });
+  return view as Component;
+}
+
+/** Opens /subagents in Pi's fullscreen renderer, laid out like Pi's chat viewport, above a footer of the given height. */
+async function openFullscreen(session: Pick<Session, "pi">, footerRows: number) {
+  const { terminal, press, resize } = fakeTerminal();
+  const tui = new TuiAltScreen(terminal, false);
+  const dock = new VStack([
+    { component: await openInspector(session, tui), shrink: 1, minSize: 3 },
+    { component: filler(footerRows), shrink: 1, minSize: 0 },
+  ]);
+  const transcript = new ScrollView(filler(80), { follow: "end", primary: true });
+  tui.setLayoutRoot(
+    new VStack([
+      { component: transcript, basis: 0, grow: 1, shrink: 1, minSize: 1 },
+      { component: dock, basis: "auto", grow: 0, shrink: 1, minSize: 1 },
+    ]),
+  );
+  tui.start();
+
+  const screen = () => plain(tui.getScreenLines());
+  return {
+    transcript,
+    screen,
+    press,
+    async resize(next: typeof LARGE) {
+      resize(next);
+      await vi.waitFor(() => expect(tui.getScreenLines()).toHaveLength(next.rows), patient);
+      return screen();
+    },
+  };
+}
+
+/**
+ * Opens /subagents in Pi's regular renderer, over a transcript longer than the screen. The editor has just closed a
+ * popup of `popupRows` rows.
+ */
+async function openRegular(session: Pick<Session, "pi">, { popupRows = 0 } = {}) {
+  const { terminal, press } = fakeTerminal();
+  const tui = new TuiMainScreen(terminal, false);
+  const reply = new Text("", 0, 0);
+  const editor = new Container();
+  editor.addChild(filler(3 + popupRows));
+  for (const component of [filler(60), reply, editor, filler(2)]) tui.addChild(component);
+
+  const show = (component: Component) => {
+    editor.clear();
+    editor.addChild(component);
+    tui.setFocus(component);
+    tui.renderNow();
+  };
+  const prompt = filler(3);
+  tui.start();
+  tui.renderNow();
+  show(prompt);
+  const redraws = tui.fullRedraws;
+  await openInspector(session, tui);
+  tui.renderNow();
+  return {
+    show,
+    prompt,
+    scrollbackClears: () => tui.fullRedraws - redraws,
+    screen: () => plain(tui.captureRenderState().previousLines.slice(-terminal.rows)),
+    press(key: string) {
+      press(key);
+      tui.renderNow();
+    },
+    stream(text: string) {
+      reply.setText(text);
+      tui.renderNow();
+    },
+  };
+}
+
+it("opens no view and sends no notification in RPC mode, before or after a task has run", async () => {
+  const { home, pi } = await scoutSession({ released: true });
+  const ui = { custom: vi.fn(), notify: vi.fn() };
+  const inspect = () => pi.extension.commands.get("subagents")!.handler("", { mode: "rpc", hasUI: true, ui } as never);
+
+  await inspect();
+  await pi.execute({ agent: "scout", task: "Review auth" }, interactiveContext(home.cwd));
+  await inspect();
+
+  expect(ui.custom).not.toHaveBeenCalled();
+  expect(ui.notify).not.toHaveBeenCalled();
+});
+
+describe("the inspector in Pi's fullscreen layout", { timeout: 20_000 }, () => {
+  it.each([2, 3])("shows the task title and every key hint at each size above a %i-row footer", async (footerRows) => {
+    const { resize } = await openFullscreen(await runningReviews(), footerRows);
+
+    for (const size of SIZES) {
+      const screen = await resize(size);
+      for (const text of [/Task 1\/2/, ...hintsAt(size)]) expect(screen).toMatch(text);
+    }
+  });
+
+  it("keeps every key hint when other extensions leave it less room than it asked for", async () => {
+    const { resize } = await openFullscreen(await runningReviews(), 6);
+
+    for (const size of SIZES) {
+      const screen = await resize(size);
+      for (const hint of hintsAt(size)) expect(screen).toMatch(hint);
+    }
+  });
+
+  it("shows and pages the output at 40x10, and the full layout again once the terminal grows", async () => {
+    const { resize, screen, press } = await openFullscreen(await finishedReview(), 3);
+
+    expect((await resize(SMALL)).match(/^row-\d+$/gm)).toEqual(["row-197", "row-198", "row-199", "row-200"]);
+    press(KEYS.pageUp);
+    await vi.waitFor(() => expect(screen()).toMatch(/^row-194$/m), patient);
+    expect(screen()).not.toContain("row-200");
+    press(KEYS.pageDown);
+    await vi.waitFor(() => expect(screen()).toContain("row-200"), patient);
+
+    const grown = await resize(LARGE);
+    for (const text of [/^Review auth$/m, /row-200/, ...HINTS]) expect(grown).toMatch(text);
+  });
+
+  it("gives the page keys to the inspector while it is open and to the transcript once it closes", async () => {
+    const { transcript, screen, press } = await openFullscreen(await finishedReview(), 2);
+    await vi.waitFor(() => expect(screen()).toContain("row-200"), patient);
+    const transcriptEnd = transcript.scrollTop;
+
+    press(KEYS.pageUp);
+    await vi.waitFor(() => expect(screen()).not.toContain("row-200"), patient);
+    press(KEYS.pageDown);
+    await vi.waitFor(() => expect(screen()).toContain("row-200"), patient);
+    expect(transcript.scrollTop).toBe(transcriptEnd);
+
+    press(KEYS.escape);
+    press(KEYS.pageUp);
+    expect(transcript.scrollTop).toBeLessThan(transcriptEnd);
+  });
+});
+
+describe("the result of a call in Pi's transcript", { timeout: 20_000 }, () => {
+  async function transcriptOf(text: string, tasks: Partial<TaskView>[]) {
+    initTheme();
+    const { home, pi } = await scoutSession();
+    const definition = pi.extension.tools.get("subagent")?.definition;
+    const tui = new TuiMainScreen(fakeTerminal().terminal, false);
+    const row = new ToolExecutionComponent("subagent", "call", {}, {}, definition, tui, home.cwd);
+    const content = [{ type: "text", text }];
+    const views = tasks.map((task) => taskView(task));
+    const details = describeCall("single", views, { content, isError: true });
+    row.updateResult({ content, details, isError: true });
+    return row.render(200).join("\n");
+  }
+
+  it("shows a size-limit error above the reply that is over the limit", async () => {
+    const task: Partial<TaskView> = { status: "completed", output: "Final notes" };
+    const transcript = plain([await transcriptOf("The result is over the limit.", [task])]);
+
+    expect(transcript).toMatch(/over the limit[\s\S]*Review the diff[\s\S]*Final notes/);
+  });
+
+  it("shows the error of a failed task once", async () => {
+    const task: Partial<TaskView> = { status: "failed", error: "model exploded" };
+    const transcript = await transcriptOf('Agent "scout" failed: model exploded', [task]);
+
+    expect(transcript.match(/model exploded/g)).toHaveLength(1);
+  });
+
+  it("sends no control sequence of an error to the terminal", async () => {
+    const transcript = await transcriptOf("Unknown agent\x1b[2J\x1b[3J\x07 in\nthis project", []);
+
+    expect(plain([transcript])).toMatch(/Unknown agent {1,2}in *\n +this project/);
+    expect(transcript).not.toMatch(/\x1b\[[23]J|\x07/);
+  });
+});
+
+describe("the inspector in Pi's regular layout", { timeout: 20_000 }, () => {
+  it("keeps the scrollback while a long parent reply streams underneath", async () => {
+    const { press, screen, scrollbackClears, stream } = await openRegular(await runningReviews());
+
+    const lines = Array.from({ length: 80 }, (_, index) => `reply-${index + 1}`);
+    lines.forEach((_, index) => stream(lines.slice(0, index + 1).join("\n")));
+
+    expect(screen()).toMatch(/Task 1\/2/);
+    expect(screen()).not.toContain("reply-");
+    press(KEYS.escape);
+    expect(screen()).toContain("reply-80");
+    expect(scrollbackClears()).toBe(0);
+  });
+
+  it("keeps the scrollback when Pi's content got shorter before it opened", async () => {
+    const { press, screen, scrollbackClears } = await openRegular(await runningReviews(), { popupRows: 6 });
+
+    for (const text of [/Task 1\/2/, ...HINTS]) expect(screen()).toMatch(text);
+    press(KEYS.escape);
+
+    expect(scrollbackClears()).toBe(0);
+  });
+
+  it("makes way for a dialog and returns once the dialog closes", async () => {
+    const { prompt, screen, show } = await openRegular(await runningReviews());
+
+    show(new Text("Run project agent?", 0, 0));
+    expect(screen()).toContain("Run project agent?");
+    expect(screen()).not.toMatch(/Task 1\/2/);
+
+    show(prompt);
+    expect(screen()).toMatch(/Task 1\/2/);
+  });
+});

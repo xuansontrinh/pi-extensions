@@ -1,0 +1,35 @@
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { spawnDescendant } from "./descendant.mjs";
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function spawnDescendantAndWaitForLeaf(dir) {
+  spawnDescendant(dir);
+  while (!existsSync(join(dir, "leaf.pid")) || readFileSync(join(dir, "leaf.pid"), "utf8") === "") await sleep(10);
+}
+
+const [scenarioPath, ...piArgs] = process.argv.slice(2);
+const scenarioDir = dirname(scenarioPath);
+const { steps } = JSON.parse(readFileSync(scenarioPath, "utf8"));
+
+const appendSystemPrompt = piArgs.flatMap((arg, index) =>
+  piArgs[index - 1] === "--append-system-prompt" ? [existsSync(arg) ? readFileSync(arg, "utf8") : arg] : [],
+);
+writeFileSync(join(scenarioDir, "pi.pid"), String(process.pid));
+writeFileSync(
+  join(scenarioDir, "invocation.json"),
+  JSON.stringify({ pid: process.pid, cwd: process.cwd(), args: piArgs, appendSystemPrompt }),
+);
+
+const write = (stream, text) => new Promise((resolve) => stream.write(text, resolve));
+
+for (const step of steps) {
+  if ("stdout" in step) await write(process.stdout, step.stdout);
+  else if ("stderr" in step) await write(process.stderr, step.stderr);
+  else if ("sleep" in step) await sleep(step.sleep);
+  else if ("descendant" in step) await spawnDescendantAndWaitForLeaf(scenarioDir);
+  else if ("ready" in step) writeFileSync(join(scenarioDir, "ready"), "");
+  else if ("hang" in step) await new Promise(() => setInterval(() => {}, 1000));
+  else if ("exit" in step) process.exit(step.exit);
+}

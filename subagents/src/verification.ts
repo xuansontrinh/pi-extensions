@@ -1,0 +1,329 @@
+import { createHash } from "node:crypto";
+import { isCount, isOptionalString, isRecord } from "./events.js";
+import type { TaskResult, TaskStatus } from "./renderer.js";
+import { THINKING_LEVELS, type Usage } from "./types.js";
+
+/** What a call saves of itself. The digests tell whether another extension has changed its result since. */
+export interface CallDetails {
+  /** `none` is a call that ran no task, such as a blocked one. */
+  mode: "single" | "parallel" | "none";
+  /** With their positions in the request, which tell identical tasks apart if the list is reordered. */
+  tasks: (TaskResult & { position: number })[];
+  /** `tasks` leaves out the replies and errors, so that it can also be checked in a record, which has none. */
+  digest: { content: string; tasks: string; replies: string };
+}
+
+type Reply = Pick<TaskResult, "output" | "error">;
+
+export interface VerifiedReply extends Reply {
+  completeness: "complete" | "partial" | "unknown";
+}
+
+export interface CallResult {
+  content: { type: string; text?: string }[];
+  /** Missing if it cannot be verified how the tasks ended. */
+  details: CallDetails | undefined;
+  /** Without details, the replies that the content leaves out but are known to be the original ones. */
+  replies?: VerifiedReply[];
+  isError: boolean;
+}
+
+type Returned = Pick<CallResult, "content" | "isError">;
+type Outcomes = Pick<CallDetails, "mode" | "tasks">;
+
+export const FINAL_STATUSES: TaskStatus[] = ["completed", "failed", "cancelled"];
+const USAGE_FIELDS: (keyof Usage)[] = ["input", "output", "cacheRead", "cacheWrite", "cost", "turns"];
+
+/** How the content of a call starts if its only task did not complete. */
+export const failureHeading = ({ agent, status }: TaskResult) => `Agent "${agent}" ${status}: `;
+/** How the content of a call starts if what its tasks returned is over Pi's limits. */
+export const TOO_LONG = "The result is ";
+
+/** Another extension can turn a text block into an image that still has the old text. */
+const textsOf = (content: CallResult["content"]) =>
+  content.flatMap((block) => (block.type === "text" ? [block.text ?? ""] : []));
+/** Separate blocks are separate lines, as in Pi's own rows. */
+const textOf = (content: CallResult["content"]) => textsOf(content).join("\n");
+
+const withoutReply = (
+  { agent, task, model, thinkingLevel, reportedThinkingLevel, usage, status, startedAt, endedAt }: TaskResult,
+  position: number,
+) =>
+  ({
+    agent,
+    task,
+    model,
+    thinkingLevel,
+    reportedThinkingLevel,
+    usage: Object.fromEntries(USAGE_FIELDS.map((field) => [field, usage[field]])),
+    output: "",
+    status,
+    startedAt,
+    endedAt,
+    position,
+  }) as unknown as CallDetails["tasks"][number];
+
+export const digestOf = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+/** Keeps the texts apart, so that a result whose text was split into several blocks counts as replaced. */
+const contentDigest = ({ content, isError }: Returned) => digestOf([...textsOf(content), isError]);
+const tasksDigest = ({ mode, tasks }: Outcomes) =>
+  digestOf([mode, tasks.map((task) => withoutReply(task, task.position))]);
+const repliesDigest = (replies: Reply[]) => digestOf(replies.map(({ output, error }) => [output, error]));
+
+export function describeCall(mode: CallDetails["mode"], results: TaskResult[], returned: Returned): CallDetails {
+  const tasks = results.map((task, position) => ({ ...task, position }));
+  // A task that completed has no error, so one that was saved with it is stale.
+  const replies = tasks.map(({ status, output, error }) =>
+    status === "completed" || error === undefined ? { output } : { output, error },
+  );
+  const digest = {
+    content: contentDigest(returned),
+    tasks: tasksDigest({ mode, tasks }),
+    replies: repliesDigest(replies),
+  };
+  return { mode, tasks, digest };
+}
+
+/** Only the evidence, always in the same order, so that nothing else affects the digest of a record. */
+export const outcomesOf = ({ mode, tasks, digest }: CallDetails): CallDetails => ({
+  mode,
+  tasks: tasks.map((task) => withoutReply(task, task.position)),
+  digest: { content: digest.content, tasks: digest.tasks, replies: digest.replies },
+});
+
+const isDigest = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+
+const isTask = (task: unknown): task is TaskResult =>
+  isRecord(task) &&
+  [task.agent, task.task].every((text) => typeof text === "string") &&
+  isOptionalString(task.model) &&
+  [task.thinkingLevel, task.reportedThinkingLevel].every((level) => [undefined, ...THINKING_LEVELS].includes(level)) &&
+  [task.startedAt, task.endedAt].every(isCount) &&
+  FINAL_STATUSES.includes(task.status) &&
+  isRecord(task.usage) &&
+  USAGE_FIELDS.every((field) => task.usage[field] !== undefined && isCount(task.usage[field]));
+
+const tasksIn = (saved: unknown): unknown[] => (isRecord(saved) && Array.isArray(saved.tasks) ? saved.tasks : []);
+
+/** Tasks that another extension may have reordered. The only task of a call needs no position to be told apart. */
+function inOriginalOrder(tasks: unknown[], count: number): unknown[] {
+  if (count === 1 && tasks.length === 1) return tasks;
+  const byPosition = new Map<unknown, unknown>();
+  for (const task of tasks) {
+    if (isRecord(task) && !byPosition.has(task.position)) byPosition.set(task.position, task);
+  }
+  return Array.from({ length: count }, (_, position) => byPosition.get(position));
+}
+
+/** How the tasks of a call ended according to something read from a session, which can hold anything. */
+function readOutcomes(saved: unknown): Outcomes | undefined {
+  if (!isRecord(saved) || !Array.isArray(saved.tasks)) return undefined;
+  const { mode, tasks } = saved;
+  const count = tasks.length;
+  const isFitting = mode === "parallel" ? count > 0 : (mode === "single" && count === 1) || (mode === "none" && !count);
+  if (!isFitting) return undefined;
+  const ordered = inOriginalOrder(tasks, count);
+  return ordered.every(isTask) ? { mode, tasks: ordered.map(withoutReply) } : undefined;
+}
+
+/** A saved call, if its evidence of how the tasks ended is complete and unchanged. */
+export function readCall(saved: unknown): CallDetails | undefined {
+  const outcomes = readOutcomes(saved);
+  if (!outcomes || !isRecord(saved) || !isRecord(saved.digest)) return undefined;
+  const { content, tasks, replies } = saved.digest;
+  if (!isDigest(content) || !isDigest(replies) || tasks !== tasksDigest(outcomes)) return undefined;
+  return { ...outcomes, digest: { content, tasks, replies } };
+}
+
+const hasOwnContent = ({ digest }: CallDetails, returned: Returned) => digest.content === contentDigest(returned);
+
+const isTooLong = ({ content, isError }: Returned) => isError && textOf(content).startsWith(TOO_LONG);
+
+function isBatchOf(tasks: TaskResult[], text: string): boolean {
+  let replies: unknown;
+  try {
+    replies = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  return (
+    Array.isArray(replies) &&
+    replies.length === tasks.length &&
+    tasks.every(({ agent, status }, index) => {
+      const reply: unknown = replies[index];
+      if (!isRecord(reply) || reply.agent !== agent || reply.status !== status) return false;
+      return typeof (status === "completed" ? reply.output : reply.error) === "string";
+    })
+  );
+}
+
+/** Whether nothing in a result contradicts how its tasks are said to have ended. A replaced one tells nothing. */
+function fitsContent(call: CallDetails, returned: Returned): boolean {
+  if (!hasOwnContent(call, returned)) return true;
+  const { isError } = returned;
+  const text = textOf(returned.content);
+  const { mode, tasks } = call;
+  if (mode === "none") return isError;
+  if (mode === "parallel") return isError ? isTooLong(returned) : isBatchOf(tasks, text);
+  return tasks.every((task) =>
+    task.status === "completed" ? isError === isTooLong(returned) : isError && text.startsWith(failureHeading(task)),
+  );
+}
+
+/** A model or thinking level that the parent did not choose can be any. */
+const isRequestOf = ({ agent, task, model, thinkingLevel }: TaskResult, request: unknown) =>
+  isRecord(request) &&
+  request.agent === agent &&
+  request.task === task &&
+  (request.model ?? model) === model &&
+  (request.thinkingLevel ?? thinkingLevel) === thinkingLevel;
+
+function isAsRequested({ mode, tasks }: CallDetails, args: Record<string, unknown>): boolean {
+  if (mode === "none") return true;
+  const requests = mode === "parallel" ? args.tasks : [args];
+  return (
+    Array.isArray(requests) &&
+    requests.length === tasks.length &&
+    tasks.every((task, index) => isRequestOf(task, requests[index]))
+  );
+}
+
+/** Another extension can put a property that throws in the place of a text. That tells as little as a missing one. */
+function textIn(task: unknown, field: keyof Reply): string | undefined {
+  try {
+    const text = isRecord(task) ? task[field] : undefined;
+    return typeof text === "string" ? text : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The replies and errors that the details of a result hold, if these are still the original ones. An error that another
+ * extension added is not, so the digest is compared without those that the task may not have had.
+ */
+function originalReplies(details: unknown, { tasks, digest }: CallDetails): Reply[] | undefined {
+  const saved = inOriginalOrder(tasksIn(details), tasks.length).map((task) => ({
+    status: isRecord(task) ? task.status : undefined,
+    output: textIn(task, "output") ?? "",
+    error: textIn(task, "error"),
+  }));
+  const mayHaveError: ((position: number) => boolean)[] = [
+    (position) => saved[position]!.status === "failed",
+    (position) => tasks[position]!.status === "failed",
+    () => false,
+    () => true,
+  ];
+  return mayHaveError
+    .map((hasError) =>
+      saved.map(({ output, error }, position) => ({
+        output,
+        ...(error !== undefined && hasError(position) && { error }),
+      })),
+    )
+    .find((replies) => repliesDigest(replies) === digest.replies);
+}
+
+const withReplies = (call: CallDetails, replies: Reply[] | undefined): CallDetails => ({
+  ...call,
+  tasks: call.tasks.map((task, index) => ({ ...task, ...replies?.[index] })),
+});
+
+/** The details of a result if they still tell how its tasks ended, even if their replies were changed. */
+export function unchangedDetails(result: Returned & { details?: unknown }): CallDetails | undefined {
+  const call = readCall(result.details);
+  return call && fitsContent(call, result) ? withReplies(call, originalReplies(result.details, call)) : undefined;
+}
+
+/**
+ * The replies that the content leaves out, unless that was replaced: all of them if they were too long, or the partial
+ * one of a single task that did not complete. The labels rely only on what is verified without the outcomes.
+ */
+function unreturnedReplies(
+  call: CallDetails,
+  replies: Reply[],
+  returned: Returned,
+  isSingle: boolean,
+): VerifiedReply[] {
+  if (!returned.isError || !hasOwnContent(call, returned)) return [];
+  if (!isTooLong(returned)) {
+    return replies.filter(({ output }) => output).map(({ output }) => ({ output, completeness: "partial" }));
+  }
+  return replies
+    .filter(({ output, error }) => output || error)
+    .map((reply) => {
+      if (reply.error !== undefined) return { ...reply, completeness: "partial" };
+      // A single task that did not complete returns its error, which is never too long.
+      return { ...reply, completeness: isSingle ? "complete" : "unknown" };
+    });
+}
+
+export interface CallEvidence {
+  /** What was recorded of the call apart from its result. */
+  records: CallDetails[];
+  /** Whether the details of the result are those of this call. A copy of another one's tells nothing about it. */
+  hasOwnDetails: boolean;
+  /** The arguments of the call. An extension can change them before the tasks run. */
+  request: Record<string, unknown>;
+}
+
+/** Verifies the outcomes of a call and its replies independently, so that damage to one does not hide the other. */
+export function verifyCall(
+  { content, isError, details }: Returned & { details?: unknown },
+  { records, hasOwnDetails, request }: CallEvidence,
+): CallResult {
+  const returned = { content, isError };
+  const [record] = records;
+  if (!record) return { ...returned, details: undefined };
+  const own = hasOwnDetails && isRecord(details) ? details : {};
+  const outcomes = readOutcomes(own);
+  const tasks = outcomes && tasksDigest(outcomes);
+  const { content: ownContent, tasks: ownTasks, replies: ownReplies } = isRecord(own.digest) ? own.digest : {};
+  const ownDigest = { content: ownContent, tasks: isDigest(ownTasks) ? ownTasks : tasks, replies: ownReplies };
+  // A missing or malformed digest says nothing, and leaves what the others say.
+  const isAgreed = (...parts: (keyof CallDetails["digest"])[]) =>
+    [...records.map(({ digest }) => digest), ownDigest].every((digest) =>
+      parts.every((part) => !isDigest(digest[part]) || digest[part] === record.digest[part]),
+    );
+
+  const replies = originalReplies(details, record);
+  const isConfirmed = tasks === record.digest.tasks;
+  // A cancelled task normally has no error, so one that has needs the details to confirm that it was cancelled.
+  const canHaveError = (status: TaskStatus) => status === "failed" || (status === "cancelled" && isConfirmed);
+  const isVerified =
+    isAgreed("content", "tasks", "replies") &&
+    fitsContent(record, returned) &&
+    // Without the details, a call that an extension changed before it ran looks like one with a damaged record.
+    (isConfirmed || isAsRequested(record, request)) &&
+    record.tasks.every(({ status }, index) => replies?.[index]?.error === undefined || canHaveError(status));
+  if (isVerified) return { ...returned, details: withReplies(record, replies) };
+
+  if (!replies || !isAgreed("content", "replies")) return { ...returned, details: undefined };
+  const isSingle = [...records, details].every((saved) => isRecord(saved) && saved.mode === "single");
+  return { ...returned, details: undefined, replies: unreturnedReplies(record, replies, returned, isSingle) };
+}
+
+/** The tasks with the reply and error that are known to be their own, and the text that belongs to no single task. */
+export function finalizedCall({ details, ...returned }: CallResult): { tasks: TaskResult[]; text?: string } {
+  const text = textOf(returned.content);
+  if (!details?.tasks.length) return { tasks: [], text };
+  const { mode, tasks } = details;
+  const [single] = mode === "single" ? tasks : [];
+  if (!hasOwnContent(details, returned)) {
+    const outcomes = outcomesOf(details).tasks;
+    return single ? { tasks: outcomes.map((task) => ({ ...task, output: text })) } : { tasks: outcomes, text };
+  }
+  if (single?.status === "cancelled") return { tasks };
+  if (single?.status === "failed") {
+    return { tasks: [{ ...single, error: text.slice(failureHeading(single).length) }] };
+  }
+  if (returned.isError) return { tasks, text };
+  const replies: { output: string; error: string }[] = single ? [{ output: text }] : JSON.parse(text);
+  return {
+    tasks: tasks.map((task, index) => {
+      const { output, error } = replies[index]!;
+      if (task.status === "completed") return { ...task, output };
+      return task.status === "failed" ? { ...task, error } : task;
+    }),
+  };
+}

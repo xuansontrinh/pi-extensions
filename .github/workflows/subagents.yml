@@ -1,0 +1,54 @@
+name: subagents
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "subagents/**"
+      - ".github/workflows/subagents.yml"
+  pull_request:
+    paths:
+      - "subagents/**"
+      - ".github/workflows/subagents.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: subagents-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: subagents/package-lock.json
+      - run: npm --prefix subagents ci
+      - run: npm --prefix subagents run typecheck
+      - run: npm --prefix subagents test
+
+  format:
+    name: format (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: subagents/package-lock.json
+      - run: npm --prefix subagents ci
+      - run: npm --prefix subagents run format:check
