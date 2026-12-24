@@ -120,15 +120,21 @@ describe("subagents GitHub Actions workflow", () => {
       }
     });
 
-    it.each(["Linux", "macOS", "Windows"] as const)("installs dependencies from the lockfile on %s", (platform) => {
+    it("does not schedule macOS runners", () => {
+      expect(jobs.some((job) => runsOn(job, "macOS"))).toBe(false);
+    });
+
+    const testPlatforms = ["Linux", "Windows"] as const;
+
+    it.each(testPlatforms)("installs dependencies from the lockfile on %s", (platform) => {
       expect(unconditionalRunSteps(platform, /\bnpm\b.*\bci\b/)).not.toHaveLength(0);
     });
 
-    it.each(["Linux", "macOS", "Windows"] as const)("type checks on %s", (platform) => {
+    it.each(testPlatforms)("type checks on %s", (platform) => {
       expect(unconditionalRunSteps(platform, /\bnpm\b.*\brun typecheck\b/)).not.toHaveLength(0);
     });
 
-    it.each(["Linux", "macOS", "Windows"] as const)("runs the full test suite on %s", (platform) => {
+    it.each(testPlatforms)("runs the full test suite on %s", (platform) => {
       expect(unconditionalRunSteps(platform, /\bnpm\b.*\b(test|run test)\b(?! -- )/)).not.toHaveLength(0);
     });
 
@@ -144,7 +150,8 @@ describe("subagents GitHub Actions workflow", () => {
       expect(unconditionalRunSteps("Linux", /\bnpm\b.*\brun format:check\b/)).not.toHaveLength(0);
     });
 
-    it.each(["macOS", "Windows"] as const)("does not check formatting on %s", (platform) => {
+    it("does not check formatting on Windows", () => {
+      const platform = "Windows";
       expect(unconditionalRunSteps(platform, /format:check/)).toHaveLength(0);
       for (const job of jobs.filter((candidate) => runsOn(candidate, platform))) {
         for (const step of job.steps ?? []) {
