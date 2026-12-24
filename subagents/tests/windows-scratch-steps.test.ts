@@ -1,5 +1,5 @@
 import { closeSync, existsSync } from "node:fs";
-import { link, lstat, mkdir, readdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { cp, link, lstat, mkdir, readdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { claimScratch, compilerScratchArea, leaseOf, removeScratch } from "../src/windows-scratch-lease.js";
@@ -11,23 +11,26 @@ const files = vi.hoisted(() => ({
   isExclusive: true,
   /** What somebody else holds. */
   held: new Set<string>(),
-  beforeOpen: undefined as (() => Promise<void>) | undefined,
-  beforeRemove: undefined as (() => Promise<void>) | undefined,
+  beforeStep: undefined as ((step: string, path: string) => Promise<void>) | undefined,
 }));
 
-/** Only recovery opens and removes files through node:fs/promises. */
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
+  const steps = ["lstat", "realpath", "opendir", "readdir", "unlink", "rmdir"] as const;
+  const observed = steps.map((step) => [
+    step,
+    async (path: string, ...rest: unknown[]) => {
+      await files.beforeStep?.(step, path);
+      return (actual[step] as (path: string, ...rest: unknown[]) => Promise<unknown>)(path, ...rest);
+    },
+  ]);
   return {
     ...actual,
+    ...Object.fromEntries(observed),
     open: async (path: string, flags: string | number) => {
-      await files.beforeOpen?.();
+      await files.beforeStep?.("open", path);
       if (files.held.has(path)) throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
-      return actual.open(path, files.isExclusive ? flags : "r+");
-    },
-    rm: async (...args: Parameters<typeof actual.rm>) => {
-      await files.beforeRemove?.();
-      return actual.rm(...args);
+      return actual.open(path, files.isExclusive || typeof flags === "string" ? flags : flags & ~0x10000000);
     },
   };
 });
@@ -44,8 +47,7 @@ describe("steps of the compiler scratch recovery", () => {
     area = compilerScratchArea();
     files.isExclusive = true;
     files.held.clear();
-    files.beforeOpen = undefined;
-    files.beforeRemove = undefined;
+    files.beforeStep = undefined;
   });
 
   afterEach(() => vi.unstubAllEnvs());
@@ -135,8 +137,9 @@ describe("steps of the compiler scratch recovery", () => {
   it("does not write to a file that a link leads to since the lease was looked at", async () => {
     const directory = await abandon(RUN);
     let outside!: string;
-    files.beforeOpen = async () => {
-      files.beforeOpen = undefined;
+    files.beforeStep = async (step, path) => {
+      if (step !== "open" || path !== leaseOf(directory)) return;
+      files.beforeStep = undefined;
       outside = join(await makeTempDir(), "outside.txt");
       await writeFile(outside, `${RUN}\n`);
       await rm(leaseOf(directory));
@@ -152,12 +155,12 @@ describe("steps of the compiler scratch recovery", () => {
     await checkAndRetireScratch(directory, signal);
     const outside = await leadLeaseOutside(directory, symlink);
     const text = await readFile(outside, "utf8");
-    files.beforeOpen = vi.fn(async () => {});
+    files.beforeStep = vi.fn(async () => {});
 
     await expect(removeRetiredScratch(directory, signal)).rejects.toThrow("unverified");
+    expect(files.beforeStep).not.toHaveBeenCalledWith("open", leaseOf(directory));
     expect(existsSync(join(directory, "abc/abc.dll"))).toBe(true);
     expect((await lstat(leaseOf(directory))).isSymbolicLink()).toBe(true);
-    expect(files.beforeOpen).not.toHaveBeenCalled();
     expect(await readFile(outside, "utf8")).toBe(text);
   });
 
@@ -201,6 +204,32 @@ describe("steps of the compiler scratch recovery", () => {
     },
   );
 
+  type Interfere = <T>(run: () => Promise<T>, act: () => Promise<void>) => Promise<T>;
+
+  /** Repeats `attempt`, which acts before the first file operation of its run, then before the second one, until none is left. */
+  async function atEveryStep(attempt: (interfere: Interfere) => Promise<void>) {
+    for (let target = 1, step = 0; step === target - 1; target++) {
+      step = 0;
+      await attempt(async (run, act) => {
+        files.beforeStep = async () => {
+          if (step < target && ++step === target) await act();
+        };
+        try {
+          return await run();
+        } finally {
+          files.beforeStep = undefined;
+        }
+      });
+    }
+  }
+
+  /** Whether the directory could be moved: Windows refuses to move one that something holds in place. */
+  const moveAway = async (directory: string) =>
+    rename(directory, join(await makeTempDir(), "moved")).then(
+      () => true,
+      () => false,
+    );
+
   const replacements = {
     "a folder with data": async (path: string) => void (await writeFileIn(path, "data.txt", "keep")),
     "an empty folder": (path: string) => mkdir(path),
@@ -211,38 +240,77 @@ describe("steps of the compiler scratch recovery", () => {
     "never removes %s that takes the place of a retired run, whenever that happens",
     async (kind) => {
       const outcomes = new Set<string>();
-      // Tries before the first opening or removal, then before the second one, until there is none left.
-      for (let target = 1, step = 0; step === target - 1; target++) {
+      await atEveryStep(async (interfere) => {
         const directory = await abandon(RUN);
         await checkAndRetireScratch(directory, signal);
-        const moved = join(await makeTempDir(), "moved");
         const replaced = { ino: undefined as bigint | undefined };
-        step = 0;
-        files.beforeOpen = files.beforeRemove = async () => {
-          if (step === target || ++step < target) return;
-          // Windows refuses to move a directory that something holds in place.
-          const isMoved = await rename(directory, moved).then(
-            () => true,
-            () => false,
-          );
-          outcomes.add(isMoved ? "replaced" : "held in place");
-          if (!isMoved) return;
-          await replacements[kind](directory);
-          replaced.ino = (await lstat(directory, { bigint: true })).ino;
-        };
 
-        const isRemoved = await removeRetiredScratch(directory, signal).then(
-          () => true,
-          () => false,
+        const isRemoved = await interfere(
+          () =>
+            removeRetiredScratch(directory, signal).then(
+              () => true,
+              () => false,
+            ),
+          async () => {
+            const isMoved = await moveAway(directory);
+            outcomes.add(isMoved ? "replaced" : "held in place");
+            if (!isMoved) return;
+            await replacements[kind](directory);
+            replaced.ino = (await lstat(directory, { bigint: true })).ino;
+          },
         );
 
         expect(isRemoved).toBe(replaced.ino === undefined);
         const left = await lstat(directory, { bigint: true }).catch(() => undefined);
         expect(left?.ino).toBe(replaced.ino);
-        if (replaced.ino === undefined) continue;
+        if (replaced.ino === undefined) return;
         if (kind === "a folder with data") expect(await readdir(directory)).toEqual(["data.txt"]);
         await rm(directory, { recursive: true });
-      }
+      });
+      expect([...outcomes].toSorted()).toEqual(["held in place", "replaced"]);
+    },
+  );
+
+  const contentOf = async (directory: string) => {
+    const entries = await readdir(directory, { recursive: true, withFileTypes: true });
+    const paths = entries.filter((entry) => entry.isFile()).map((entry) => join(entry.parentPath, entry.name));
+    return Promise.all(paths.toSorted().map(async (path) => [path, await readFile(path, "utf8")]));
+  };
+
+  const recover = () => reclaimCompilerScratch();
+  const remove = (directory: string) => removeRetiredScratch(directory, signal).catch(() => {});
+
+  it.each([
+    { what: "the area", during: "a recovery", run: recover, pathIn: () => area },
+    { what: "the area", during: "a removal", run: remove, pathIn: () => area },
+    { what: "a directory of the run", during: "a removal", run: remove, pathIn: (run: string) => join(run, "abc") },
+  ])(
+    "never changes what a link leads to that takes the place of $what during $during, whenever that happens",
+    { timeout: 30_000 },
+    async ({ run, pathIn }) => {
+      const outcomes = new Set<string>();
+      await atEveryStep(async (interfere) => {
+        const directory = await abandon(RUN);
+        await checkAndRetireScratch(directory, signal);
+        const path = pathIn(directory);
+        const copy = join(await makeTempDir(), "copy");
+        await cp(path, copy, { recursive: true });
+        const content = await contentOf(copy);
+        let isMoved = false;
+
+        await interfere<unknown>(
+          () => run(directory),
+          async () => {
+            isMoved = await moveAway(path);
+            outcomes.add(isMoved ? "replaced" : "held in place");
+            if (isMoved) await symlink(copy, path, "junction");
+          },
+        );
+
+        expect(await contentOf(copy)).toEqual(content);
+        if (!isMoved) expect(await readdir(area)).toEqual([]);
+        await rm(area, { recursive: true });
+      });
       expect([...outcomes].toSorted()).toEqual(["held in place", "replaced"]);
     },
   );
@@ -256,6 +324,25 @@ describe("steps of the compiler scratch recovery", () => {
 
     expect(await readFile(leaseOf(directory), "utf8")).toBe(`${RUN}\n`);
     expect(existsSync(directory)).toBe(true);
+  });
+
+  it.each([
+    { what: "the area", pathIn: () => area },
+    { what: "a directory of the run", pathIn: (run: string) => join(run, "abc") },
+  ])("starts nothing more when its time ends while it looks at $what", async ({ pathIn }) => {
+    const directory = await abandon(RUN);
+    await checkAndRetireScratch(directory, signal);
+    const expiry = new AbortController();
+    const late: string[] = [];
+    files.beforeStep = async (step, path) => {
+      if (expiry.signal.aborted) late.push(step);
+      if (step === "lstat" && path === pathIn(directory)) expiry.abort(new Error("expired"));
+    };
+
+    await expect(removeRetiredScratch(directory, expiry.signal)).rejects.toThrow("expired");
+
+    expect(late).toEqual([]);
+    expect(existsSync(join(directory, "abc/abc.dll"))).toBe(true);
   });
 
   it("lists an area that is a link instead of what it leads to", async () => {

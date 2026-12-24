@@ -100,7 +100,13 @@ task is `failed` and says they may still be running.
 `%LOCALAPPDATA%\pi-subagents-compiler` and removes it at the end. If that cannot be confirmed, the task is `failed`, even
 after a complete reply, which it then keeps as partial output. If Pi was killed, the next start of Pi removes what is
 left, in the background and for eight seconds at most. It leaves alone what a run still uses and what it cannot
-identify, and shows one count of the folders and links that it could not verify or remove.
+identify, and shows one count of the folders and links that it could not verify or remove. If `pi-subagents-compiler`
+itself is a link, nothing behind it is removed.
+
+Do not store files of your own in a run's directory. Once the extension has verified that the directory belongs to a run
+and that nothing uses it any more, everything in it is disposable, including files that are added during the cleanup. A
+link in it is removed, but not what it leads to. This applies only to verified directories: the enclosing
+`pi-subagents-compiler` folder and any directory or link directly in it that the extension cannot identify are kept.
 
 ## Configure limits
 
@@ -189,7 +195,9 @@ terminal the tool works and `/subagents` does nothing.
 - **`leftover compiler folder(s)` at startup**: harmless, so you can leave them. Do not delete all of
   `%LOCALAPPDATA%\pi-subagents-compiler`: links and anything you do not recognize in it can be somebody else's. To clean
   up, close every Pi, including delegated ones that still run. Then delete only a real folder, not a link, whose name is
-  a UUID and that has a regular file `lease` in it with that name as its first line.
+  a UUID and that has a regular file `lease` in it with that name as its first line. A folder without that record, which
+  an interrupted start or cleanup can leave, is kept and can be counted at every start of Pi. If another Pi is just
+  setting up or cleaning up a run, the message can also appear once without anything being left over.
 
 ## Manual smoke tests
 

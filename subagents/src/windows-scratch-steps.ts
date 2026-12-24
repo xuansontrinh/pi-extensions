@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { lstat, open, opendir } from "node:fs/promises";
 import { join } from "node:path";
 import { errorCode } from "./process-ownership.js";
-import { holdLease, isRunDirectory, leaseOf, removeScratch, RETIRED } from "./windows-scratch-lease.js";
+import { holdInPlace, holdLease, isRunDirectory, leaseOf, removeScratch, RETIRED } from "./windows-scratch-lease.js";
 
 export interface ScratchEntry {
   path: string;
@@ -17,19 +17,28 @@ const entryAt = (path: string) =>
     if (errorCode(error) !== "ENOENT") throw error;
   });
 
-/** Lists what could be a run's directory. An area that is itself a link is listed instead of its content. */
+/**
+ * Lists what could be a run's directory, and holds the area in place until the listing ends. An area that is itself a
+ * link is listed instead of its content.
+ */
 export async function* listScratchEntries(root: string, signal: AbortSignal): AsyncGenerator<ScratchEntry> {
-  const area = await entryAt(root);
-  if (!area) return;
-  if (area.isSymbolicLink()) {
+  if (!(await entryAt(root))) return;
+  signal.throwIfAborted();
+  const held = await holdInPlace(root, () => signal.throwIfAborted());
+  if (!held) {
     yield { path: root, kind: "link" };
     return;
   }
-  for await (const entry of await opendir(root)) {
+  try {
     signal.throwIfAborted();
-    const path = join(root, entry.name);
-    if (entry.isSymbolicLink()) yield { path, kind: "link" };
-    else if (entry.isDirectory()) yield { path, kind: "directory" };
+    for await (const entry of await opendir(root)) {
+      signal.throwIfAborted();
+      const path = join(root, entry.name);
+      if (entry.isSymbolicLink()) yield { path, kind: "link" };
+      else if (entry.isDirectory()) yield { path, kind: "directory" };
+    }
+  } finally {
+    await held.file.close();
   }
 }
 
@@ -38,8 +47,9 @@ export async function checkAndRetireScratch(directory: string, signal: AbortSign
   if (!isRunDirectory(directory)) return { state: "unverified" };
   let held: Awaited<ReturnType<typeof holdLease>>;
   try {
-    held = await holdLease(directory);
+    held = await holdLease(directory, () => signal.throwIfAborted());
   } catch (error) {
+    signal.throwIfAborted();
     // Without a directory, its run has just finished its own cleanup.
     return { state: errorCode(error) === "EBUSY" || !existsSync(directory) ? "active" : "unverified" };
   }

@@ -23,15 +23,15 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
   return {
     ...actual,
-    rm: async (path: string, options: object) => {
+    unlink: async (path: string) => {
       if (basename(dirname(dirname(path))) === "pi-subagents-compiler") {
         if (++removal.attempts <= removal.refusals)
           throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
         // Kept, because Node ends the process when it collects the directory handle of a forgotten removal.
         if (removal.stalls)
-          return new Promise<void>((resolve) => removal.stalled.push(() => resolve(actual.rm(path, options))));
+          return new Promise<void>((resolve) => removal.stalled.push(() => resolve(actual.unlink(path))));
       }
-      return actual.rm(path, options);
+      return actual.unlink(path);
     },
   };
 });

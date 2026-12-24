@@ -1,7 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { closeSync, constants, existsSync, mkdirSync, openSync, writeSync } from "node:fs";
-import { lstat, open, readdir, rm, type FileHandle } from "node:fs/promises";
+import { lstat, open, readdir, realpath, rmdir, unlink, type FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 /** libuv's UV_FS_O_EXLOCK, which Node does not name: Windows opens the file only if nobody else has it open. */
 const EXCLUSIVE = 0x10000000;
@@ -54,10 +55,51 @@ export function claimScratch(marker: string): Scratch {
 }
 
 /**
- * Opens the lease of a run that nobody uses any more. Until it is closed, Windows refuses to move or replace the
- * directory, because a file in it is open. Gives nothing if the directory or the lease is not the run's own.
+ * Opens a new file in the directory, which goes when it is closed. Until then Windows refuses to move or replace the
+ * directory and those above it. Gives nothing if a link leads to the directory instead. `mayStart` throws once nothing
+ * new may start.
  */
-export async function holdLease(directory: string): Promise<{ lease: FileHandle; isRetired: boolean } | undefined> {
+export async function holdInPlace(
+  directory: string,
+  mayStart: () => void,
+): Promise<{ file: FileHandle; name: string } | undefined> {
+  if (!(await lstat(directory)).isDirectory()) return;
+  mayStart();
+  const name = randomUUID();
+  const path = join(directory, name);
+  const { O_RDWR, O_CREAT, O_EXCL } = constants;
+  const file = await open(path, O_RDWR | O_CREAT | O_EXCL | DELETE_ON_CLOSE | EXCLUSIVE);
+  let isInPlace = false;
+  try {
+    mayStart();
+    // No other file has the name, so finding it here in one step proves that the open file is in this very directory.
+    isInPlace = (await realpath(path)) === join(await realpath(dirname(directory)), basename(directory), name);
+    return isInPlace ? { file, name } : undefined;
+  } finally {
+    if (!isInPlace) await file.close();
+  }
+}
+
+/**
+ * Opens the lease of a run that nobody uses any more. Until it is closed, Windows refuses to move or replace the
+ * directory and the area, because a file in them is open. Gives nothing if the area is a link, or if the directory or
+ * the lease is not the run's own.
+ */
+export async function holdLease(
+  directory: string,
+  mayStart: () => void,
+): Promise<{ lease: FileHandle; isRetired: boolean } | undefined> {
+  const area = await holdInPlace(dirname(directory), mayStart);
+  if (!area) return;
+  try {
+    mayStart();
+    return await openLease(directory);
+  } finally {
+    await area.file.close();
+  }
+}
+
+async function openLease(directory: string): ReturnType<typeof holdLease> {
   const path = leaseOf(directory);
   // Opening a link would open what it leads to.
   if (!(await lstat(path)).isFile()) return;
@@ -80,28 +122,50 @@ export async function holdLease(directory: string): Promise<{ lease: FileHandle;
 }
 
 /**
+ * Empties a directory that is held in place, except for the entry `kept`. Holds each directory in it in place too,
+ * because a recursive `rm` would follow a link that replaces one meanwhile.
+ */
+async function removeContent(directory: string, kept: string, mayStart: () => void): Promise<void> {
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    if (entry.name === kept) continue;
+    const path = join(directory, entry.name);
+    mayStart();
+    if (!entry.isDirectory()) {
+      await unlink(path);
+      continue;
+    }
+    const held = await holdInPlace(path, mayStart);
+    if (!held) throw new Error("a directory in it was replaced");
+    try {
+      mayStart();
+      await removeContent(path, held.name, mayStart);
+    } finally {
+      await held.file.close();
+    }
+    mayStart();
+    await rmdir(path);
+  }
+}
+
+/**
  * Removes the directory of a run that nobody uses any more, and nothing that takes its place meanwhile. Calls `mayStart`
  * before each removal, which throws once none may start.
  */
 export async function removeScratch(directory: string, mayStart: () => void): Promise<void> {
   mayStart();
   if (!existsSync(directory)) return;
-  const held = await holdLease(directory);
+  const held = await holdLease(directory, mayStart);
   if (!held) throw new Error("it is not certain to be the run's own");
   try {
-    for (const name of await readdir(directory)) {
-      // Last, because it is what lets recovery finish an interrupted removal.
-      if (name === LEASE) continue;
-      mayStart();
-      await rm(join(directory, name), { recursive: true, force: true });
-    }
+    // The lease goes last, because it is what lets recovery finish an interrupted removal.
+    await removeContent(directory, LEASE, mayStart);
     mayStart();
     // Opened before the lease is closed, so that one of the two holds the directory in place all the time.
     const opened = await open(directory, constants.O_RDONLY | DELETE_ON_CLOSE | EXCLUSIVE);
     try {
       await held.lease.close();
       mayStart();
-      await rm(leaseOf(directory));
+      await unlink(leaseOf(directory));
     } finally {
       await opened.close();
     }
