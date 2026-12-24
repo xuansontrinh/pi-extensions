@@ -212,7 +212,7 @@ minimum:
 5. A task-level `model` and `thinkingLevel` take effect, in a single task and in a batch.
 6. A project agent is refused without trust and runs once trusted or approved.
 
-Verification on macOS and Windows comes from the hosted CI runs.
+Hosted CI runs automated tests on Ubuntu and Windows. Verify macOS changes locally.
 
 ## Develop
 

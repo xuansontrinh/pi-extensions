@@ -42,4 +42,4 @@ Each extension defines its own scripts. For `subagents/`, run from the repositor
 | ----------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
 | `subagents/` configuration, discovery, trust, execution, scheduling, tool and terminal UI | Implemented                                                |
 | Per-extension architecture map ([subagents/ARCHITECTURE.md](subagents/ARCHITECTURE.md))   | Available                                                  |
-| Continuous integration                                                                    | Workflow defined; hosted macOS and Windows results pending |
+| Continuous integration                                                                    | Ubuntu and Windows tests, Ubuntu formatting check          |

@@ -125,4 +125,4 @@ sequenceDiagram
 - Change cleanup: `src/process-ownership.ts` and `src/process-tree.ts`, with `src/runner.ts` for the shared deadline.
   For what a killed Pi leaves on Windows: `src/windows-scratch.ts`.
 - Tests mirror the modules in `tests/`; `tests/support/` holds the stand-in Pi process and shared setup.
-- Hosted CI runs the checks on Linux, macOS and Windows: `.github/workflows/subagents.yml`.
+- Hosted CI tests on Ubuntu and Windows and checks formatting on Ubuntu. See `.github/workflows/subagents.yml`.
