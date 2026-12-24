@@ -1,7 +1,9 @@
 name: subagents
 
 on:
+  workflow_dispatch:
   push:
+    branches: [main]
     paths:
       - "subagents/**"
       - ".github/workflows/subagents.yml"
