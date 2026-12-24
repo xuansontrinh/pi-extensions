@@ -98,7 +98,8 @@ truncated: the parent gets an error naming the limit and the complete results st
 **Cancellation.** Cancelling a call, quitting, reloading, or replacing the session closes the instruction pipe and
 stops the children and their ordinary descendant commands. Queued tasks never start. Cleanup shares an eight-second
 cancellation deadline. If the extension cannot confirm that commands stopped, the task is `failed` and says they may
-still be running, retaining available partial output and usage.
+still be running. It keeps partial output and usage from complete records already received, even if the last record
+has no trailing newline.
 
 **Windows compiler files.** On Windows, each run compiles a small launcher in a directory of its own under
 `%LOCALAPPDATA%\pi-subagents-compiler` and removes it at the end. If that cannot be confirmed, the task is `failed`, even

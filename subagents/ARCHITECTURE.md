@@ -110,7 +110,8 @@ sequenceDiagram
   that follows, of which the group only warns.
 - **Cancellation.** [Call the tool](README.md#call-the-tool) has the contract. Ownership of the child's processes is
   recorded from launch, so only those are stopped, under one shared deadline. Linux, macOS and Windows use different
-  mechanisms behind `process-ownership.ts` and `process-tree.ts`.
+  mechanisms behind `process-ownership.ts` and `process-tree.ts`. The runner finalizes the event parser once when
+  resolving the child outcome, without waiting for child close if termination fails while the child is still running.
 - **Instruction input.** Print mode treats piped stdin as user input, so children with nonblank instructions use RPC.
   The instruction frame is not a Pi RPC command; if the [bundled receiver](src/instruction-receiver.ts) is absent,
   Pi rejects the frame without running a task. The receiver acknowledges a complete frame only after registering the

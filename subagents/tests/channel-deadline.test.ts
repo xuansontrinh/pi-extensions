@@ -3,6 +3,7 @@ import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runAgent } from "../src/runner.js";
 import { decodedScript } from "./support/cleanup-harness.js";
+import { assistantEnd } from "./support/pi-events.js";
 import { agent } from "./support/run-agent.js";
 
 const mocks = vi.hoisted(() => ({ spawn: vi.fn(), execFile: vi.fn() }));
@@ -23,7 +24,7 @@ afterEach(() => {
 });
 
 describe("runAgent cancellation that releases held output channels late", () => {
-  it("returns failed with the cleanup warning within the shared deadline, not after a further grace period", async () => {
+  it("keeps a final record received after child exit and returns the cleanup warning within the shared deadline", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     mocks.execFile.mockImplementation((_file, _args, _options, callback) => callback(null, { stdout: "" }));
     // The command that holds the channels open keeps the child from closing until they are destroyed.
@@ -67,9 +68,15 @@ describe("runAgent cancellation that releases held output channels late", () => 
     child.emit("exit", 0, null);
     await vi.advanceTimersByTimeAsync(7_900);
     expect(result).toBeUndefined();
+    const reply = "Reply after exit";
+    child.stdout.write(JSON.stringify(assistantEnd(reply)));
     await vi.advanceTimersByTimeAsync(100);
 
-    expect(result).toMatchObject({ status: "failed" });
+    expect(result).toMatchObject({
+      status: "failed",
+      partialOutput: reply,
+      usage: { input: 10, output: 5, turns: 1 },
+    });
     expect(result?.error).toMatch(/may still be running/i);
   });
 });

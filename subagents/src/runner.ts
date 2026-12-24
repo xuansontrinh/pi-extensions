@@ -214,7 +214,15 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
     let channelsHeld = false;
     let closed = false;
     let spawned = false;
+    let finished = false;
     let signalFailure: Error | undefined;
+    const finish = (outcome: Outcome) => {
+      if (finished) return;
+      finished = true;
+      state.apply(parser.end());
+      owned.stop();
+      resolve(outcome);
+    };
     const releaseChannelsAfterCleanup = () => {
       if (isRunning(child)) return;
       void termination.then(() => {
@@ -241,8 +249,7 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
         if (!cleanupFailure || !isRunning(child)) return;
         child.stdout.destroy();
         child.stderr.destroy();
-        owned.stop();
-        resolve({ code: null, signal: null, terminationFailure: cleanupFailure });
+        finish({ code: null, signal: null, terminationFailure: cleanupFailure });
       });
       releaseChannelsAfterCleanup();
     };
@@ -263,8 +270,7 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
         return;
       }
       input?.destroy();
-      owned.stop();
-      resolve({ code: null, signal: null, launchError: error });
+      finish({ code: null, signal: null, launchError: error });
     });
     child.on("exit", () => {
       input?.destroy();
@@ -276,10 +282,8 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
       closed = true;
       clearTimeout(releaseTimer);
       signal?.removeEventListener("abort", cancel);
-      state.apply(parser.end());
       void termination.then((cleanupFailure) => {
-        owned.stop();
-        resolve({
+        finish({
           code,
           signal: exitSignal,
           terminationFailure: cleanupFailure ?? signalFailure ?? (channelsHeld ? new Error(HELD_CHANNEL) : undefined),
@@ -291,7 +295,6 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
     if (signal?.aborted) cancel();
     else input?.write(`${JSON.stringify({ type: INSTRUCTION_FRAME, id: marker, instructions: agent.instructions })}\n`);
   });
-  // A last record without a line end is only read when the child closes. A child that closes later is not reported.
   reportProgress();
 
   const partialText = state.partialText();
