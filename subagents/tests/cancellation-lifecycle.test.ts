@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { isolateTempDir } from "./support/isolated-run.js";
 import { suiteTimeout } from "./support/ownership.js";
 import { assistantEnd, jsonl } from "./support/pi-events.js";
 import { expectGone, isAlive, readPid } from "./support/processes.js";
@@ -20,12 +21,6 @@ const exitsDuringCleanup: Step[] = [
 const partialResult = { partialOutput: "Half an answer", usage: { input: 10, output: 5, turns: 1 } };
 
 afterEach(() => vi.unstubAllEnvs());
-
-async function isolateTempDir(): Promise<string> {
-  const tmp = await makeTempDir();
-  for (const variable of ["TMPDIR", "TEMP", "TMP"]) vi.stubEnv(variable, tmp);
-  return tmp;
-}
 
 describe("runAgent cancellation waits for cleanup", () => {
   it("returns cancelled only after the child and its descendant commands have exited", async () => {

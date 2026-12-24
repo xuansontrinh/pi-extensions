@@ -75,7 +75,12 @@ sequenceDiagram
   Tool->>Tool: validate, discover agents, check trust, resolve
   Tool->>Sched: schedule each task
   Sched->>Run: start when capacity is free
-  Run->>Child: launch with fresh conversation, tools and instructions
+  Run->>Child: launch with fresh conversation and tools
+  opt nonblank agent instructions
+    Run->>Child: send instruction frame over inherited stdin
+    Child-->>Run: receiver acknowledges handoff
+    Run->>Child: send task as RPC prompt
+  end
   Child-->>Run: JSON events
   Run-->>Tool: progress (output, tools, usage)
   Tool-->>Parent: progress updates for the terminal
@@ -106,6 +111,13 @@ sequenceDiagram
 - **Cancellation.** [Call the tool](README.md#call-the-tool) has the contract. Ownership of the child's processes is
   recorded from launch, so only those are stopped, under one shared deadline. Linux, macOS and Windows use different
   mechanisms behind `process-ownership.ts` and `process-tree.ts`.
+- **Instruction input.** Print mode treats piped stdin as user input, so children with nonblank instructions use RPC.
+  The instruction frame is not a Pi RPC command; if the [bundled receiver](src/instruction-receiver.ts) is absent,
+  Pi rejects the frame without running a task. The receiver acknowledges a complete frame only after registering the
+  system prompt hook. An empty `--append-system-prompt` argument prevents addendum discovery without changing the base
+  prompt or context files. On Windows the job launcher passes through its inherited stdin handle. Loopback requests
+  and handoff failures were verified on Linux with the Node.js CLIs for Pi 1.10.0 and 1.11.0. Native macOS and Windows
+  checks use the CI matrix, which does not exercise standalone Pi binaries.
 - **Windows compiler scratch.** The parent, the launcher, the job helper and their compilers keep the lease of a run's
   directory open. [src/windows-scratch-steps.ts](src/windows-scratch-steps.ts) retires a run only while it holds that
   lease alone, and a retired lease is refused by whoever opens it later. So age, process IDs and the parent's exit play

@@ -18,6 +18,7 @@ export interface Invocation {
   cwd: string;
   args: string[];
   appendSystemPrompt: string[];
+  task?: string;
 }
 
 const fixture = fileURLToPath(new URL("../fixtures/stand-in-pi.mjs", import.meta.url));

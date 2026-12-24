@@ -251,9 +251,9 @@ describe("runAgent last record without a line end", () => {
 describe("runAgent launch failures", () => {
   afterEach(() => vi.unstubAllEnvs());
 
-  const run = (standIn: StandIn, task: string, pi?: { command: string; args: string[] }) =>
+  const run = (standIn: StandIn, task: string, pi?: { command: string; args: string[] }, instructions = "") =>
     runAgent({
-      agent,
+      agent: { ...agent, instructions },
       task,
       resolved: { model: undefined, thinkingLevel: undefined, tools: [] },
       cwd: standIn.dir,
@@ -269,15 +269,14 @@ describe("runAgent launch failures", () => {
     expect(result.error).toMatch(/Failed to launch pi/);
   });
 
-  it("reports unavailable temporary storage as a failed result", async () => {
-    const standIn = await standInPi([]);
+  it("delivers private instructions even with an unusable temp directory", async () => {
+    const standIn = await standInPi([{ stdout: jsonl(assistantEnd("Done"), agentEnd(), settled()) }]);
     const notADirectory = await writeFileIn(standIn.dir, "not-a-directory", "");
     for (const name of ["TMPDIR", "TMP", "TEMP"]) vi.stubEnv(name, notADirectory);
 
-    const result = await run(standIn, "Review the diff");
+    const result = await run(standIn, "Review the diff", undefined, agent.instructions);
 
-    expect(result.status).toBe("failed");
-    expect(result.error).toMatch(/instructions/);
+    expect(result).toMatchObject({ status: "completed", output: "Done" });
   });
 
   it.skipIf(process.platform === "win32")("reports an oversized task as a failed result", async () => {
