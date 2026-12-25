@@ -184,8 +184,9 @@ export interface Ownership {
   /**
    * Windows: ends every process in the run's job and resolves once the job holds none. Rejects with the helper's
    * diagnostic when it refuses or cannot be reached, or once `signal` aborts. Resolves at once without a job.
+   * Calls `onTerminated` once the job was terminated, even if some of its processes then fail to go.
    */
-  terminateJob(signal: AbortSignal): Promise<void>;
+  terminateJob(signal: AbortSignal, onTerminated?: () => void): Promise<void>;
   /** Stops the periodic listing and releases the Windows job; `refresh` keeps working without them. */
   stop(): void;
   /**
@@ -617,9 +618,10 @@ export function trackOwnership(child: ChildProcess, marker?: string, listingDire
     async probeJob(signal) {
       await job?.members(false, signal);
     },
-    async terminateJob(signal) {
+    async terminateJob(signal, onTerminated) {
       if (!job) return;
       await job.terminate(signal);
+      onTerminated?.();
       // Only a query that finds nobody left confirms it; the processes need a moment to go.
       const confirmation = within(signal, JOB_CONFIRM_MS);
       let remaining: number[] = [];

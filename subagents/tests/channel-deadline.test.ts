@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runAgent } from "../src/runner.js";
@@ -25,55 +25,66 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-describe("runAgent cancellation that releases held output channels late", () => {
-  it("keeps a final record received after child exit and returns the cleanup warning within the shared deadline", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
-    mocks.execFile.mockImplementation((_file, _args, _options, callback) => callback(null, { stdout: "" }));
-    // The command that holds the channels open keeps the child from closing until they are destroyed.
-    const child = Object.assign(new EventEmitter(), {
-      pid: 200,
-      exitCode: null as number | null,
-      signalCode: null,
-      stdout: new PassThrough(),
-      stderr: new PassThrough(),
-      kill: vi.fn(),
-    });
-    let channelsOpen = 2;
-    for (const channel of [child.stdout, child.stderr]) {
-      channel.on("close", () => {
-        if (--channelsOpen === 0) child.emit("close", 0, null);
+describe("runAgent cleanup that releases held output channels late", () => {
+  it.each([
+    ["cancellation", null],
+    ["a broken instruction pipe", new PassThrough()],
+  ])(
+    "after %s, keeps a final record received after child exit and returns the cleanup warning within the shared deadline",
+    async (_cause, stdin) => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      mocks.execFile.mockImplementation((_file, _args, _options, callback) => callback(null, { stdout: "" }));
+      // The command that holds the channels open keeps the child from closing until they are destroyed.
+      const child = Object.assign(new EventEmitter(), {
+        pid: 200,
+        exitCode: null as number | null,
+        signalCode: null,
+        stdin,
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        kill: vi.fn(),
       });
-    }
-    // On Windows the run also starts a PowerShell helper, which must not be handed the child that holds the channels.
-    const helper = Object.assign(new EventEmitter(), {
-      stdout: new PassThrough(),
-      stdin: new PassThrough(),
-      kill: vi.fn(),
-    });
-    mocks.spawn.mockImplementation((_command: string, args: string[]) =>
-      decodedScript(args).includes("PiJob") ? helper : child,
-    );
-    const controller = new AbortController();
-    let result: Awaited<ReturnType<typeof runAgent>> | undefined;
-    void runAgent({
-      agent: { ...agent, instructions: "" },
-      task: "t",
-      resolved: { model: undefined, thinkingLevel: undefined, tools: [] },
-      cwd: ".",
-      signal: controller.signal,
-      pi: { command: "pi", args: [] },
-    }).then((value) => (result = value));
-    child.emit("spawn");
+      let channelsOpen = 2;
+      for (const channel of [child.stdout, child.stderr]) {
+        channel.on("close", () => {
+          if (--channelsOpen === 0) child.emit("close", 0, null);
+        });
+      }
+      // On Windows the run also starts a PowerShell helper, which must not be handed the child that holds the channels.
+      const helper = Object.assign(new EventEmitter(), {
+        stdout: new PassThrough(),
+        stdin: new PassThrough(),
+        kill: vi.fn(),
+      });
+      mocks.spawn.mockImplementation((_command: string, args: string[]) =>
+        decodedScript(args).includes("PiJob") ? helper : child,
+      );
+      const controller = new AbortController();
+      let result: Awaited<ReturnType<typeof runAgent>> | undefined;
+      void runAgent({
+        agent: stdin ? agent : { ...agent, instructions: "" },
+        task: "t",
+        resolved: { model: undefined, thinkingLevel: undefined, tools: [] },
+        cwd: ".",
+        signal: controller.signal,
+        pi: { command: "pi", args: [] },
+      }).then((value) => (result = value));
+      child.emit("spawn");
 
-    controller.abort();
-    child.exitCode = 0;
-    child.emit("exit", 0, null);
-    await vi.advanceTimersByTimeAsync(7_900);
-    expect(result).toBeUndefined();
-    child.stdout.write(JSON.stringify(assistantEnd(partialResult.partialOutput)));
-    await vi.advanceTimersByTimeAsync(100);
+      if (stdin) {
+        stdin.destroy(new Error("write EPIPE"));
+        await once(stdin, "error");
+      } else controller.abort();
+      child.exitCode = 0;
+      child.emit("exit", 0, null);
+      await vi.advanceTimersByTimeAsync(7_900);
+      expect(result).toBeUndefined();
+      child.stdout.write(JSON.stringify(assistantEnd(partialResult.partialOutput)));
+      await vi.advanceTimersByTimeAsync(100);
 
-    assert(result !== undefined, "runAgent did not return by the cancellation deadline");
-    expectUnconfirmedCleanup(result);
-  });
+      assert(result !== undefined, "runAgent did not return by the cleanup deadline");
+      expectUnconfirmedCleanup(result);
+      if (stdin) expect(result.error).toMatch(/instruction pipe.*write EPIPE/i);
+    },
+  );
 });

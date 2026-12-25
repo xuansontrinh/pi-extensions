@@ -48,6 +48,7 @@ export function createWindowsHost({ execFile, spawn }: ChildProcessMocks) {
       stdout: new PassThrough(),
       stderr: new PassThrough(),
       kill: vi.fn(),
+      unref: vi.fn(),
     });
     setImmediate(() => child.emit("spawn"));
     const close = () => {

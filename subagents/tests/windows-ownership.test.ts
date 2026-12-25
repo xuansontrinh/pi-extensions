@@ -25,6 +25,7 @@ let afterListing: () => void = () => {};
 let jobMembers: number[] = [];
 let helperLines: string[] = [];
 let answerOnlyAfterTaskkill = false;
+let onJobTermination: () => void = () => {};
 let helpers: { killed: boolean; kills: number; ended: boolean; emitter: EventEmitter }[] = [];
 let refuseHelperKill = false;
 let memberQueries = 0;
@@ -74,6 +75,7 @@ function fakeHelper() {
             const ended = jobMembers.filter((member) => !survivors.includes(member));
             jobMembers = jobMembers.filter((member) => !ended.includes(member));
             listing = listing.filter(([listed]) => !ended.includes(listed));
+            onJobTermination();
             stdout.write("terminated\n");
           } else stdout.write(`pids ${jobMembers.join(" ")}\n`);
         };
@@ -111,9 +113,9 @@ const spawnTool = (command: string, args: string[]) => {
   return killer;
 };
 
-const exit = (child: ChildProcess) => {
-  Object.assign(child, { exitCode: 0 });
-  child.emit("exit", 0, null);
+const exit = (child: ChildProcess, code = 0) => {
+  Object.assign(child, { exitCode: code });
+  child.emit("exit", code, null);
 };
 
 /** Makes the launcher exit shortly after the tool that stops it is started. */
@@ -140,6 +142,7 @@ beforeEach(() => {
   jobMembers = [];
   helperLines = ["ready"];
   answerOnlyAfterTaskkill = false;
+  onJobTermination = () => {};
   helpers = [];
   refuseHelperKill = false;
   memberQueries = 0;
@@ -524,6 +527,44 @@ describe("Windows termination", () => {
     expect(taskkilled).toEqual([]);
   });
 
+  it.each([
+    ["records exit code 1 as caused by cleanup when taskkill ended the launcher", 0, [1]],
+    ["records no status as caused by cleanup when taskkill found the launcher already gone", 128, []],
+  ])("%s", async (_expected, code, statuses) => {
+    list([200, 1, 9_000_000]);
+    taskkillOutcome = () => ({ code, removes: true });
+    const child = fakeChild(200);
+    exitWhenLauncherIsKilled(child);
+    const caused = new Set<NodeJS.Signals | number>();
+
+    await terminateProcessTree(child, undefined, trackOwnership(child, marker), caused);
+
+    expect([...caused]).toEqual(statuses);
+  });
+
+  describe("after taskkill and the process handle both fail to stop the launcher", { timeout: 10_000 }, () => {
+    it.each([
+      ["records exit code 1 as caused by cleanup when the job ends the launcher", true, () => {}, [1]],
+      ["records exit code 1 even if another member outlives the job", true, () => (survivors = [201]), [1]],
+      ["records no status when the job refuses to terminate", true, () => (terminateError = "refused"), []],
+      ["records no status when the launcher has exited but Node has not reported it yet", false, () => {}, []],
+    ])("%s", async (_expected, alive, arrange, statuses) => {
+      list([200, 1, 9_000_000], [201, 200, 9_000_100]);
+      jobMembers = [200, 201];
+      taskkillOutcome = () => ({ code: 1, removes: false });
+      const child = fakeChild(200);
+      vi.mocked(child.kill).mockImplementation((signal) => signal === 0 && alive);
+      arrange();
+      const caused = new Set<NodeJS.Signals | number>();
+
+      await expect(terminateProcessTree(child, undefined, trackOwnership(child, marker), caused)).rejects.toThrow(
+        /taskkill exited with code 1/,
+      );
+
+      expect([...caused]).toEqual(statuses);
+    });
+  });
+
   it("stops the launcher before it asks the job helper, which waits for a launcher that has not made the job", async () => {
     answerOnlyAfterTaskkill = true;
     list([1, 0, 1], [200, 1, 9_000_000]);
@@ -701,32 +742,38 @@ describe("Windows cancellation of a run", () => {
   const resolved = { model: undefined, thinkingLevel: undefined, tools: [] };
 
   /** A launcher that reports its spawn as Node does, and closes once it is told to. */
-  function launcher() {
+  function launcher(stdin: PassThrough | null = null) {
     const child = Object.assign(new EventEmitter(), {
       pid: 200,
       exitCode: null,
       signalCode: null,
+      stdin,
       stdout: new PassThrough(),
       stderr: new PassThrough(),
       kill: vi.fn(),
+      unref: vi.fn(),
     });
     setImmediate(() => child.emit("spawn"));
-    const close = () => {
-      exit(child as never);
+    const close = (code = 0) => {
+      exit(child as never, code);
       child.stdout.end();
       child.stderr.end();
-      setImmediate(() => child.emit("close", 0, null));
+      setImmediate(() => child.emit("close", code, null));
     };
     return { child, close };
   }
 
-  const startRun = (child: object, tool: (command: string, args: string[]) => object = spawnTool) => {
+  const startRun = (
+    child: object,
+    tool: (command: string, args: string[]) => object = spawnTool,
+    instructions = "",
+  ) => {
     mocks.spawn.mockImplementation((command: string, args: string[]) =>
       isPowerShell(command) && decoded(args).includes("PiLaunch") ? child : tool(command, args),
     );
     const controller = new AbortController();
     const running = runAgent({
-      agent,
+      agent: { ...agent, instructions },
       task: "t",
       resolved,
       cwd: ".",
@@ -775,6 +822,30 @@ describe("Windows cancellation of a run", () => {
     expect(result.status).toBe("failed");
     expect(result.error).toMatch(/may still be running/i);
     expect(child.kill).toHaveBeenCalled();
+  });
+
+  it.each([
+    ["the pipe failure when the job ends the launcher", "job termination", /^The instruction pipe failed: write EPIPE/],
+    ["an independent exit during taskkill", "taskkill", /^pi exited with code 1/],
+  ])("after a broken pipe and a failed taskkill, reports %s, with the cleanup warning", async (_name, end, error) => {
+    const stdin = new PassThrough();
+    const { child, close } = launcher(stdin);
+    list([1, 0, 1], [200, 1, 9_000_000]);
+    jobMembers = [200];
+    child.kill.mockImplementation((signal) => signal === 0);
+    taskkillOutcome = () => {
+      if (end === "taskkill") close(1);
+      return { code: 1, removes: false };
+    };
+    if (end === "job termination") onJobTermination = () => close(1);
+    const run = startRun(child, spawnTool, "Review.");
+    await vi.waitFor(() => expect(memberQueries).toBeGreaterThan(0));
+
+    stdin.destroy(new Error("write EPIPE"));
+
+    const result = await run.running;
+    expect(result).toMatchObject({ status: "failed", error: expect.stringMatching(error) });
+    expect(result.error).toMatch(/may still be running: taskkill exited with code 1/);
   });
 
   it("fails with the cleanup warning within the time budget when taskkill never finishes after the launcher exits", async () => {

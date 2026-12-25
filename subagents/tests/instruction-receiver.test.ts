@@ -6,7 +6,10 @@ import { Writable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, expect, it, vi } from "vitest";
+import { INSTRUCTION_FRAME } from "../src/instruction-pipe.js";
+import { RUN_MARKER_VARIABLE } from "../src/process-ownership.js";
 import { runAgent } from "../src/runner.js";
+import { filesContaining } from "./support/files-containing.js";
 import { extensionFlags, inputPipes, launchesPi } from "./support/instruction-pipes.js";
 import { isolateTempDir } from "./support/isolated-run.js";
 import { localPi, localReply, messageText, writeSystemPromptExtension } from "./support/local-pi.js";
@@ -14,6 +17,7 @@ import { CANCEL_LIMIT_MS, suiteTimeout } from "./support/ownership.js";
 import { writeFileIn } from "./support/temp-dir.js";
 
 interface Invocation {
+  runId: string;
   args: string[];
   instructionFiles: string[];
   appendFiles: string[];
@@ -45,14 +49,22 @@ export default () => writeFileSync(${JSON.stringify(marker)}, "loaded");`,
   );
 }
 
-function truncateInput(child: ChildProcess) {
+type RecordChange = { id: string } | { instructions: string };
+
+function alterInput(child: ChildProcess, change: "incomplete" | RecordChange) {
   return inputPipes(child).map(({ fd, pipe }) => {
-    const delivery = { supplied: 0, prefixFlushed: false };
-    // The parent can finish writing normally; the unmodified Pi receiver sees one byte followed by EOF.
+    const delivery = { supplied: 0, prefixFlushed: false, record: undefined as unknown };
+    // The parent can finish writing normally; the unmodified Pi receiver sees one byte followed by EOF, or a changed
+    // record on a pipe left open, so that wrongly accepting it would lead to a model request.
     const input = new Writable({
       write(chunk: Buffer, _encoding, done) {
         const first = delivery.supplied === 0;
         delivery.supplied += chunk.length;
+        if (change !== "incomplete") {
+          if (first) delivery.record = { ...JSON.parse(chunk.toString("utf8")), ...change };
+          pipe.write(first ? `${JSON.stringify(delivery.record)}\n` : chunk, done);
+          return;
+        }
         if (!first || chunk.length === 0) return done();
         pipe.end(chunk.subarray(0, 1), () => {
           delivery.prefixFlushed = pipe.writableFinished;
@@ -73,7 +85,7 @@ function truncateInput(child: ChildProcess) {
 
 async function runWithLaunchProbe(
   { dir, options }: Awaited<ReturnType<typeof localPi>>,
-  receiver: "unmodified" | "removed" | "broken" | "incomplete" | "prompt-fails",
+  receiver: "unmodified" | "removed" | "broken" | "incomplete" | "prompt-fails" | RecordChange,
 ) {
   const scratch = await isolateTempDir();
   const brokenReceiver = await writeFileIn(
@@ -86,14 +98,12 @@ async function runWithLaunchProbe(
   const probe = await writeFileIn(
     dir,
     "observe-pi-launch.mjs",
-    `import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+    `import { existsSync, writeFileSync } from "node:fs";
+import { filesContaining } from ${JSON.stringify(new URL("./support/files-containing.ts", import.meta.url).href)};
 const args = process.argv.slice(2);
-const instructionFiles = readdirSync(${JSON.stringify(scratch)}, { recursive: true, withFileTypes: true })
-  .filter((entry) => entry.isFile() && readFileSync(join(entry.parentPath, entry.name)).includes(${JSON.stringify(options.agent.instructions)}))
-  .map((entry) => entry.name);
+const instructionFiles = filesContaining(${JSON.stringify(scratch)}, ${JSON.stringify(options.agent.instructions)});
 const appendFiles = args.filter((arg, index) => args[index - 1] === "--append-system-prompt" && arg && existsSync(arg));
-writeFileSync(${JSON.stringify(observation)}, JSON.stringify({ args, instructionFiles, appendFiles }));
+writeFileSync(${JSON.stringify(observation)}, JSON.stringify({ runId: process.env.${RUN_MARKER_VARIABLE}, args, instructionFiles, appendFiles }));
 const index = args.findIndex((arg) => ${JSON.stringify(extensionFlags)}.includes(arg));
 if (index !== -1) {
   if (${JSON.stringify(receiver)} === "removed") process.argv.splice(index + 2, 2);
@@ -102,19 +112,19 @@ if (index !== -1) {
 }`,
   );
   const probeUrl = pathToFileURL(probe).href;
-  const deliveries: ReturnType<typeof truncateInput> = [];
-  if (receiver === "incomplete") {
+  const deliveries: ReturnType<typeof alterInput> = [];
+  if (receiver === "incomplete" || typeof receiver === "object") {
     const actual = await vi.importActual<typeof import("node:child_process")>("node:child_process");
     vi.mocked(spawn).mockImplementation((...args: Parameters<typeof spawn>) => {
       const child = actual.spawn(...args);
-      if (launchesPi(args, probeUrl)) deliveries.push(...truncateInput(child));
+      if (launchesPi(args, probeUrl)) deliveries.push(...alterInput(child, receiver));
       return child;
     });
   }
   const pi = { command: process.execPath, args: ["--import", probeUrl, ...options.pi!.args] };
   const result = await runAgent({ ...options, pi });
   const invocation = JSON.parse(await readFile(observation, "utf8")) as Invocation;
-  return { invocation, result, deliveries };
+  return { invocation, result, deliveries, remainingFiles: filesContaining(scratch, options.agent.instructions) };
 }
 
 it("discovers both user extension canaries when extensions are enabled", suiteTimeout, async () => {
@@ -190,9 +200,12 @@ it.each([
   ["the receiver throws", "broken"],
   ["the working receiver gets incomplete input", "incomplete"],
   ["system prompt installation throws after acknowledgment", "prompt-fails"],
+  ["a complete record names another run", { id: "another-run" }],
+  ["a complete record has empty instructions", { instructions: "" }],
+  ["a complete record has whitespace-only instructions", { instructions: " \n\t " }],
 ] as const)("fails before any model request when %s", suiteTimeout, async (_scenario, receiver) => {
   const local = await localPi();
-  const { invocation, result, deliveries } = await runWithLaunchProbe(local, receiver);
+  const { invocation, result, deliveries, remainingFiles } = await runWithLaunchProbe(local, receiver);
 
   expect.soft(local.requests, "model requests without confirmed system instructions").toHaveLength(0);
   expect
@@ -209,6 +222,14 @@ it.each([
       )
       .toBe(true);
   }
+  if (typeof receiver === "object") {
+    const valid = {
+      type: INSTRUCTION_FRAME,
+      id: invocation.runId,
+      instructions: local.options.agent.instructions,
+    };
+    expect.soft(deliveries.map(({ record }) => record)).toEqual([{ ...valid, ...receiver }]);
+  }
   if (receiver === "prompt-fails") {
     expect
       .soft(existsSync(join(local.dir, "system-prompt-failed")), "the prompt hook attempted installation")
@@ -223,4 +244,5 @@ it.each([
     ),
   });
   expect.soft(invocation).toMatchObject({ instructionFiles: [], appendFiles: [] });
+  expect.soft(remainingFiles, "temporary files containing private instructions after the failure").toEqual([]);
 });

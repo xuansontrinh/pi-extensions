@@ -6,6 +6,7 @@
 - When composing Pi extensions that modify the system prompt, check hook ordering. An extension returning `systemPrompt` can override later changes to `systemPromptOptions`. Verify that the final model request contains all intended instructions.
 - Keep each extension responsible for its own behavior. Distinguish failures reproduced with synthetic inputs from those observed in normal use. For Pi or provider defects, prefer a targeted warning, documentation and an upstream report over changing unrelated tools. Require evidence of real-world impact and explicit approval before adding a broader workaround.
 - Before adding or locking tests, check nearby suites and shared test helpers for equivalent setup and assertions. Reuse them where possible, and flag duplication in locked files rather than editing them.
+- When testing process cleanup, verify both that the runner returns within its deadline and that the parent process can exit naturally. A surviving child or retained listener can keep resources alive after the runner returns.
 - When testing environment variables on Windows, avoid stubbing multiple spellings of the same key unless they are distinct. Windows treats names case-insensitively, but Vitest restores each spelling separately. Check that subsequent tests still receive the original environment.
 - Keep local Loopwright task files out of commits.
 - Track every item in the Follow-ups section in a GitHub issue. Link an existing issue or create one if none exists. Include reproduction steps for bugs.

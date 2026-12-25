@@ -2,9 +2,15 @@ import { readdir, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, expect, it, vi } from "vitest";
-import { backpressuredAgent, expectInputPipesReleased, observeInstructionPipes } from "./support/instruction-pipes.js";
+import {
+  backpressuredAgent,
+  expectInputPipesReleased,
+  expectPipeFailure,
+  observeInstructionPipes,
+  startBreakablePipe,
+} from "./support/instruction-pipes.js";
 import { isolateTempDir } from "./support/isolated-run.js";
-import { partialResult, suiteTimeout } from "./support/ownership.js";
+import { expectUnconfirmedCleanup, partialResult, refuseTermination, suiteTimeout } from "./support/ownership.js";
 import { assistantEnd, jsonl } from "./support/pi-events.js";
 import { expectGone } from "./support/processes.js";
 import { agent, startUntilReady } from "./support/run-agent.js";
@@ -15,6 +21,7 @@ vi.mock("node:child_process", { spy: true });
 
 afterEach(() => {
   vi.unstubAllEnvs();
+  vi.restoreAllMocks();
   vi.clearAllMocks();
 });
 
@@ -56,5 +63,23 @@ while (!existsSync(${JSON.stringify(release)})) await sleep(10);`,
     expectInputPipesReleased(delivery);
     await expectGone((await standIn.readInvocation()).pid);
     expect(await readdir(scratch)).toEqual([]);
+  },
+);
+
+it.skipIf(process.platform === "win32")(
+  "reports a broken pipe with the cleanup warning by the cleanup deadline when the child cannot be stopped",
+  suiteTimeout,
+  async () => {
+    const scratch = await isolateTempDir();
+    const { standIn, delivery, breakPipe } = await startBreakablePipe("instructions");
+    await refuseTermination({ ...standIn, leafPidFile: join(standIn.dir, "pi.pid") });
+
+    const { result, pipeError, elapsedMs } = await breakPipe();
+
+    expect(elapsedMs).toBeLessThanOrEqual(8_250);
+    expectPipeFailure(result, pipeError);
+    expectUnconfirmedCleanup(result);
+    expectInputPipesReleased(delivery);
+    expect(await readdir(scratch)).toEqual([basename(standIn.dir)]);
   },
 );

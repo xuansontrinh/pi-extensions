@@ -19,7 +19,7 @@ import {
   type Launch,
   type Ownership,
 } from "./process-ownership.js";
-import { terminateProcessTree } from "./process-tree.js";
+import { terminateProcessTree, type CausedStatuses } from "./process-tree.js";
 import type { ResolvedTask } from "./resolve.js";
 import { createScheduler, type Scheduler } from "./scheduler.js";
 import type { AgentDefinition, Progress, Usage } from "./types.js";
@@ -225,6 +225,7 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
   let instructionsReady = false;
   let promptHandled = false;
   let inputFailure: string | undefined;
+  const causedByCleanup: CausedStatuses = new Set();
   let dialogFailure: string | undefined;
   let stderr = "";
   let loadFailure: string | undefined;
@@ -266,7 +267,7 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
     const parser = createEventParser(
       input
         ? (record) => {
-            if (dialogFailure || signal?.aborted) return;
+            if (stopping) return;
             if (
               record.type === "extension_ui_request" &&
               ["confirm", "select", "input", "editor"].includes(record.method)
@@ -313,6 +314,7 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
     );
     input?.on("error", (error: Error) => {
       inputFailure ??= `The instruction pipe failed: ${error.message}`;
+      if (!finished) cancel();
     });
     const owned = (resources.owned = trackOwnership(child, marker, resources.launch?.scratch?.directory));
     let termination: Promise<Error | undefined> = Promise.resolve(undefined);
@@ -326,6 +328,7 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
     const finish = (outcome: Outcome) => {
       if (finished) return;
       finished = true;
+      signal?.removeEventListener("abort", cancel);
       input?.destroy();
       state.apply(parser.end());
       owned.stop();
@@ -352,7 +355,7 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
       resources.cancelledAt ??= Date.now();
       // EOF can make an acknowledged child exit before cleanup can find its descendants.
       if (!instructionsReady) input?.destroy();
-      termination = terminateProcessTree(child, marker, owned).then(
+      termination = terminateProcessTree(child, marker, owned, causedByCleanup).then(
         () => undefined,
         (error: Error) => error,
       );
@@ -361,6 +364,7 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
         if (!cleanupFailure || !isRunning(child)) return;
         child.stdout.destroy();
         child.stderr.destroy();
+        child.unref();
         finish({ code: null, signal: null, terminationFailure: cleanupFailure });
       });
       releaseChannelsAfterCleanup();
@@ -402,7 +406,6 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
     child.on("close", (code, exitSignal) => {
       closed = true;
       clearTimeout(releaseTimer);
-      signal?.removeEventListener("abort", cancel);
       void termination.then((cleanupFailure) => {
         finish({
           code,
@@ -420,17 +423,26 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
 
   const partialText = state.partialText();
   const partialOutput = partialText ? { partialOutput: partialText } : {};
-  const failed = (message: string): RunResult => ({
-    status: "failed",
-    error: stderr.trim() ? `${message}\n${stderr.trim()}` : message,
-    usage: state.usage(),
-    ...partialOutput,
-  });
+  const { terminationFailure } = outcome;
+  const failed = (message: string): RunResult => {
+    const result: RunResult = {
+      status: "failed",
+      error: stderr.trim() ? `${message}\n${stderr.trim()}` : message,
+      usage: state.usage(),
+      ...partialOutput,
+    };
+    return terminationFailure && !signal?.aborted
+      ? withCleanupFailure(
+          result,
+          `Could not confirm that pi's commands stopped; they may still be running: ${terminationFailure.message}`,
+        )
+      : result;
+  };
 
   if (signal?.aborted) {
-    return outcome.terminationFailure
+    return terminationFailure
       ? failed(
-          `Cancellation could not confirm that pi's commands stopped; they may still be running: ${outcome.terminationFailure.message}`,
+          `Cancellation could not confirm that pi's commands stopped; they may still be running: ${terminationFailure.message}`,
         )
       : { status: "cancelled", usage: state.usage(), ...partialOutput };
   }
@@ -438,23 +450,17 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
   if (outcome.code !== null && outcome.code === launchFailureCode) {
     return { status: "failed", error: stderr.trim() || "Failed to launch pi", usage: state.usage() };
   }
-  if (dialogFailure) {
-    const result = failed(dialogFailure);
-    return outcome.terminationFailure
-      ? withCleanupFailure(
-          result,
-          `Could not confirm that pi's commands stopped; they may still be running: ${outcome.terminationFailure.message}`,
-        )
-      : result;
-  }
+  if (dialogFailure) return failed(dialogFailure);
+  const lostLoadFailure = loadFailure && !stderr.includes(loadFailure) ? loadFailure : undefined;
+  if (inputFailure && lostLoadFailure) inputFailure += `\n${lostLoadFailure}`;
+  // A child that outlived cleanup has no exit status.
+  const exitStatus = outcome.signal ?? outcome.code;
+  if (inputFailure && (exitStatus === null || causedByCleanup.has(exitStatus))) return failed(inputFailure);
   if (outcome.signal) return failed(`pi was terminated by signal ${outcome.signal}`);
   if (privateInstructions && outcome.code === INSTRUCTION_FAILURE_EXIT_CODE) {
     return failed("The instruction receiver could not install the system instructions");
   }
-  if (outcome.code !== 0) {
-    if (loadFailure && !stderr.includes(loadFailure)) return failed(loadFailure);
-    return failed(`pi exited with code ${outcome.code}`);
-  }
+  if (outcome.code !== 0) return failed(lostLoadFailure ?? `pi exited with code ${outcome.code}`);
   if (inputFailure) return failed(inputFailure);
   if (privateInstructions && !instructionsReady)
     return failed("Pi did not confirm delivery of the system instructions");
