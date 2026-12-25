@@ -219,6 +219,34 @@ minimum:
 
 Hosted CI runs automated tests on Ubuntu and Windows. Verify macOS changes locally.
 
+## Investigate Windows cancellation cleanup
+
+In GitHub **Actions → subagents → Run workflow**, select the branch to investigate and enable **Run Windows diagnostics
+instead of the normal checks**. Choose `powershell` to compare a normal process listing with one interrupted during
+startup, `cancellation` to run the [reported cancellation case](https://github.com/xuansontrinh/pi-extensions/issues/23),
+or `both` (the default). Set 1–30 repetitions (default 10). With diagnostics disabled, a manual run performs the normal
+CI checks. The investigation uses a stand-in Pi and needs no credentials.
+
+Read the JSON in **Observe PowerShell and cancellation cleanup**. Each attempt reports elapsed milliseconds from
+process start to interruption (if any), exit, close, and return of the listing or agent run. For cancellation, the
+process timings describe the Windows launcher; the test checks that the termination tool failed after the launcher
+exited and that the stand-in Pi is gone. The report counts temporary directory entries observed during the run, at
+return, and after a further observation window of at least 500 ms. `policyFiles` counts only PowerShell policy-test
+files at those same phases. `transient` counts attempts where at least one entry present at return was gone at the
+final observation; `persistent` counts attempts with any entries still present then. One attempt can count toward
+both. The report contains no filenames, file contents, instruction text, or environment values.
+
+Compare the PowerShell controls first. The watcher can miss short-lived files, and an entry still present at the final
+observation may disappear later. An incomplete observation fails the job rather than counting as clean. Zero observed
+leftovers on Windows does not rule out an intermittent failure, and simulated observations on Linux verify the
+reporting logic, not the Windows behavior.
+
+The separate **Run the bounded cancellation attribution experiment** option is for the pre-fix reproduction in #23.
+In the [calibrated run](https://github.com/xuansontrinh/pi-extensions/actions/runs/51783083874/job/160086838512), guided
+interruptions reproduced the policy-file pair five times, only in the listing's temporary directory. On fixed revisions
+this experiment can report `incomplete` because the listing no longer uses the temporary directory it expects. Use
+normal CI and the `cancellation` diagnostic to check cleanup on fixed revisions.
+
 ## Develop
 
 From the repository root:

@@ -1,5 +1,5 @@
-import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { closeSync } from "node:fs";
+import { execFile, spawn, type ChildProcess, type PromiseWithChild } from "node:child_process";
+import { closeSync, openSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { win32 } from "node:path";
 import { createInterface } from "node:readline";
@@ -29,8 +29,12 @@ const MODULE_PATH_VARIABLE = "PI_SUBAGENTS_PSMODULEPATH";
 /** The Windows launcher exits with this code when it could not start the command; the command itself never does. */
 const LAUNCH_FAILED_EXIT_CODE = 0x4c4e4348;
 
-const WINDOWS_LISTING =
-  "Get-CimInstance Win32_Process | ForEach-Object { '{0} {1} {2}' -f $_.ProcessId, $_.ParentProcessId, [long]($_.CreationDate.Ticks / 10000) }";
+export const WINDOWS_LISTING_ARGS = [
+  "-NoProfile",
+  "-NonInteractive",
+  "-Command",
+  "Get-CimInstance Win32_Process | ForEach-Object { '{0} {1} {2}' -f $_.ProcessId, $_.ParentProcessId, [long]($_.CreationDate.Ticks / 10000) }",
+] as const;
 
 export const isRunning = (child: ChildProcess) => child.exitCode === null && child.signalCode === null;
 
@@ -75,16 +79,35 @@ interface Listed {
   started: number;
 }
 
-async function listProcesses(signal: AbortSignal): Promise<Map<number, Listed>> {
-  const windows = process.platform === "win32";
-  const { stdout } = await until(
-    promisify(execFile)(
+function startListing(windows: boolean, signal: AbortSignal, directory?: string) {
+  const env: NodeJS.ProcessEnv = { ...process.env, LC_ALL: "C" };
+  if (directory !== undefined) {
+    // An interrupted PowerShell can leave policy-test files created before its command starts.
+    for (const key of Object.keys(env)) if (/^(?:TEMP|TMP|TMPDIR)$/i.test(key)) delete env[key];
+    Object.assign(env, { TEMP: directory, TMP: directory, TMPDIR: directory });
+  }
+  const lease = directory === undefined ? undefined : openSync(leaseOf(directory), "r");
+  let listing: PromiseWithChild<{ stdout: string; stderr: string }> | undefined;
+  try {
+    listing = promisify(execFile)(
       windows ? powershellPath() : "ps",
-      windows ? ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_LISTING] : ["-A", "-o", "pid=,ppid=,lstart="],
-      { maxBuffer: 64 * 1024 * 1024, windowsHide: true, env: { ...process.env, LC_ALL: "C" }, signal, ...TOOL_TIMEOUT },
-    ),
-    signal,
-  );
+      windows ? WINDOWS_LISTING_ARGS : ["-A", "-o", "pid=,ppid=,lstart="],
+      { maxBuffer: 64 * 1024 * 1024, windowsHide: true, env, signal, ...TOOL_TIMEOUT },
+    );
+    return listing;
+  } finally {
+    // Abort can settle the command's promise before the process has stopped using the directory.
+    if (lease !== undefined) {
+      const child = listing?.child;
+      if (child?.pid === undefined) closeSync(lease);
+      else child.once("close", () => closeSync(lease));
+    }
+  }
+}
+
+async function listProcesses(signal: AbortSignal, directory?: string): Promise<Map<number, Listed>> {
+  const windows = process.platform === "win32";
+  const { stdout } = await until(startListing(windows, signal, directory), signal);
   const listed = new Map<number, Listed>();
   for (const line of stdout.split(/\r?\n/)) {
     const match = /^\s*(\d+)\s+(\d+)\s*(.*?)\s*$/.exec(line);
@@ -362,7 +385,7 @@ export interface Launch {
   env: Record<string, string>;
   /** The exit code with which the launcher reports that it could not start the command. Only a launcher has one. */
   launchFailureCode?: number;
-  /** Windows: where the launcher and the job helper compile. `releaseLaunch` removes it. */
+  /** Windows: where the launcher and job helper compile and the periodic listing puts its temporary files. */
   scratch?: Scratch;
 }
 
@@ -503,7 +526,7 @@ function trackJob(marker: string, launcherPid: number): Job {
  * marker (Linux, macOS) or the job (Windows, which needs the `marker` the run was launched with) ties such a process
  * to the run.
  */
-export function trackOwnership(child: ChildProcess, marker?: string): Ownership {
+export function trackOwnership(child: ChildProcess, marker?: string, listingDirectory?: string): Ownership {
   const owned = new Map<number, number>();
   let listFailure: Error | undefined;
   let markerFailure: Error | undefined;
@@ -523,7 +546,7 @@ export function trackOwnership(child: ChildProcess, marker?: string): Ownership 
     // Without a listing the job can still vouch for its members.
     let listed = new Map<number, Listed>();
     try {
-      listed = await listProcesses(signal);
+      listed = await listProcesses(signal, cleanup ? undefined : listingDirectory);
       listFailure = undefined;
     } catch (error) {
       signal.throwIfAborted();
@@ -629,7 +652,7 @@ export function trackOwnership(child: ChildProcess, marker?: string): Ownership 
 }
 
 /**
- * Windows: waits for the stopped job helper to exit, then removes the run's compiler files. Call it once the launcher is
+ * Windows: waits for the stopped job helper to exit, then removes the run's scratch files. Call it once the launcher is
  * done. Rejects when either is unconfirmed after `ms`, and then starts nothing more; a later recovery finds the rest.
  */
 export async function releaseLaunch({ scratch }: Launch, owned: Ownership | undefined, ms: number): Promise<void> {
@@ -657,7 +680,7 @@ export async function releaseLaunch({ scratch }: Launch, owned: Ownership | unde
           const reason = (refusal ?? (error as Error)).message;
           throw new Error(`could not remove the compiler directory ${scratch.directory}: ${reason}`);
         }
-        // A compiler that outlived a killed PowerShell holds its files for a moment.
+        // A compiler or a stopped listing may still hold the lease.
         refusal = error as Error;
         await delay(POLL_MS, undefined, { signal }).catch(() => {});
       }

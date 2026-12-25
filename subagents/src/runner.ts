@@ -51,7 +51,7 @@ export interface RunResult {
 const STDERR_LIMIT = 4000;
 /** How long a cancelled run waits for output, once the child has exited and cleanup has finished, before closing channels a descendant still holds. */
 const CHANNEL_GRACE_MS = 500;
-/** How long a run waits for its own job helper to exit and the compiler files to go. */
+/** How long a run waits for its own job helper to exit and the scratch files to go. */
 const RELEASE_MS = 3000;
 const HELD_CHANNEL = "a command still held pi's output open after cleanup";
 
@@ -212,7 +212,7 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
     input?.on("error", (error: Error) => {
       inputFailure ??= `The instruction pipe failed: ${error.message}`;
     });
-    const owned = (resources.owned = trackOwnership(child, marker));
+    const owned = (resources.owned = trackOwnership(child, marker, resources.launch?.scratch?.directory));
     let termination: Promise<Error | undefined> = Promise.resolve(undefined);
     let releaseTimer: NodeJS.Timeout | undefined;
     let channelsHeld = false;

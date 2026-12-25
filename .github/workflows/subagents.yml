@@ -2,6 +2,24 @@ name: subagents
 
 on:
   workflow_dispatch:
+    inputs:
+      windows_diagnostics:
+        description: Run Windows diagnostics instead of the normal checks
+        type: boolean
+        default: false
+      windows_cancellation_attribution:
+        description: Run the bounded cancellation attribution experiment when Windows diagnostics are enabled
+        type: boolean
+        default: false
+      scenario:
+        description: Windows diagnostic scenario
+        type: choice
+        options: [powershell, cancellation, both]
+        default: both
+      repetitions:
+        description: Repetitions per selected scenario (1–30)
+        type: string
+        default: "10"
   push:
     branches: [main]
     paths:
@@ -16,11 +34,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: subagents-${{ github.ref }}
+  group: subagents-${{ github.event_name == 'workflow_dispatch' && inputs.windows_diagnostics && 'windows-diagnostics-' || '' }}${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   test:
+    if: github.event_name != 'workflow_dispatch' || !inputs.windows_diagnostics
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
@@ -40,6 +59,7 @@ jobs:
       - run: npm --prefix subagents test
 
   format:
+    if: github.event_name != 'workflow_dispatch' || !inputs.windows_diagnostics
     name: format (ubuntu-latest)
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -52,3 +72,44 @@ jobs:
           cache-dependency-path: subagents/package-lock.json
       - run: npm --prefix subagents ci
       - run: npm --prefix subagents run format:check
+
+  windows-diagnostics:
+    if: github.event_name == 'workflow_dispatch' && inputs.windows_diagnostics
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: subagents/package-lock.json
+      - run: npm --prefix subagents ci
+      - name: Observe PowerShell and cancellation cleanup
+        if: ${{ !inputs.windows_cancellation_attribution }}
+        working-directory: subagents
+        env:
+          WINDOWS_DIAGNOSTICS_SCENARIO: ${{ inputs.scenario }}
+          WINDOWS_DIAGNOSTICS_REPETITIONS: ${{ inputs.repetitions }}
+        run: npx vitest run tests/support/windows-diagnostics.run.ts --config vitest.windows-diagnostics.config.ts
+      - name: Attribute Windows cancellation leftovers
+        if: inputs.windows_cancellation_attribution
+        working-directory: subagents
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $status = 0
+          $attempt = 0
+          foreach ($round in 1..3) {
+            foreach ($mode in @('shared', 'split', '32', '36', '40', '44')) {
+              $env:WINDOWS_CANCELLATION_ATTRIBUTION = $mode
+              $attempt++
+              $report = @(& node node_modules/vitest/vitest.mjs run tests/cancellation-lifecycle.test.ts --config tests/support/windows-cancellation-attribution.config.ts 2>&1 | Where-Object { $_ -is [string] -and $_ -cmatch '^\{"outcome":' })
+              $code = $LASTEXITCODE
+              if ($report.Count -ne 1 -and $code -eq 0) { $code = 1 }
+              if ($status -eq 0 -and $code -ne 0) { $status = $code }
+              Write-Output "Attribution attempt ${attempt}: mode=$mode exit=$code"
+              if ($report.Count -eq 1) { Write-Output $report[0] }
+            }
+          }
+          exit $status

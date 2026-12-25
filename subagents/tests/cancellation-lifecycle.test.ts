@@ -1,24 +1,18 @@
 import { existsSync, writeFileSync } from "node:fs";
 import { chmod, readdir } from "node:fs/promises";
 import { delimiter, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { isolateTempDir } from "./support/isolated-run.js";
 import { suiteTimeout } from "./support/ownership.js";
 import { assistantEnd, jsonl } from "./support/pi-events.js";
 import { expectGone, isAlive, killRecordedProcessesOnFinish, readPid } from "./support/processes.js";
-import { cancelOnceReady, startUntilReady, type StandIn } from "./support/run-agent.js";
+import { agent, cancelOnceReady, startUntilReady, type StandIn } from "./support/run-agent.js";
 import { standInPi, type Step } from "./support/stand-in-pi.js";
 import { makeTempDir, writeFileIn } from "./support/temp-dir.js";
-import { stubTerminationTool } from "./support/windows-cleanup.js";
+import { exitsDuringCleanup, stubTerminationTool } from "./support/windows-cleanup.js";
 
 const partialWork: Step[] = [{ stdout: jsonl(assistantEnd("Half an answer")) }, { ready: true }, { hang: true }];
-const exitsDuringCleanup: Step[] = [
-  { stdout: jsonl(assistantEnd("Half an answer")) },
-  { ready: true },
-  { sleep: 300 },
-  { exit: 0 },
-];
 const partialResult = { partialOutput: "Half an answer", usage: { input: 10, output: 5, turns: 1 } };
 
 afterEach(() => vi.unstubAllEnvs());
@@ -106,6 +100,7 @@ async function cancelAndExpectUnconfirmed(standIn: StandIn, tmp: string): Promis
 
   expect(result).toMatchObject({ status: "failed", ...partialResult });
   expect(result.error).toMatch(/may still be running/i);
+  expect(/clean up after the Windows launcher/i.test(result.error ?? ""), "Windows scratch cleanup failed").toBe(false);
   expect(result.output).toBeUndefined();
   await expectGone((await standIn.readInvocation()).pid);
   expect(await readdir(tmp, { recursive: true, withFileTypes: true })).toEqual([]);
@@ -133,5 +128,27 @@ describe("runAgent cancellation that cannot confirm termination", () => {
     await cancelAndExpectUnconfirmed(standIn, tmp);
 
     expect(existsSync(terminationFinished)).toBe(true);
+  });
+
+  it.each([
+    ["an unrelated temporary file", "unexpected.txt", "unrelated contents"],
+    ["private instructions in a policy-named script", "__PSScriptPolicyTest_examplea.abc.ps1", agent.instructions],
+    ["private instructions in a policy-named module", "__PSScriptPolicyTest_exampleb.abc.psm1", agent.instructions],
+  ])("fails the cancellation cleanup check for %s", suiteTimeout, async (_description, name, contents) => {
+    const standIn = await standInPi(exitsDuringCleanup);
+    await stubTerminationTool("fails", join(standIn.dir, "termination-finished"));
+    const tmp = await isolateTempDir();
+    const preload = await writeFileIn(
+      standIn.dir,
+      "leave-temporary-file.mjs",
+      `import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(join(tmp, name))}, ${JSON.stringify(contents)});`,
+    );
+    const pi = { ...standIn.pi, args: ["--import", pathToFileURL(preload).href, ...standIn.pi.args] };
+
+    await expect(cancelAndExpectUnconfirmed({ ...standIn, pi }, tmp)).rejects.toMatchObject({
+      actual: expect.arrayContaining([expect.objectContaining({ name })]),
+      expected: [],
+    });
   });
 });
