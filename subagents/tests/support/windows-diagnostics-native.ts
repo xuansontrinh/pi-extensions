@@ -6,6 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { vi } from "vitest";
 import { errorCode, powershellPath, TOOL_TIMEOUT, until, WINDOWS_LISTING_ARGS } from "../../src/process-ownership.js";
+import type { RunResult } from "../../src/runner.js";
 import { isolateTempDir } from "./isolated-run.js";
 import { CANCEL_LIMIT_MS } from "./ownership.js";
 import { expectGone } from "./processes.js";
@@ -114,6 +115,15 @@ async function observeListing(kind: "normal" | "interrupted", attempt: number): 
   });
 }
 
+export function checkCancellationResult({ status, error }: Pick<RunResult, "status" | "error">): void {
+  if (status !== "failed" || !error?.includes("taskkill exited with code 1")) {
+    throw new IncompleteNativeObservation("The cancellation did not report the expected termination failure.");
+  }
+  if (/clean up after the Windows launcher/i.test(error)) {
+    throw new IncompleteNativeObservation("Windows scratch cleanup failed.");
+  }
+}
+
 async function observeCancellation(): Promise<Observation> {
   const standIn = await standInPi(exitsDuringCleanup);
   const finishedFile = join(standIn.dir, "termination-finished");
@@ -147,12 +157,11 @@ async function observeCancellation(): Promise<Observation> {
         closeMs === undefined ||
         toolFailedMs === undefined ||
         exitMs >= toolFailedMs ||
-        !existsSync(finishedFile) ||
-        result.status !== "failed" ||
-        !result.error?.includes("taskkill exited with code 1")
+        !existsSync(finishedFile)
       ) {
         throw new IncompleteNativeObservation("The termination tool was not observed failing after launcher exit.");
       }
+      checkCancellationResult(result);
       await expectGone((await standIn.readInvocation()).pid);
       // Do not let test teardown signal a PID that could be reused in a later repetition.
       await rm(join(standIn.dir, "pi.pid"));

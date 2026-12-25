@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { checkCancellationResult } from "./support/windows-diagnostics-native.js";
 import { IncompleteNativeObservation, runWindowsDiagnostics, type Observation } from "./support/windows-diagnostics.js";
 
 const observation: Observation = {
@@ -33,6 +34,17 @@ describe("Windows diagnostics lifecycle observations", () => {
       ).rejects.toThrow("Incomplete Windows diagnostics observation: cancellation, attempt 1.");
     },
   );
+
+  it("rejects the expected termination error when it also reports a scratch cleanup failure", () => {
+    const termination = { status: "failed", error: "taskkill exited with code 1" } as const;
+    expect(() => checkCancellationResult(termination)).not.toThrow();
+    expect(() =>
+      checkCancellationResult({
+        ...termination,
+        error: `${termination.error}\nFailed to clean up after the Windows launcher: private scratch path`,
+      }),
+    ).toThrow(new IncompleteNativeObservation("Windows scratch cleanup failed."));
+  });
 
   it("rejects without exposing details from an observation error", async () => {
     await expect(

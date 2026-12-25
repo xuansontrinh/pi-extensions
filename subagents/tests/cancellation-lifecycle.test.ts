@@ -100,6 +100,7 @@ async function cancelAndExpectUnconfirmed(standIn: StandIn, tmp: string): Promis
 
   expect(result).toMatchObject({ status: "failed", ...partialResult });
   expect(result.error).toMatch(/may still be running/i);
+  expect(/clean up after the Windows launcher/i.test(result.error ?? ""), "Windows scratch cleanup failed").toBe(false);
   expect(result.output).toBeUndefined();
   await expectGone((await standIn.readInvocation()).pid);
   expect(await readdir(tmp, { recursive: true, withFileTypes: true })).toEqual([]);

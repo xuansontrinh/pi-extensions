@@ -1,11 +1,12 @@
 import type { ChildProcess } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { fstatSync, openSync, writeFileSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
+import { setImmediate as nextTurn, setTimeout as sleep } from "node:timers/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ownedLaunch, releaseLaunch } from "../src/process-ownership.js";
+import { ownedLaunch, releaseLaunch, trackOwnership } from "../src/process-ownership.js";
 import { runAgent } from "../src/runner.js";
+import { leaseOf } from "../src/windows-scratch-lease.js";
 import { compilerScratchArea } from "../src/windows-scratch.js";
 import { createWindowsHost, decodedScript, type WindowsHost } from "./support/cleanup-harness.js";
 import { isolateTempDir } from "./support/isolated-run.js";
@@ -20,6 +21,11 @@ vi.mock("node:child_process", async (importOriginal) => ({
   ...(await importOriginal<typeof import("node:child_process")>()),
   ...mocks,
 }));
+
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return { ...actual, openSync: vi.fn(actual.openSync) };
+});
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
@@ -187,6 +193,32 @@ describe("resources of the simulated Windows launcher and job helper", { timeout
     expect(await run.finish("cancelled")).toMatchObject({ status: "cancelled" });
     expect(await readdir(tmp)).toEqual([]);
     expect(await readdir(area)).toEqual([]);
+  });
+
+  it("keeps the scratch lease of an aborted periodic listing until the listing closes", async () => {
+    const launch = ownedLaunch("pi", [], marker);
+    const { directory } = launch.scratch!;
+    const listing = host.holdNextListing();
+    const owned = trackOwnership(host.launcher().child, undefined, directory);
+    const lease = vi.mocked(openSync).mock.results.at(-1)!.value;
+    const { signal } = mocks.execFile.mock.calls[0]![2];
+
+    try {
+      try {
+        expect(openSync).toHaveBeenLastCalledWith(leaseOf(directory), "r");
+        expect(signal.aborted).toBe(false);
+        owned.stop();
+        expect(signal.aborted).toBe(true);
+        await nextTurn();
+        expect(fstatSync(lease).isFile()).toBe(true);
+      } finally {
+        owned.stop();
+        listing.emit("close", null, "SIGTERM");
+      }
+      expect(() => fstatSync(lease)).toThrow(expect.objectContaining({ code: "EBADF" }));
+    } finally {
+      await releaseLaunch(launch, owned, 3_000);
+    }
   });
 
   it("reports a compiler directory it cannot remove, but not as instructions, and stops trying once it returns", async () => {

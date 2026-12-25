@@ -1,6 +1,7 @@
 import type { ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
+import { promisify } from "node:util";
 import { vi, type Mock } from "vitest";
 import { runAgent } from "../../src/runner.js";
 import type { AgentDefinition } from "../../src/types.js";
@@ -89,6 +90,19 @@ export function createWindowsHost({ execFile, spawn }: ChildProcessMocks) {
       host.listing = entries;
     },
 
+    holdNextListing() {
+      const child = Object.assign(new EventEmitter(), { pid: 400 });
+      execFile.mockImplementationOnce((_file, _args, { signal }, callback) => {
+        signal.addEventListener(
+          "abort",
+          () => callback(Object.assign(new Error("The operation was aborted"), { code: "ABORT_ERR" })),
+          { once: true },
+        );
+        return child;
+      });
+      return child;
+    },
+
     /** Signals sent through process.kill, which Windows has no use for. */
     signals: () => vi.mocked(process.kill).mock.calls.filter(([, signal]) => signal !== 0),
 
@@ -136,6 +150,7 @@ export function createWindowsHost({ execFile, spawn }: ChildProcessMocks) {
       vi.useRealTimers();
       Object.defineProperty(process, "platform", realPlatform);
       vi.mocked(process.kill).mockRestore();
+      Reflect.deleteProperty(execFile, promisify.custom);
       vi.clearAllMocks();
     },
   };
@@ -223,6 +238,18 @@ export function createWindowsHost({ execFile, spawn }: ChildProcessMocks) {
         : callback(null, { stdout: host.listing.map((entry) => entry.join(" ")).join("\r\n") });
     if (host.stall.listing) delayed.push(answer);
     else answer();
+  });
+  // Without execFile's custom promisifier, the mock would lose the child before callers can listen for close.
+  Object.assign(execFile, {
+    [promisify.custom]: (...args: unknown[]) => {
+      let child: unknown;
+      const result = new Promise((resolve, reject) => {
+        child = execFile(...args, (error: Error | null, output: { stdout: string }) =>
+          error ? reject(error) : resolve(output),
+        );
+      });
+      return Object.assign(result, { child });
+    },
   });
   spawn.mockImplementation(spawnTool);
   return host;
