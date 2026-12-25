@@ -38,7 +38,10 @@ function isRunningProcess(pid: number): boolean {
   }
 }
 
-async function taskkill(pid: number, deadline: AbortSignal): Promise<Error | undefined> {
+/** The exit codes and signals with which the child can end because of what cleanup did to it while it was running. */
+export type CausedStatuses = Set<NodeJS.Signals | number>;
+
+async function taskkill(pid: number, caused: CausedStatuses, deadline: AbortSignal): Promise<Error | undefined> {
   const slice = within(deadline, TASKKILL_MS);
   try {
     const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
@@ -48,6 +51,8 @@ async function taskkill(pid: number, deadline: AbortSignal): Promise<Error | und
       ...TOOL_TIMEOUT,
     });
     const [code] = await until(once(killer, "close"), slice.signal);
+    // A forced termination ends the process with code 1. Any other result does not prove that taskkill ended it.
+    if (code === 0) caused.add(1);
     return code === 0 || code === TASKKILL_NOT_FOUND ? undefined : new Error(`taskkill exited with code ${code}`);
   } catch (error) {
     return slice.signal.aborted && !deadline.aborted
@@ -59,22 +64,36 @@ async function taskkill(pid: number, deadline: AbortSignal): Promise<Error | und
 }
 
 /** The job is the fallback: it needs neither a working taskkill nor a process listing, only a responsive helper. */
-async function terminateWindows(child: ChildProcess, owned: Ownership, signal: AbortSignal): Promise<void> {
+async function terminateWindows(
+  child: ChildProcess,
+  owned: Ownership,
+  caused: CausedStatuses,
+  signal: AbortSignal,
+): Promise<void> {
   const failures: Error[] = [];
   const unresponsive = owned.probeJob(signal).then(
     () => undefined,
     (error: Error) => error,
   );
   if (child.pid !== undefined && isRunning(child)) {
-    const failure = await taskkill(child.pid, signal);
+    const failure = await taskkill(child.pid, caused, signal);
     if (failure) {
       failures.push(failure);
-      if (isRunning(child) && !signal.aborted) child.kill();
+      if (isRunning(child) && !signal.aborted && child.kill()) caused.add("SIGTERM");
     }
   }
   const refusal = await unresponsive;
   if (refusal) failures.push(refusal);
-  else await owned.terminateJob(signal).catch((error: Error) => failures.push(error));
+  else {
+    // Signal 0 finds a launcher that has exited before Node reports it, so that its own exit code is not claimed.
+    const launcherAlive = caused.size === 0 && isRunning(child) && child.kill(0);
+    await owned
+      .terminateJob(signal, () => {
+        // The job ends its members with code 1.
+        if (launcherAlive) caused.add(1);
+      })
+      .catch((error: Error) => failures.push(error));
+  }
   if (failures.length > 0) throw new Error(failures.map((failure) => failure.message).join("; "));
 }
 
@@ -100,13 +119,22 @@ async function terminateUnix(
   alive: boolean,
   exited: Promise<void>,
   owned: Ownership,
+  caused: CausedStatuses,
   signal: AbortSignal,
 ): Promise<void> {
   let signalFailure: Error | undefined;
   const send = (target: number, name: NodeJS.Signals): boolean => {
     if (signal.aborted) return false;
+    // Descendants keep the group signallable after the child has exited.
+    const reachesChild = Math.abs(target) === pid && isRunning(child) && isRunningProcess(pid);
     try {
-      return process.kill(target, name);
+      process.kill(target, name);
+      if (reachesChild) {
+        caused.add(name);
+        // Pi handles SIGTERM and exits with this code.
+        if (name === "SIGTERM") caused.add(143);
+      }
+      return true;
     } catch (error) {
       if (errorCode(error) !== "ESRCH") signalFailure ??= error as Error;
       return false;
@@ -150,7 +178,13 @@ async function terminateUnix(
   if (failure) throw failure;
 }
 
-export async function terminateProcessTree(child: ChildProcess, marker?: string, ownership?: Ownership): Promise<void> {
+/** Adds to `caused` as it goes, so that it also holds when termination rejects. */
+export async function terminateProcessTree(
+  child: ChildProcess,
+  marker?: string,
+  ownership?: Ownership,
+  caused: CausedStatuses = new Set(),
+): Promise<void> {
   const { pid } = child;
   if (pid === undefined) {
     ownership?.stop();
@@ -170,8 +204,8 @@ export async function terminateProcessTree(child: ChildProcess, marker?: string,
   try {
     await until(
       process.platform === "win32"
-        ? terminateWindows(child, owned, deadline.signal)
-        : terminateUnix(child, pid, alive, exited, owned, deadline.signal),
+        ? terminateWindows(child, owned, caused, deadline.signal)
+        : terminateUnix(child, pid, alive, exited, owned, caused, deadline.signal),
       deadline.signal,
     );
   } finally {

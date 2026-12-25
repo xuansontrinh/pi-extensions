@@ -2,12 +2,16 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runAgent, type RunOptions } from "../src/runner.js";
+import { expectInputPipesReleased, expectPipeFailure, startBreakablePipe } from "./support/instruction-pipes.js";
 import { malformedMessageRecords } from "./support/malformed-records.js";
 import { suiteTimeout } from "./support/ownership.js";
 import { agentEnd, assistantEnd, jsonl, settled } from "./support/pi-events.js";
+import { expectGone } from "./support/processes.js";
 import { agent, cancelOnceReady, runOptions, runToEnd, type StandIn } from "./support/run-agent.js";
 import { standInPi, type Step } from "./support/stand-in-pi.js";
 import { makeTempDir, writeFileIn } from "./support/temp-dir.js";
+
+vi.mock("node:child_process", { spy: true });
 
 const textDelta = (delta: string, input: number, output: number, contentIndex = 0) => ({
   type: "message_update",
@@ -298,6 +302,24 @@ writeFileSync("input-closed", "");`,
     expect(result.partialOutput).toBeUndefined();
     expect(existsSync(join(dir, "input-closed"))).toBe(true);
   });
+});
+
+// The Windows launcher keeps its own input handle, so a child that closes its copy does not break the pipe there.
+describe.skipIf(process.platform === "win32")("runAgent broken instruction pipe", suiteTimeout, () => {
+  it.each(["instructions", "task prompt"] as const)(
+    "promptly stops a live child that closes its input during the %s write and reports the pipe failure",
+    async (write) => {
+      const { standIn, delivery, breakPipe } = await startBreakablePipe(write);
+
+      const { result, pipeError, elapsedMs } = await breakPipe();
+
+      expect(elapsedMs).toBeLessThan(4_000);
+      expectPipeFailure(result, pipeError);
+      expect(result.error).not.toMatch(/may still be running/i);
+      expectInputPipesReleased(delivery);
+      await expectGone((await standIn.readInvocation()).pid);
+    },
+  );
 });
 
 describe("runAgent launch failures", () => {

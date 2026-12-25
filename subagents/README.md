@@ -142,6 +142,12 @@ still be running. This includes a native package installation that does not fini
 package runs in the same Pi process wait for it to finish. The task keeps partial output and usage from complete
 records already received, even if the last record has no trailing newline.
 
+**Broken instruction pipe.** If writing the instructions or the task to a child fails, cleanup starts at once and has the
+same deadline as a cancellation. The task is `failed` with `The instruction pipe failed`, or with the child's own exit
+error if it ended by itself. It keeps the child's error output, partial output and usage, and says so if commands may
+still be running. A child that stops reading but keeps its input open may cause no write error, and then no cleanup
+starts.
+
 **Windows compiler files.** On Windows, each run compiles a small launcher in a directory of its own under
 `%LOCALAPPDATA%\pi-subagents-compiler` and removes it at the end. If that cannot be confirmed, the task is `failed`, even
 after a complete reply, which it then keeps as partial output. If Pi was killed, the next start of Pi removes what is

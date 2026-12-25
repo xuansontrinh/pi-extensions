@@ -10,6 +10,8 @@ export type Step =
   | { sleep: number }
   | { descendant: true }
   | { ready: true }
+  | { acknowledge: true }
+  | { closeInputAfter: string }
   | { hang: true }
   | { exit: number };
 
