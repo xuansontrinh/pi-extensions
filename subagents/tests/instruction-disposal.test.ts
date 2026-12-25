@@ -44,8 +44,6 @@ while (!existsSync(${JSON.stringify(release)})) await sleep(10);`,
     const { running } = await startUntilReady({ ...standIn, pi }, { agent: childAgent });
     const delivery = await observeInstructionPipes(
       basename(standIn.pi.args[0]!),
-      scratch,
-      childAgent.instructions,
       childAgent === backpressuredAgent,
     ).finally(() => writeFile(release, ""));
     const result = await running;

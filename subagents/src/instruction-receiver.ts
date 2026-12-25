@@ -5,9 +5,10 @@ import {
   INSTRUCTIONS_READY,
   readPipeRecord,
 } from "./instruction-pipe.js";
+import { RUN_MARKER_VARIABLE } from "./process-ownership.js";
 
 export default function instructionReceiver(pi: ExtensionAPI) {
-  const marker = process.env.PI_SUBAGENTS_RUN;
+  const marker = process.env[RUN_MARKER_VARIABLE];
   if (!marker) return;
 
   pi.on("session_start", async (_event, ctx) => {

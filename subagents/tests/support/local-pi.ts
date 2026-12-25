@@ -55,6 +55,7 @@ export async function localPi() {
   );
   await writeFileIn(agentDir, "settings.json", JSON.stringify({ defaultProjectTrust: "always" }));
   vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+  vi.stubEnv("PI_OFFLINE", "1");
   vi.stubEnv("NO_PROXY", "127.0.0.1");
   vi.stubEnv("no_proxy", "127.0.0.1");
   const options = runOptions(

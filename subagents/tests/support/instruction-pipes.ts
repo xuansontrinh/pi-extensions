@@ -1,6 +1,4 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { readdir, readFile } from "node:fs/promises";
-import { basename, join } from "node:path";
 import { Writable } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
 import { expect, vi } from "vitest";
@@ -24,28 +22,12 @@ export function inputPipes(child: ChildProcess): { fd: number; pipe: Writable }[
   return child.stdio.flatMap((pipe, fd) => (fd !== 1 && fd !== 2 && pipe instanceof Writable ? [{ fd, pipe }] : []));
 }
 
-export async function observeInstructionPipes(
-  launchMarker: string,
-  scratch: string,
-  instructions: string,
-  requireBackpressure: boolean,
-) {
+export async function observeInstructionPipes(launchMarker: string, requireBackpressure: boolean) {
   const mocked = vi.mocked(spawn);
   const index = mocked.mock.calls.findIndex((call) => launchesPi(call, launchMarker));
   const launch = mocked.mock.results[index];
   expect(launch?.type, "spawn result for the Pi fixture, not a cleanup subprocess").toBe("return");
   const inputs = inputPipes(launch!.value).map(({ pipe }) => pipe);
-  const args = piLaunchArgs(mocked.mock.calls[index]!);
-
-  // The file-based launch can exercise the result and cleanup regressions, but cannot exercise a delivery pipe.
-  const flags = args.flatMap((arg) => arg.split(/[\s'"]+/));
-  if (flags.includes("--append-system-prompt") && !extensionFlags.some((flag) => flags.includes(flag))) {
-    const files = (await readdir(scratch, { recursive: true })).filter((path) => basename(path) === "instructions.md");
-    if (files.length === 1 && (await readFile(join(scratch, files[0]!), "utf8")).trim() === instructions.trim()) {
-      return { inputs, pending: [] };
-    }
-  }
-
   expect(inputs.length, "writable input pipes on the Pi fixture launch").toBeGreaterThan(0);
   const pending = requireBackpressure
     ? await vi.waitFor(

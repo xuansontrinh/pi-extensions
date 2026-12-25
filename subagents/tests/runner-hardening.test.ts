@@ -1,11 +1,13 @@
 import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runAgent, type RunOptions } from "../src/runner.js";
 import { malformedMessageRecords } from "./support/malformed-records.js";
+import { suiteTimeout } from "./support/ownership.js";
 import { agentEnd, assistantEnd, jsonl, settled } from "./support/pi-events.js";
 import { agent, cancelOnceReady, runOptions, runToEnd, type StandIn } from "./support/run-agent.js";
 import { standInPi, type Step } from "./support/stand-in-pi.js";
-import { writeFileIn } from "./support/temp-dir.js";
+import { makeTempDir, writeFileIn } from "./support/temp-dir.js";
 
 const textDelta = (delta: string, input: number, output: number, contentIndex = 0) => ({
   type: "message_update",
@@ -245,6 +247,52 @@ describe("runAgent last record without a line end", () => {
 
     expect(await running).toMatchObject({ status: "failed", error: expect.stringMatching(/malformed/) });
     expect(levels.at(-1)).toBeUndefined();
+  });
+});
+
+describe("runAgent instruction handoff failures", () => {
+  const startupError = "Receiver startup failed";
+  const promptError = "The task prompt was rejected";
+  const pipe = new URL("../src/instruction-pipe.ts", import.meta.url).href;
+  const fixture = new URL("./fixtures/instruction-prompt.mjs", import.meta.url).href;
+
+  it.each([
+    [
+      "a receiver startup error before acknowledgment",
+      startupError,
+      `import { readPipeRecord } from ${JSON.stringify(pipe)};
+await readPipeRecord(process.stdin);
+process.stdout.write(${JSON.stringify(jsonl({ type: "extension_error", event: "session_start", error: startupError }))});`,
+    ],
+    [
+      "a matching prompt rejection after acknowledgment without agent events",
+      promptError,
+      `import { receiveInstructionPrompt } from ${JSON.stringify(fixture)};
+const { id } = await receiveInstructionPrompt({ keepInputOpen: true });
+process.stdout.write(JSON.stringify({ type: "response", id, command: "prompt", success: false, error: ${JSON.stringify(promptError)} }) + "\\n");`,
+    ],
+  ])("reports %s and lets the child exit on EOF", suiteTimeout, async (_scenario, error, simulateFailure) => {
+    const dir = await makeTempDir();
+    const script = await writeFileIn(
+      dir,
+      "handoff-failure.mjs",
+      `import { writeFileSync } from "node:fs";
+${simulateFailure}
+for await (const chunk of process.stdin) throw new Error("Unexpected input: " + chunk);
+writeFileSync("input-closed", "");`,
+    );
+    const pi = { command: process.execPath, args: [script] };
+
+    const result = await runAgent(runOptions({ dir, pi }, { signal: AbortSignal.timeout(10_000) }));
+
+    expect(result).toMatchObject({
+      status: "failed",
+      error: expect.stringContaining(error),
+      usage: { input: 0, output: 0, turns: 0 },
+    });
+    expect(result.output).toBeUndefined();
+    expect(result.partialOutput).toBeUndefined();
+    expect(existsSync(join(dir, "input-closed"))).toBe(true);
   });
 });
 

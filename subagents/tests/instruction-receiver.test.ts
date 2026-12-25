@@ -73,7 +73,7 @@ function truncateInput(child: ChildProcess) {
 
 async function runWithLaunchProbe(
   { dir, options }: Awaited<ReturnType<typeof localPi>>,
-  receiver: "unmodified" | "removed" | "broken" | "incomplete",
+  receiver: "unmodified" | "removed" | "broken" | "incomplete" | "prompt-fails",
 ) {
   const scratch = await isolateTempDir();
   const brokenReceiver = await writeFileIn(
@@ -81,6 +81,7 @@ async function runWithLaunchProbe(
     "broken-receiver.ts",
     'export default () => { throw new Error("Deliberately broken instruction receiver"); };',
   );
+  const failingPrompt = fileURLToPath(new URL("./fixtures/failing-system-prompt.mjs", import.meta.url));
   const observation = join(dir, "launch.json");
   const probe = await writeFileIn(
     dir,
@@ -97,6 +98,7 @@ const index = args.findIndex((arg) => ${JSON.stringify(extensionFlags)}.includes
 if (index !== -1) {
   if (${JSON.stringify(receiver)} === "removed") process.argv.splice(index + 2, 2);
   if (${JSON.stringify(receiver)} === "broken") process.argv[index + 3] = ${JSON.stringify(brokenReceiver)};
+  if (${JSON.stringify(receiver)} === "prompt-fails") process.argv[index + 3] = ${JSON.stringify(failingPrompt)};
 }`,
   );
   const probeUrl = pathToFileURL(probe).href;
@@ -155,6 +157,7 @@ it.each([
   ["the receiver is removed", "removed"],
   ["the receiver throws", "broken"],
   ["the working receiver gets incomplete input", "incomplete"],
+  ["system prompt installation throws after acknowledgment", "prompt-fails"],
 ] as const)("fails before any model request when %s", suiteTimeout, async (_scenario, receiver) => {
   const local = await localPi();
   const { invocation, result, deliveries } = await runWithLaunchProbe(local, receiver);
@@ -174,10 +177,17 @@ it.each([
       )
       .toBe(true);
   }
+  if (receiver === "prompt-fails") {
+    expect
+      .soft(existsSync(join(local.dir, "system-prompt-failed")), "the prompt hook attempted installation")
+      .toBe(true);
+  }
   expect.soft(result).toMatchObject({
     status: "failed",
     error: expect.stringMatching(
-      /system instructions|instruction (?:receiver|handoff|delivery)|(?:deliver|receive|confirm).*instructions/i,
+      receiver === "prompt-fails"
+        ? /(?:install|apply|append|set).*system (?:prompt|instructions)|system (?:prompt|instructions).*(?:unavailable|failed)/i
+        : /system instructions|instruction (?:receiver|handoff|delivery)|(?:deliver|receive|confirm).*instructions/i,
     ),
   });
   expect.soft(invocation).toMatchObject({ instructionFiles: [], appendFiles: [] });

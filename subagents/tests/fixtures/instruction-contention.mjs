@@ -4,13 +4,9 @@ import { registerHooks } from "node:module";
 import { join, relative } from "node:path";
 import { performance } from "node:perf_hooks";
 import { promisify } from "node:util";
+import { resolveTypeScriptImports } from "./resolve-typescript-imports.mjs";
 
-registerHooks({
-  resolve(specifier, context, next) {
-    if (!specifier.startsWith(".") || !context.parentURL?.endsWith(".ts")) return next(specifier, context);
-    return next(specifier.replace(/\.js$/, ".ts"), context);
-  },
-});
+registerHooks({ resolve: resolveTypeScriptImports });
 
 const [fifo, scratch, readyFile, optionsJson] = process.argv.slice(2);
 const options = JSON.parse(optionsJson);

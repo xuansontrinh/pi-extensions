@@ -24,20 +24,26 @@ const flagValue = (args: string[], flag: string) => args[args.indexOf(flag) + 1]
 afterEach(() => vi.unstubAllEnvs());
 
 describe("runAgent launch", () => {
-  it("starts a non-persistent json-mode pi with the selected model, thinking level and tools", async () => {
-    const { args } = await launchedWith({
-      agent: { ...agent, instructions: "" },
-      resolved: { model: "anthropic/claude-sonnet-4-5", thinkingLevel: "high", tools: ["read", "grep"] },
-    });
+  it.each([
+    ["json", ""],
+    ["rpc", agent.instructions],
+  ])(
+    "starts a non-persistent %s-mode Pi with the selected model, thinking level and tools",
+    async (mode, instructions) => {
+      const { args } = await launchedWith({
+        agent: { ...agent, instructions },
+        resolved: { model: "anthropic/claude-sonnet-4-5", thinkingLevel: "high", tools: ["read", "grep"] },
+      });
 
-    expect(flagValue(args, "--mode")).toBe("json");
-    expect(args.includes("-p") || args.includes("--print")).toBe(true);
-    expect(args).toContain("--no-session");
-    expect(flagValue(args, "--model")).toBe("anthropic/claude-sonnet-4-5");
-    expect(flagValue(args, "--thinking")).toBe("high");
-    expect(flagValue(args, "--tools")).toBe("read,grep");
-    expect(args).not.toContain("--no-tools");
-  });
+      expect(flagValue(args, "--mode")).toBe(mode);
+      expect(args.includes("-p") || args.includes("--print")).toBe(true);
+      expect(args).toContain("--no-session");
+      expect(flagValue(args, "--model")).toBe("anthropic/claude-sonnet-4-5");
+      expect(flagValue(args, "--thinking")).toBe("high");
+      expect(flagValue(args, "--tools")).toBe("read,grep");
+      expect(args).not.toContain("--no-tools");
+    },
+  );
 
   it("leaves model and thinking to pi's defaults when none is resolved", async () => {
     const { args } = await launchedWith();

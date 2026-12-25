@@ -113,12 +113,12 @@ sequenceDiagram
   mechanisms behind `process-ownership.ts` and `process-tree.ts`. The runner finalizes the event parser once when
   resolving the child outcome, without waiting for child close if termination fails while the child is still running.
 - **Instruction input.** Print mode treats piped stdin as user input, so children with nonblank instructions use RPC.
-  The instruction frame is not a Pi RPC command; if the [bundled receiver](src/instruction-receiver.ts) is absent,
-  Pi rejects the frame without running a task. The receiver acknowledges a complete frame only after registering the
-  system prompt hook. An empty `--append-system-prompt` argument prevents addendum discovery without changing the base
-  prompt or context files. On Windows the job launcher passes through its inherited stdin handle. Loopback requests
-  and handoff failures were verified on Linux with the Node.js CLIs for Pi 1.10.0 and 1.11.0. Native macOS and Windows
-  checks use the CI matrix, which does not exercise standalone Pi binaries.
+  The [bundled receiver](src/instruction-receiver.ts) acknowledges the [instruction frame](src/instruction-pipe.ts)
+  only after reading it in full and registering the system prompt hook. An empty `--append-system-prompt` argument
+  prevents addendum discovery without changing the base prompt or context files. On Windows the job launcher passes
+  through its inherited stdin handle. Loopback requests and handoff failures were verified on Linux with the Node.js
+  CLIs for Pi 1.10.0 and 1.11.0. Native macOS and Windows checks use the CI matrix, which does not exercise standalone Pi
+  binaries.
 - **Windows compiler scratch.** The parent, the launcher, the job helper and their compilers keep the lease of a run's
   directory open. [src/windows-scratch-steps.ts](src/windows-scratch-steps.ts) retires a run only while it holds that
   lease alone, and a retired lease is refused by whoever opens it later. So age, process IDs and the parent's exit play

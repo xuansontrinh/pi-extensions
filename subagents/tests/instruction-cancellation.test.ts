@@ -33,12 +33,7 @@ it.each(["confirmed", "unconfirmed"] as const)(
     const scratch = await isolateTempDir();
     const { running, abort } = await startUntilReady(standIn, { agent: backpressuredAgent });
     const pid = await readPid(join(standIn.dir, "pi.pid"));
-    const delivery = await observeInstructionPipes(
-      basename(standIn.pi.args[0]!),
-      scratch,
-      backpressuredAgent.instructions,
-      true,
-    );
+    const delivery = await observeInstructionPipes(basename(standIn.pi.args[0]!), true);
 
     const cancelledAt = performance.now();
     abort();

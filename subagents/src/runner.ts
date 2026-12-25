@@ -196,6 +196,10 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
             ) {
               instructionsReady = true;
               input.write(`${JSON.stringify({ type: "prompt", id: marker, message: `Task: ${options.task}` })}\n`);
+            } else if (!instructionsReady && record.type === "extension_error") {
+              inputFailure = "The instruction receiver failed before confirming delivery";
+              if (typeof record.error === "string") inputFailure += `: ${record.error}`;
+              input.end();
             } else if (record.type === "response" && record.id === marker && record.success === false) {
               if (instructionsReady && record.command === "prompt" && typeof record.error === "string") {
                 inputFailure = record.error;
@@ -219,6 +223,7 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
     const finish = (outcome: Outcome) => {
       if (finished) return;
       finished = true;
+      input?.destroy();
       state.apply(parser.end());
       owned.stop();
       resolve(outcome);
@@ -239,7 +244,8 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
       });
     };
     const cancel = () => {
-      input?.destroy();
+      // EOF can make an acknowledged child exit before cleanup can find its descendants.
+      if (!instructionsReady) input?.destroy();
       termination = terminateProcessTree(child, marker, owned).then(
         () => undefined,
         (error: Error) => error,
@@ -269,7 +275,6 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
         signalFailure ??= error;
         return;
       }
-      input?.destroy();
       finish({ code: null, signal: null, launchError: error });
     });
     child.on("exit", () => {
