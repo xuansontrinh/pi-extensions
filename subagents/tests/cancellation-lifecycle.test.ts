@@ -1,13 +1,15 @@
-import { existsSync } from "node:fs";
-import { readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { existsSync, writeFileSync } from "node:fs";
+import { chmod, readdir } from "node:fs/promises";
+import { delimiter, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { isolateTempDir } from "./support/isolated-run.js";
 import { suiteTimeout } from "./support/ownership.js";
 import { assistantEnd, jsonl } from "./support/pi-events.js";
-import { expectGone, isAlive, readPid } from "./support/processes.js";
-import { cancelOnceReady, type StandIn } from "./support/run-agent.js";
+import { expectGone, isAlive, killRecordedProcessesOnFinish, readPid } from "./support/processes.js";
+import { cancelOnceReady, startUntilReady, type StandIn } from "./support/run-agent.js";
 import { standInPi, type Step } from "./support/stand-in-pi.js";
-import { makeTempDir } from "./support/temp-dir.js";
+import { makeTempDir, writeFileIn } from "./support/temp-dir.js";
 import { stubTerminationTool } from "./support/windows-cleanup.js";
 
 const partialWork: Step[] = [{ stdout: jsonl(assistantEnd("Half an answer")) }, { ready: true }, { hang: true }];
@@ -21,12 +23,6 @@ const partialResult = { partialOutput: "Half an answer", usage: { input: 10, out
 
 afterEach(() => vi.unstubAllEnvs());
 
-async function isolateTempDir(): Promise<string> {
-  const tmp = await makeTempDir();
-  for (const variable of ["TMPDIR", "TEMP", "TMP"]) vi.stubEnv(variable, tmp);
-  return tmp;
-}
-
 describe("runAgent cancellation waits for cleanup", () => {
   it("returns cancelled only after the child and its descendant commands have exited", async () => {
     const standIn = await standInPi([{ descendant: true }, ...partialWork]);
@@ -38,6 +34,53 @@ describe("runAgent cancellation waits for cleanup", () => {
     expect(isAlive((await standIn.readInvocation()).pid)).toBe(false);
     expect(isAlive(await readPid(standIn.leafPidFile))).toBe(false);
   });
+
+  it.skipIf(process.platform !== "linux")(
+    "stops an unmarked detached descendant of an acknowledged RPC child that exits on EOF",
+    suiteTimeout,
+    async () => {
+      const dir = await makeTempDir();
+      killRecordedProcessesOnFinish(dir);
+      const leaf = fileURLToPath(new URL("./fixtures/leaf.mjs", import.meta.url));
+      const fixture = new URL("./fixtures/instruction-prompt.mjs", import.meta.url).href;
+      const script = await writeFileIn(
+        dir,
+        "exit-on-eof.mjs",
+        `import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
+import { receiveInstructionPrompt } from ${JSON.stringify(fixture)};
+writeFileSync("pi.pid", String(process.pid));
+await receiveInstructionPrompt({ keepInputOpen: true });
+spawn(process.execPath, [${JSON.stringify(leaf)}, "leaf.pid"], { detached: true, env: {}, stdio: "ignore" }).unref();
+process.stdin.resume();`,
+      );
+      // Hide the leaf from periodic polls and give EOF time to cause exit before the cancellation snapshot.
+      const ps = await writeFileIn(
+        dir,
+        "ps",
+        `#!/bin/sh
+[ -f "$(dirname "$0")/inspect" ] || exit 0
+sleep 0.3
+PATH="$TEST_ORIGINAL_PATH" exec ps "$@"
+`,
+      );
+      await chmod(ps, 0o755);
+      vi.stubEnv("TEST_ORIGINAL_PATH", process.env.PATH);
+      vi.stubEnv("PATH", `${dir}${delimiter}${process.env.PATH}`);
+      const pi = { command: process.execPath, args: [script] };
+      const leafPidFile = join(dir, "leaf.pid");
+      const { running, abort } = await startUntilReady({ dir, pi, readyFile: leafPidFile });
+      const leafPid = await readPid(leafPidFile);
+      expect(isAlive(leafPid)).toBe(true);
+
+      writeFileSync(join(dir, "inspect"), "");
+      abort();
+
+      expect(await running).toMatchObject({ status: "cancelled" });
+      expect(isAlive(await readPid(join(dir, "pi.pid")))).toBe(false);
+      expect(isAlive(leafPid)).toBe(false);
+    },
+  );
 
   it(
     "returns cancelled after termination finishes successfully when the child exits before it does",

@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { spawnDescendant } from "./descendant.mjs";
+import { receiveInstructionPrompt } from "./instruction-prompt.mjs";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -13,13 +14,19 @@ const [scenarioPath, ...piArgs] = process.argv.slice(2);
 const scenarioDir = dirname(scenarioPath);
 const { steps } = JSON.parse(readFileSync(scenarioPath, "utf8"));
 
-const appendSystemPrompt = piArgs.flatMap((arg, index) =>
-  piArgs[index - 1] === "--append-system-prompt" ? [existsSync(arg) ? readFileSync(arg, "utf8") : arg] : [],
-);
+const rpc = piArgs[piArgs.indexOf("--mode") + 1] === "rpc";
+const stopsEarly = steps.some((step) => "exit" in step || "hang" in step);
+const prompt = rpc && !stopsEarly ? await receiveInstructionPrompt() : undefined;
 writeFileSync(join(scenarioDir, "pi.pid"), String(process.pid));
 writeFileSync(
   join(scenarioDir, "invocation.json"),
-  JSON.stringify({ pid: process.pid, cwd: process.cwd(), args: piArgs, appendSystemPrompt }),
+  JSON.stringify({
+    pid: process.pid,
+    cwd: process.cwd(),
+    args: piArgs,
+    appendSystemPrompt: prompt ? [prompt.instructions] : [],
+    task: prompt?.message,
+  }),
 );
 
 const write = (stream, text) => new Promise((resolve) => stream.write(text, resolve));

@@ -1,10 +1,19 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createWindowsHost, type LauncherKill, type WindowsHost } from "./support/cleanup-harness.js";
 import { assistantEnd, jsonl } from "./support/pi-events.js";
 import { isAlive, readPid } from "./support/processes.js";
-import { expectUnconfirmedCleanup, hangingAfter, ownershipPi, startRun, suiteTimeout } from "./support/ownership.js";
+import {
+  expectUnconfirmedCleanup,
+  hangingAfter,
+  ownershipPi,
+  partialResult,
+  startRun,
+  suiteTimeout,
+} from "./support/ownership.js";
 
 const mocks = vi.hoisted(() => ({ execFile: vi.fn(), spawn: vi.fn() }));
 const { spawn: realSpawn } = await vi.importActual<typeof import("node:child_process")>("node:child_process");
@@ -28,53 +37,82 @@ describe("Windows cancellation deadline", () => {
 
   afterEach(() => host.restore());
 
+  const partialReply = assistantEnd(partialResult.partialOutput);
+
   async function cancelAfterStartup({
     before,
     atCancel,
     kill,
-  }: { before?: () => void; atCancel?: () => void; kill?: LauncherKill } = {}) {
+    stdout = jsonl(partialReply),
+  }: { before?: () => void; atCancel?: () => void; kill?: LauncherKill; stdout?: string } = {}) {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     host.list([1, 0, 1], [200, 1, 9_000_000], [201, 200, 9_000_100]);
     host.jobMembers = [200, 201];
     before?.();
     const launcher = host.launcher(kill);
     const run = host.startRun(launcher);
-    launcher.child.stdout.write(jsonl(assistantEnd("Half an answer")));
+    launcher.child.stdout.write(stdout);
     await vi.advanceTimersByTimeAsync(10);
     atCancel?.();
     run.cancel();
     await vi.advanceTimersByTimeAsync(10_000);
-    return { run, launcher };
+    const { result } = run;
+    assert(result !== undefined, "runAgent did not return a result within 10 seconds of cancellation");
+    return { run, launcher, result };
   }
 
-  function expectUnconfirmedWithPartialResults(run: Awaited<ReturnType<typeof cancelAfterStartup>>["run"]) {
-    expect(run.result).toMatchObject({
-      status: "failed",
-      partialOutput: "Half an answer",
-      usage: { input: 10, output: 5 },
-    });
-    expect(run.result?.error).toMatch(/may still be running/i);
-  }
-
-  async function expectNoLaterWork({ run, launcher }: Awaited<ReturnType<typeof cancelAfterStartup>>) {
-    expect(run.result).toBeDefined();
+  async function expectNoLaterWork({ run, launcher, result }: Awaited<ReturnType<typeof cancelAfterStartup>>) {
+    const snapshot = structuredClone(result);
     const before = host.requestCounts();
+    const closed = launcher.child.exitCode === null ? once(launcher.child, "close") : undefined;
 
     host.releaseDelayed();
     launcher.close();
+    await closed;
     await vi.advanceTimersByTimeAsync(30_000);
 
+    expect(run.result).toEqual(snapshot);
     expect(host.requestCounts()).toEqual(before);
     expect(host.memberKills()).toEqual([]);
   }
 
   const stallEverything = () => Object.assign(host.stall, { listing: true, taskkill: true, helper: true });
 
-  it("returns failed with the cleanup warning, partial output and usage within 10 seconds when every cleanup operation stalls", async () => {
-    const { run } = await cancelAfterStartup({ atCancel: stallEverything });
+  it.each([
+    ["with a trailing newline", jsonl(partialReply)],
+    ["without a trailing newline", JSON.stringify(partialReply)],
+  ])(
+    "returns failed with the cleanup warning, partial output and usage within 10 seconds when every cleanup operation stalls and the final record is delivered %s",
+    async (_ending, stdout) => {
+      const cancelled = await cancelAfterStartup({ atCancel: stallEverything, stdout });
 
-    expectUnconfirmedWithPartialResults(run);
-    expect(host.memberKills()).toEqual([]);
+      expect(cancelled.launcher.child.exitCode).toBeNull();
+      expectUnconfirmedCleanup(cancelled.result);
+      expect(host.memberKills()).toEqual([]);
+      await expectNoLaterWork(cancelled);
+    },
+  );
+
+  it.each([
+    ["without an earlier reply", false],
+    ["after a valid reply", true],
+  ])("discards an incomplete final record %s without changing the result at late close", async (_case, hasReply) => {
+    const incomplete = JSON.stringify(assistantEnd("Discard this reply")).slice(0, -1);
+    const stdout = (hasReply ? jsonl(partialReply) : "") + incomplete;
+    const cancelled = await cancelAfterStartup({ atCancel: stallEverything, stdout });
+
+    expect(cancelled.launcher.child.exitCode).toBeNull();
+    const { result } = cancelled;
+    if (hasReply) {
+      expectUnconfirmedCleanup(result);
+    } else {
+      expect(result.status).toBe("failed");
+      expect(result.error).toMatch(/may still be running/i);
+      expect(result.output).toBeUndefined();
+      expect(result.partialOutput).toBeUndefined();
+      expect(result.usage).toMatchObject({ input: 0, output: 0, turns: 0 });
+    }
+    await expectNoLaterWork(cancelled);
   });
 
   it("releases the job helper's input and leaves no timer running when every cleanup operation stalls", async () => {
@@ -84,17 +122,13 @@ describe("Windows cancellation deadline", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("starts no listing, taskkill, job request, kill or signal once the result has returned, even when delayed operations complete", async () => {
-    await expectNoLaterWork(await cancelAfterStartup({ atCancel: stallEverything }));
-  });
-
   it("returns failed with the cleanup warning and ends the job helper's input when taskkill and the job termination are refused", async () => {
-    const { run } = await cancelAfterStartup({
+    const { result } = await cancelAfterStartup({
       before: () => Object.assign(host, { failTaskkill: true, refuseJobTermination: true }),
       kill: "stops",
     });
 
-    expectUnconfirmedWithPartialResults(run);
+    expectUnconfirmedCleanup(result);
     expect(host.helpers.map(({ ended }) => ended)).toEqual([true]);
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -109,9 +143,9 @@ describe("Windows cancellation deadline", () => {
   });
 
   it("ends the input of a job helper that never became ready and refuses to be killed, then returns failed with the cleanup warning", async () => {
-    const { run } = await cancelAfterStartup({ before: () => (host.stall.ready = true), kill: "stops" });
+    const { result } = await cancelAfterStartup({ before: () => (host.stall.ready = true), kill: "stops" });
 
-    expectUnconfirmedWithPartialResults(run);
+    expectUnconfirmedCleanup(result);
     expect(host.helpers.map(({ ended }) => ended)).toEqual([true]);
     expect(vi.getTimerCount()).toBe(0);
   });

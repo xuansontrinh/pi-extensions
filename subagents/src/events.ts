@@ -194,7 +194,7 @@ function assistantUpdate(event: Json, line: string): SubagentEvent | undefined {
   return { type: "assistant_update", usage };
 }
 
-function toEvent(line: string): SubagentEvent | undefined {
+function toEvent(line: string, observe?: (record: Json) => void): SubagentEvent | undefined {
   let event: unknown;
   try {
     event = JSON.parse(line);
@@ -203,6 +203,7 @@ function toEvent(line: string): SubagentEvent | undefined {
   }
   if (!isRecord(event) || typeof event.type !== "string") return { type: "malformed", line };
 
+  observe?.(event);
   switch (event.type) {
     case "tool_execution_start":
     case "tool_execution_update":
@@ -256,14 +257,14 @@ function toEvent(line: string): SubagentEvent | undefined {
   }
 }
 
-export function createEventParser() {
+export function createEventParser(observe?: (record: Json) => void) {
   const decoder = new StringDecoder("utf8");
   let pending = "";
 
   function parseLines(lines: string[]): SubagentEvent[] {
     return lines.flatMap((line) => {
       const trimmed = line.endsWith("\r") ? line.slice(0, -1) : line;
-      const event = trimmed === "" ? undefined : toEvent(trimmed);
+      const event = trimmed === "" ? undefined : toEvent(trimmed, observe);
       return event ? [event] : [];
     });
   }

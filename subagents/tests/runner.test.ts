@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { readdir, realpath } from "node:fs/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runAgent, type RunOptions } from "../src/runner.js";
+import { isolateTempDir } from "./support/isolated-run.js";
 import { agentEnd, assistantEnd, jsonl, sessionHeader, settled } from "./support/pi-events.js";
 import { expectGone, readPid } from "./support/processes.js";
 import { agent, cancelOnceReady, runOptions, runToEnd } from "./support/run-agent.js";
@@ -23,19 +24,26 @@ const flagValue = (args: string[], flag: string) => args[args.indexOf(flag) + 1]
 afterEach(() => vi.unstubAllEnvs());
 
 describe("runAgent launch", () => {
-  it("starts a non-persistent json-mode pi with the selected model, thinking level and tools", async () => {
-    const { args } = await launchedWith({
-      resolved: { model: "anthropic/claude-sonnet-4-5", thinkingLevel: "high", tools: ["read", "grep"] },
-    });
+  it.each([
+    ["json", ""],
+    ["rpc", agent.instructions],
+  ])(
+    "starts a non-persistent %s-mode Pi with the selected model, thinking level and tools",
+    async (mode, instructions) => {
+      const { args } = await launchedWith({
+        agent: { ...agent, instructions },
+        resolved: { model: "anthropic/claude-sonnet-4-5", thinkingLevel: "high", tools: ["read", "grep"] },
+      });
 
-    expect(flagValue(args, "--mode")).toBe("json");
-    expect(args.includes("-p") || args.includes("--print")).toBe(true);
-    expect(args).toContain("--no-session");
-    expect(flagValue(args, "--model")).toBe("anthropic/claude-sonnet-4-5");
-    expect(flagValue(args, "--thinking")).toBe("high");
-    expect(flagValue(args, "--tools")).toBe("read,grep");
-    expect(args).not.toContain("--no-tools");
-  });
+      expect(flagValue(args, "--mode")).toBe(mode);
+      expect(args.includes("-p") || args.includes("--print")).toBe(true);
+      expect(args).toContain("--no-session");
+      expect(flagValue(args, "--model")).toBe("anthropic/claude-sonnet-4-5");
+      expect(flagValue(args, "--thinking")).toBe("high");
+      expect(flagValue(args, "--tools")).toBe("read,grep");
+      expect(args).not.toContain("--no-tools");
+    },
+  );
 
   it("leaves model and thinking to pi's defaults when none is resolved", async () => {
     const { args } = await launchedWith();
@@ -59,13 +67,21 @@ describe("runAgent launch", () => {
     }
   });
 
-  it("appends the agent instructions to the system prompt and passes the task as the last argument", async () => {
+  it("sends the task after the receiver accepts the system instructions", async () => {
     const task = `Review "$(touch pwned)" \`id\` & echo $HOME; done`;
     const invocation = await launchedWith({ task });
 
     expect(invocation.appendSystemPrompt.join("\n")).toContain(agent.instructions);
     expect(invocation.args).not.toContain("--system-prompt");
-    expect(invocation.args.at(-1)).toContain(task);
+    expect(invocation.args).not.toContain(`Task: ${task}`);
+    expect(invocation.task).toBe(`Task: ${task}`);
+  });
+
+  it("passes the task as the last argument for blank instructions", async () => {
+    const task = "Review the changes.";
+    const { args } = await launchedWith({ task, agent: { ...agent, instructions: " " } });
+
+    expect(args.at(-1)).toBe(`Task: ${task}`);
   });
 
   it("runs the child in the requested working directory", async () => {
@@ -99,8 +115,8 @@ describe("runAgent isolation", () => {
     );
   });
 
-  it("keeps project instructions and loads no extension, skill or template explicitly", async () => {
-    const { args } = await launchedWith();
+  it("keeps project instructions without explicitly loading resources for blank instructions", async () => {
+    const { args } = await launchedWith({ agent: { ...agent, instructions: "" } });
 
     for (const flag of ["--no-context-files", "-nc", "--extension", "-e", "--skill", "--prompt-template"]) {
       expect(args).not.toContain(flag);
@@ -256,8 +272,7 @@ describe("runAgent cancellation and cleanup", () => {
     ["cancellation", partialWork],
   ])("leaves no temporary files behind after %s", async (name, steps) => {
     const standIn = await standInPi(steps);
-    const tmp = await makeTempDir();
-    for (const variable of ["TMPDIR", "TEMP", "TMP"]) vi.stubEnv(variable, tmp);
+    const tmp = await isolateTempDir();
 
     await (name === "cancellation" ? cancelOnceReady(standIn) : runAgent(runOptions(standIn)));
 

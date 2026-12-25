@@ -1,9 +1,12 @@
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { receiveInstructionPrompt } from "./instruction-prompt.mjs";
 
 const directory = process.env.LIVE_PI_DIR;
-const task = process.argv.at(-1).replace(/^Task: /, "");
+const rpc = process.argv[process.argv.indexOf("--mode") + 1] === "rpc";
+const prompt = rpc ? (await receiveInstructionPrompt()).message : process.argv.at(-1);
+const task = prompt.replace(/^Task: /, "");
 appendFileSync(join(directory, "launches.log"), `${task}\n`);
 
 const usage = { input: 100, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 120, cost: { total: 0.0421 } };

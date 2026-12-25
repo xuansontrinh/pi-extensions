@@ -1,5 +1,6 @@
 import { readdir } from "node:fs/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { isolateTempDir } from "./support/isolated-run.js";
 import {
   expectCancelled,
   expectUnconfirmedCleanup,
@@ -11,7 +12,6 @@ import {
   suiteTimeout,
   type Holder,
 } from "./support/ownership.js";
-import { makeTempDir } from "./support/temp-dir.js";
 
 const holdingOutput = (holder: Holder) => hangingAfter({ holder: { hold: true, ...holder } });
 
@@ -19,12 +19,6 @@ afterEach(() => {
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
-
-async function isolateTempDir(): Promise<string> {
-  const tmp = await makeTempDir();
-  for (const variable of ["TMPDIR", "TEMP", "TMP"]) vi.stubEnv(variable, tmp);
-  return tmp;
-}
 
 describe("runAgent cancellation while a command holds the output channel", suiteTimeout, () => {
   it("returns cancelled with partial output and usage once cleanup stops the command", async () => {

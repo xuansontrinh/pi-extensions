@@ -31,10 +31,13 @@ export async function runToEnd(steps: Step[]) {
 }
 
 /** Starts a run whose child has a `ready` step, and returns once the child has reached it. */
-export async function startUntilReady(standIn: Pick<StandIn, "dir" | "pi" | "readyFile">) {
+export async function startUntilReady(
+  standIn: Pick<StandIn, "dir" | "pi" | "readyFile">,
+  overrides: Omit<Partial<RunOptions>, "signal"> = {},
+) {
   const controller = new AbortController();
   onTestFinished(() => controller.abort());
-  const running = runAgent(runOptions(standIn, { signal: controller.signal }));
+  const running = runAgent(runOptions(standIn, { ...overrides, signal: controller.signal }));
   await vi.waitFor(() => expect(existsSync(standIn.readyFile)).toBe(true), { timeout: 10_000, interval: 5 });
   return { running, abort: () => controller.abort() };
 }

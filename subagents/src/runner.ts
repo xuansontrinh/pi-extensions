@@ -1,19 +1,18 @@
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
-import type { Readable } from "node:stream";
+import { basename } from "node:path";
+import type { Readable, Writable } from "node:stream";
+import { fileURLToPath } from "node:url";
 import { createEventParser } from "./events.js";
 import { createExecutionState } from "./execution-state.js";
+import { INSTRUCTION_FAILURE_EXIT_CODE, INSTRUCTION_FRAME, INSTRUCTIONS_READY } from "./instruction-pipe.js";
 import {
   BUDGET_MS,
   isRunning,
   ownedLaunch,
   releaseLaunch,
   trackOwnership,
-  until,
   type Launch,
   type Ownership,
 } from "./process-ownership.js";
@@ -67,10 +66,12 @@ function currentPi(): PiInvocation {
   return isGenericRuntime ? { command: "pi", args: [] } : { command: process.execPath, args: [] };
 }
 
-function piArguments({ task, resolved, projectTrusted }: RunOptions, promptFile: string | undefined): string[] {
+const instructionReceiver = fileURLToPath(new URL("./instruction-receiver.ts", import.meta.url));
+
+function piArguments({ task, resolved, projectTrusted }: RunOptions, privateInstructions: boolean): string[] {
   return [
     "--mode",
-    "json",
+    privateInstructions ? "rpc" : "json",
     "-p",
     "--no-session",
     "--no-extensions",
@@ -81,8 +82,7 @@ function piArguments({ task, resolved, projectTrusted }: RunOptions, promptFile:
     ...(resolved.model ? ["--model", resolved.model] : []),
     ...(resolved.thinkingLevel ? ["--thinking", resolved.thinkingLevel] : []),
     ...(resolved.tools.length > 0 ? ["--tools", resolved.tools.join(",")] : ["--no-tools"]),
-    ...(promptFile ? ["--append-system-prompt", promptFile] : []),
-    `Task: ${task}`,
+    ...(privateInstructions ? ["--extension", instructionReceiver, "--append-system-prompt", ""] : [`Task: ${task}`]),
   ];
 }
 
@@ -95,54 +95,13 @@ interface Outcome {
 }
 
 interface Resources {
-  /** The private directory holding the agent instructions. */
-  promptDir?: string;
-  /** Settles once storing the instructions has finished, whether or not it worked. */
-  storing?: Promise<void>;
-  /** When the signal aborted, in any stage of the run; removing `promptDir` shares its deadline. */
   cancelledAt?: number;
-  abandoned?: boolean;
   launch?: Launch;
   owned?: Ownership;
 }
 
 /** What is left of the cancellation deadline, all of it for a run that is not cancelled. */
 const remainingMs = ({ cancelledAt = Date.now() }: Resources) => Math.max(0, cancelledAt + BUDGET_MS - Date.now());
-
-/**
- * A removal already submitted cannot be cancelled, so a stalled one is abandoned, never retried. A removal still
- * waiting for storing to settle when the deadline passes is never started. Cancellation stops storing from starting
- * another write.
- */
-async function removeInstructions(resources: Resources, signal?: AbortSignal): Promise<Error | undefined> {
-  const { storing } = resources;
-  if (!storing) return undefined;
-  const removal = storing
-    .then(() =>
-      resources.promptDir && !resources.abandoned
-        ? rm(resources.promptDir, { recursive: true, force: true })
-        : undefined,
-    )
-    .then(
-      () => undefined,
-      (error: Error) => error,
-    );
-  let timer: NodeJS.Timeout | undefined;
-  let expire!: (error: Error) => void;
-  const expired = new Promise<Error>((resolve) => (expire = resolve));
-  const arm = () => {
-    timer = setTimeout(() => {
-      resources.abandoned = true;
-      expire(new Error("the removal did not finish within the cancellation deadline"));
-    }, remainingMs(resources));
-  };
-  if (resources.cancelledAt !== undefined) arm();
-  else signal?.addEventListener("abort", arm, { once: true });
-  return Promise.race([removal, expired]).finally(() => {
-    clearTimeout(timer);
-    signal?.removeEventListener("abort", arm);
-  });
-}
 
 function withCleanupFailure(result: RunResult, warning: string): RunResult {
   const partialOutput = result.output ?? result.partialOutput;
@@ -161,26 +120,19 @@ export async function runAgent(options: RunOptions): Promise<RunResult> {
   if (signal?.aborted) markCancelled();
   else signal?.addEventListener("abort", markCancelled, { once: true });
   let result: RunResult;
-  let removalFailure: Error | undefined;
   let releaseFailure: Error | undefined;
   try {
     result = await execute(options, resources);
   } finally {
-    [removalFailure, releaseFailure] = await Promise.all([
-      removeInstructions(resources, signal),
-      resources.launch &&
-        releaseLaunch(resources.launch, resources.owned, Math.min(RELEASE_MS, remainingMs(resources))).then(
-          () => undefined,
-          (error: Error) => error,
-        ),
-    ]);
-    signal?.removeEventListener("abort", markCancelled);
-  }
-  if (removalFailure) {
-    result = withCleanupFailure(
-      result,
-      `Failed to remove the private directory; temporary instructions may remain on disk: ${removalFailure.message}`,
-    );
+    try {
+      if (resources.launch) {
+        await releaseLaunch(resources.launch, resources.owned, Math.min(RELEASE_MS, remainingMs(resources)));
+      }
+    } catch (error) {
+      releaseFailure = error as Error;
+    } finally {
+      signal?.removeEventListener("abort", markCancelled);
+    }
   }
   if (releaseFailure) {
     result = withCleanupFailure(result, `Failed to clean up after the Windows launcher: ${releaseFailure.message}`);
@@ -193,31 +145,9 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
   const state = createExecutionState();
   if (signal?.aborted) return { status: "cancelled", usage: state.usage() };
 
-  let promptFile: string | undefined;
-  if (agent.instructions.trim()) {
-    const storing = (async () => {
-      resources.promptDir = await mkdtemp(join(tmpdir(), "pi-subagent-"));
-      signal?.throwIfAborted();
-      const file = join(resources.promptDir, "instructions.md");
-      await writeFile(file, agent.instructions, { mode: 0o600, signal });
-      return file;
-    })();
-    resources.storing = storing.then(
-      () => undefined,
-      () => undefined,
-    );
-    try {
-      promptFile = await (signal ? until(storing, signal) : storing);
-    } catch (error) {
-      if (signal?.aborted) return { status: "cancelled", usage: state.usage() };
-      return {
-        status: "failed",
-        error: `Failed to store the agent instructions: ${(error as Error).message}`,
-        usage: state.usage(),
-      };
-    }
-  }
-
+  const privateInstructions = agent.instructions.trim() !== "";
+  let instructionsReady = false;
+  let inputFailure: string | undefined;
   let stderr = "";
   let launchFailureCode: number | undefined;
   const reportProgress = () => {
@@ -231,34 +161,73 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
   };
 
   const outcome = await new Promise<Outcome>((resolve) => {
-    const parser = createEventParser();
     const marker = randomUUID();
-    let child: ChildProcessByStdio<null, Readable, Readable>;
+    let child: ChildProcessByStdio<Writable | null, Readable, Readable>;
     try {
       const launch = (resources.launch = ownedLaunch(
         pi.command,
-        [...pi.args, ...piArguments(options, promptFile)],
+        [...pi.args, ...piArguments(options, privateInstructions)],
         marker,
       ));
       launchFailureCode = launch.launchFailureCode;
-      child = spawn(launch.command, launch.args, {
+      const spawnOptions = {
         cwd,
         env: { ...process.env, ...launch.env },
         shell: false,
         detached: process.platform !== "win32",
-        stdio: ["ignore", "pipe", "pipe"],
-      });
+      };
+      child = privateInstructions
+        ? spawn(launch.command, launch.args, { ...spawnOptions, stdio: ["pipe", "pipe", "pipe"] })
+        : spawn(launch.command, launch.args, { ...spawnOptions, stdio: ["ignore", "pipe", "pipe"] });
     } catch (launchError) {
       resolve({ code: null, signal: null, launchError: launchError as Error });
       return;
     }
+    const input = child.stdin;
+    const parser = createEventParser(
+      input
+        ? (record) => {
+            if (input.destroyed || input.writableEnded || signal?.aborted) return;
+            if (
+              record.type === "entry_appended" &&
+              record.entry?.customType === INSTRUCTIONS_READY &&
+              record.entry.data === marker &&
+              !instructionsReady
+            ) {
+              instructionsReady = true;
+              input.write(`${JSON.stringify({ type: "prompt", id: marker, message: `Task: ${options.task}` })}\n`);
+            } else if (!instructionsReady && record.type === "extension_error") {
+              inputFailure = "The instruction receiver failed before confirming delivery";
+              if (typeof record.error === "string") inputFailure += `: ${record.error}`;
+              input.end();
+            } else if (record.type === "response" && record.id === marker && record.success === false) {
+              if (instructionsReady && record.command === "prompt" && typeof record.error === "string") {
+                inputFailure = record.error;
+              }
+              input.end();
+            }
+          }
+        : undefined,
+    );
+    input?.on("error", (error: Error) => {
+      inputFailure ??= `The instruction pipe failed: ${error.message}`;
+    });
     const owned = (resources.owned = trackOwnership(child, marker));
     let termination: Promise<Error | undefined> = Promise.resolve(undefined);
     let releaseTimer: NodeJS.Timeout | undefined;
     let channelsHeld = false;
     let closed = false;
     let spawned = false;
+    let finished = false;
     let signalFailure: Error | undefined;
+    const finish = (outcome: Outcome) => {
+      if (finished) return;
+      finished = true;
+      input?.destroy();
+      state.apply(parser.end());
+      owned.stop();
+      resolve(outcome);
+    };
     const releaseChannelsAfterCleanup = () => {
       if (isRunning(child)) return;
       void termination.then(() => {
@@ -275,6 +244,8 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
       });
     };
     const cancel = () => {
+      // EOF can make an acknowledged child exit before cleanup can find its descendants.
+      if (!instructionsReady) input?.destroy();
       termination = terminateProcessTree(child, marker, owned).then(
         () => undefined,
         (error: Error) => error,
@@ -284,8 +255,7 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
         if (!cleanupFailure || !isRunning(child)) return;
         child.stdout.destroy();
         child.stderr.destroy();
-        owned.stop();
-        resolve({ code: null, signal: null, terminationFailure: cleanupFailure });
+        finish({ code: null, signal: null, terminationFailure: cleanupFailure });
       });
       releaseChannelsAfterCleanup();
     };
@@ -305,10 +275,10 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
         signalFailure ??= error;
         return;
       }
-      owned.stop();
-      resolve({ code: null, signal: null, launchError: error });
+      finish({ code: null, signal: null, launchError: error });
     });
     child.on("exit", () => {
+      input?.destroy();
       if (signal?.aborted) releaseChannelsAfterCleanup();
     });
     // The child can close before termination of its descendants finishes, so both must complete. The job stays
@@ -317,10 +287,8 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
       closed = true;
       clearTimeout(releaseTimer);
       signal?.removeEventListener("abort", cancel);
-      state.apply(parser.end());
       void termination.then((cleanupFailure) => {
-        owned.stop();
-        resolve({
+        finish({
           code,
           signal: exitSignal,
           terminationFailure: cleanupFailure ?? signalFailure ?? (channelsHeld ? new Error(HELD_CHANNEL) : undefined),
@@ -330,8 +298,8 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
 
     signal?.addEventListener("abort", cancel, { once: true });
     if (signal?.aborted) cancel();
+    else input?.write(`${JSON.stringify({ type: INSTRUCTION_FRAME, id: marker, instructions: agent.instructions })}\n`);
   });
-  // A last record without a line end is only read when the child closes. A child that closes later is not reported.
   reportProgress();
 
   const partialText = state.partialText();
@@ -355,7 +323,13 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
     return { status: "failed", error: stderr.trim() || "Failed to launch pi", usage: state.usage() };
   }
   if (outcome.signal) return failed(`pi was terminated by signal ${outcome.signal}`);
+  if (privateInstructions && outcome.code === INSTRUCTION_FAILURE_EXIT_CODE) {
+    return failed("The instruction receiver could not install the system instructions");
+  }
   if (outcome.code !== 0) return failed(`pi exited with code ${outcome.code}`);
+  if (inputFailure) return failed(inputFailure);
+  if (privateInstructions && !instructionsReady)
+    return failed("Pi did not confirm delivery of the system instructions");
   const reply = state.result();
   if ("error" in reply) return failed(reply.error);
   return { status: "completed", output: reply.output, usage: state.usage() };

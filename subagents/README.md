@@ -45,7 +45,8 @@ You are a scout. Report the files and functions involved, with line numbers. Do 
 | `thinkingLevel` | no       | `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. Defaults to the parent session's level. There is no alias. |
 | `tools`         | no       | Comma-separated string or list of built-in tools: `read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`, `powershell`.  |
 
-The Markdown body is the agent's instructions, added to its system prompt.
+A nonblank Markdown body is appended to the child's system prompt instead of Pi's project or global
+`APPEND_SYSTEM.md`. A blank body leaves Pi's normal discovery in place.
 
 - With no `tools` field the agent gets no tools. Wildcards, `+name`/`-name` selections and unknown names are rejected.
 - A file that cannot be read or has invalid frontmatter is skipped. If a call names an agent that was not found, the
@@ -53,8 +54,10 @@ The Markdown body is the agent's instructions, added to its system prompt.
   named after the agent, such as `scout.md` for `scout`, comes first.
 - A project agent with the same name as a global one replaces it.
 
-Each child starts with a fresh conversation, the agent's instructions and its tools. Extensions, MCP, skills and prompt
-templates are disabled, so a child cannot delegate further. Pi's normal project instructions (`AGENTS.md`) still apply.
+Each child starts with a fresh conversation, the agent's instructions and its tools. User extensions, MCP, skills and
+prompt templates are disabled, so a child cannot delegate further. For nonblank instructions, only the bundled receiver
+is explicitly loaded. It confirms the handoff before the runner sends the task. The instruction text is never passed in
+arguments, environment variables, or temporary files. Pi's normal project instructions (`AGENTS.md`) still apply.
 This is not a sandbox: an agent with `bash`, `edit` or `write` can change files.
 
 ### Use a Loopwright role
@@ -92,9 +95,11 @@ or `error`. One failing task does not discard the others. An unknown agent name 
 **Size limit.** Pi limits tool output to 50 KB and 2,000 lines. A reply, or a serialized batch, over either limit is not
 truncated: the parent gets an error naming the limit and the complete results stay in the tool details.
 
-**Cancellation.** Cancelling a call, quitting, reloading, or replacing the session stops the children and their
-ordinary descendant commands, and queued tasks never start. If the extension cannot confirm that commands stopped, the
-task is `failed` and says they may still be running.
+**Cancellation.** Cancelling a call, quitting, reloading, or replacing the session closes the instruction pipe and
+stops the children and their ordinary descendant commands. Queued tasks never start. Cleanup shares an eight-second
+cancellation deadline. If the extension cannot confirm that commands stopped, the task is `failed` and says they may
+still be running. It keeps partial output and usage from complete records already received, even if the last record
+has no trailing newline.
 
 **Windows compiler files.** On Windows, each run compiles a small launcher in a directory of its own under
 `%LOCALAPPDATA%\pi-subagents-compiler` and removes it at the end. If that cannot be confirmed, the task is `failed`, even
