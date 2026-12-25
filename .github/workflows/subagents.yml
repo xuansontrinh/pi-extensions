@@ -101,7 +101,7 @@ jobs:
           $status = 0
           $attempt = 0
           foreach ($round in 1..3) {
-            foreach ($mode in @('shared', 'split', '48', '56', '64', '72')) {
+            foreach ($mode in @('shared', 'split', '32', '36', '40', '44')) {
               $env:WINDOWS_CANCELLATION_ATTRIBUTION = $mode
               $attempt++
               $report = @(& node node_modules/vitest/vitest.mjs run tests/cancellation-lifecycle.test.ts --config tests/support/windows-cancellation-attribution.config.ts 2>&1 | Where-Object { $_ -is [string] -and $_ -cmatch '^\{"outcome":' })

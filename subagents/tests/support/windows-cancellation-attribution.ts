@@ -16,7 +16,7 @@ const mode = process.env.WINDOWS_CANCELLATION_ATTRIBUTION ?? "shared";
 const releaseAge = Number(mode);
 const split = mode !== "shared";
 beforeEach(() => {
-  if (process.platform !== "win32" || (split && mode !== "split" && !/^(48|56|64|72)$/.test(mode))) {
+  if (process.platform !== "win32" || (split && mode !== "split" && !/^(32|36|40|44)$/.test(mode))) {
     throw new Error("Native Windows attribution requires shared, split, or a supported release age.");
   }
 });
