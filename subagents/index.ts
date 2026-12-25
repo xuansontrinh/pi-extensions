@@ -320,6 +320,12 @@ export default function subagentExtension(pi: ExtensionAPI): void {
     },
   });
 
+  pi.events.on("subagents:capabilities", (query) => {
+    if (typeof query === "object" && query !== null && "respond" in query && typeof query.respond === "function") {
+      query.respond({ agentExtensions: true });
+    }
+  });
+
   // Pi can exit as soon as the handlers return, so child processes must be gone by then.
   pi.on("session_shutdown", async () => {
     const closing = session;

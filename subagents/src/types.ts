@@ -18,6 +18,7 @@ export interface AgentDefinition {
   model?: string;
   thinkingLevel?: ThinkingLevel;
   tools?: string[];
+  extensions?: string[];
 }
 
 export interface SubagentTask {

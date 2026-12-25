@@ -9,8 +9,8 @@ import { afterEach, expect, it, vi } from "vitest";
 import { runAgent } from "../src/runner.js";
 import { extensionFlags, inputPipes, launchesPi } from "./support/instruction-pipes.js";
 import { isolateTempDir } from "./support/isolated-run.js";
-import { localPi, localReply } from "./support/local-pi.js";
-import { suiteTimeout } from "./support/ownership.js";
+import { localPi, localReply, messageText, writeSystemPromptExtension } from "./support/local-pi.js";
+import { CANCEL_LIMIT_MS, suiteTimeout } from "./support/ownership.js";
 import { writeFileIn } from "./support/temp-dir.js";
 
 interface Invocation {
@@ -151,6 +151,38 @@ it("runs with no instruction file and explicitly loads only the bundled receiver
   expect(isAbsolute(extensions[0]!)).toBe(true);
   const bundleDir = await realpath(fileURLToPath(new URL("../", import.meta.url)));
   expect(relative(bundleDir, await realpath(extensions[0]!))).toMatch(/^src[\\/]instruction-receiver\.[cm]?[jt]s$/);
+});
+
+it("preserves agent instructions when a required extension chains the system prompt", suiteTimeout, async () => {
+  const { dir, options, requests } = await localPi();
+  const marker = "Guidance from the required extension.";
+  const source = await writeSystemPromptExtension(dir, "prompt.ts", marker);
+  const agent = { ...options.agent, extensions: [source] };
+
+  expect(await runAgent({ ...options, agent })).toMatchObject({ status: "completed", output: localReply });
+
+  expect(requests).toHaveLength(1);
+  const prompt = messageText(requests[0]!, "system").join("\n");
+  expect.soft(prompt).toContain(agent.instructions);
+  expect(prompt).toContain(marker);
+});
+
+it("ends the RPC child when a required extension handles the task without a reply", suiteTimeout, async () => {
+  const { dir, options, requests } = await localPi();
+  const source = await writeFileIn(
+    dir,
+    "handle-task.ts",
+    'export default (pi) => pi.on("input", () => ({ action: "handled" }));',
+  );
+  const agent = { ...options.agent, extensions: [source] };
+  const signal = AbortSignal.timeout(CANCEL_LIMIT_MS);
+
+  const result = await runAgent({ ...options, agent, signal });
+
+  expect(requests).toHaveLength(0);
+  expect(signal.aborted).toBe(false);
+  expect(result).toMatchObject({ status: "failed", error: expect.stringMatching(/handled.*without.*reply/i) });
+  expect(result.error).toContain(agent.name);
 });
 
 it.each([

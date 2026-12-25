@@ -265,11 +265,15 @@ await readPipeRecord(process.stdin);
 process.stdout.write(${JSON.stringify(jsonl({ type: "extension_error", event: "session_start", error: startupError }))});`,
     ],
     [
-      "a matching prompt rejection after acknowledgment without agent events",
+      "a matching prompt rejection after unrelated handled responses",
       promptError,
       `import { receiveInstructionPrompt } from ${JSON.stringify(fixture)};
 const { id } = await receiveInstructionPrompt({ keepInputOpen: true });
-process.stdout.write(JSON.stringify({ type: "response", id, command: "prompt", success: false, error: ${JSON.stringify(promptError)} }) + "\\n");`,
+const handled = { type: "response", success: true, data: { disposition: "handled" } };
+const send = (record) => process.stdout.write(JSON.stringify(record) + "\\n");
+send({ ...handled, id: "other-prompt", command: "prompt" });
+send({ ...handled, id, command: "follow_up" });
+send({ type: "response", id, command: "prompt", success: false, error: ${JSON.stringify(promptError)} });`,
     ],
   ])("reports %s and lets the child exit on EOF", suiteTimeout, async (_scenario, error, simulateFailure) => {
     const dir = await makeTempDir();
@@ -316,6 +320,30 @@ describe("runAgent launch failures", () => {
     expect(result.status).toBe("failed");
     expect(result.error).toMatch(/Failed to launch pi/);
   });
+
+  it.each(["", agent.instructions])(
+    "preserves the failing extension path between verbose startup messages (instructions: %j)",
+    suiteTimeout,
+    async (instructions) => {
+      const standIn = await standInPi([
+        { stderr: `${"a".repeat(4500)}\nError: Failed to load ex` },
+        { stderr: 'tension "broken-guard.mjs": factory failed\n' },
+        { stderr: `${"z".repeat(4500)}\n` },
+        { exit: 1 },
+      ]);
+      const guard = await writeFileIn(standIn.dir, "broken-guard.mjs", "export default () => {};");
+
+      const result = await runAgent(
+        runOptions(standIn, { agent: { ...agent, instructions, extensions: [guard] }, agentDir: standIn.dir }),
+      );
+
+      expect(result).toMatchObject({
+        status: "failed",
+        error: expect.stringContaining('Failed to load extension "broken-guard.mjs": factory failed'),
+      });
+      expect(result.error).not.toContain("a".repeat(20));
+    },
+  );
 
   it("delivers private instructions even with an unusable temp directory", async () => {
     const standIn = await standInPi([{ stdout: jsonl(assistantEnd("Done"), agentEnd(), settled()) }]);

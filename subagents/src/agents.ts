@@ -6,6 +6,7 @@ import { THINKING_LEVELS, type AgentDefinition, type ThinkingLevel } from "./typ
 export interface Diagnostic {
   filePath: string;
   message: string;
+  invalidProjectAgent?: string;
 }
 
 export interface Discovery {
@@ -29,6 +30,12 @@ function parseTools(value: unknown): string[] {
   throw new Error("tools must be a list of names or a comma-separated string.");
 }
 
+class InvalidExtensionsError extends Error {
+  constructor(readonly agentName: string) {
+    super("extensions must be a YAML list of non-empty source strings, for example [./guard.ts].");
+  }
+}
+
 function parseAgent(content: string, source: AgentDefinition["source"], filePath: string): AgentDefinition {
   const match = FRONTMATTER.exec(content);
   if (!match)
@@ -44,8 +51,14 @@ function parseAgent(content: string, source: AgentDefinition["source"], filePath
     throw new Error("Frontmatter must be a YAML mapping that sets name and description.");
   }
 
-  const { name, description, model, thinkingLevel, tools } = frontmatter as Record<string, unknown>;
+  const { name, description, model, thinkingLevel, tools, extensions } = frontmatter as Record<string, unknown>;
   if (typeof name !== "string" || !name) throw new Error("Frontmatter needs a non-empty name.");
+  if (
+    extensions !== undefined &&
+    (!Array.isArray(extensions) || !extensions.every((source) => typeof source === "string" && source.trim()))
+  ) {
+    throw new InvalidExtensionsError(name);
+  }
   if (typeof description !== "string" || !description) throw new Error("Frontmatter needs a non-empty description.");
   if (model !== undefined && (typeof model !== "string" || !model.trim())) {
     throw new Error("model must be a non-empty string.");
@@ -65,6 +78,7 @@ function parseAgent(content: string, source: AgentDefinition["source"], filePath
     ...(model !== undefined && { model }),
     ...(thinkingLevel !== undefined && { thinkingLevel: thinkingLevel as ThinkingLevel }),
     ...(tools !== undefined && { tools: parseTools(tools) }),
+    ...(extensions !== undefined && { extensions }),
   };
 }
 
@@ -82,7 +96,12 @@ async function readAgents(dir: string, source: AgentDefinition["source"]): Promi
       if (!(await stat(filePath)).isFile()) throw new Error("Not a regular file; link to a Markdown file instead.");
       result.agents.push(parseAgent(await readFile(filePath, "utf8"), source, filePath));
     } catch (error) {
-      result.diagnostics.push({ filePath, message: (error as Error).message });
+      result.diagnostics.push({
+        filePath,
+        message: (error as Error).message,
+        ...(source === "project" &&
+          error instanceof InvalidExtensionsError && { invalidProjectAgent: error.agentName }),
+      });
     }
   }
   return result;
@@ -129,6 +148,11 @@ export async function resolveAgent({
 }): Promise<AgentDefinition> {
   const named = discovery.agents.filter((agent) => agent.name === name);
   const agent = named.find((a) => a.source === "project") ?? named[0];
+  if (agent?.source !== "project") {
+    const invalid = discovery.diagnostics.find(({ invalidProjectAgent }) => invalidProjectAgent === name);
+    if (invalid)
+      throw new UnknownAgentError(`Invalid project agent "${name}" (${invalid.filePath}): ${invalid.message}`);
+  }
   if (!agent) {
     const available = discovery.agents.map((a) => `${a.name} (${a.source})`).join(", ") || "none";
     const skipped = describeSkipped(name, discovery.diagnostics);
