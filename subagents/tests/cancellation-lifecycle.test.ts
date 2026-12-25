@@ -10,15 +10,9 @@ import { expectGone, isAlive, killRecordedProcessesOnFinish, readPid } from "./s
 import { cancelOnceReady, startUntilReady, type StandIn } from "./support/run-agent.js";
 import { standInPi, type Step } from "./support/stand-in-pi.js";
 import { makeTempDir, writeFileIn } from "./support/temp-dir.js";
-import { stubTerminationTool } from "./support/windows-cleanup.js";
+import { exitsDuringCleanup, stubTerminationTool } from "./support/windows-cleanup.js";
 
 const partialWork: Step[] = [{ stdout: jsonl(assistantEnd("Half an answer")) }, { ready: true }, { hang: true }];
-const exitsDuringCleanup: Step[] = [
-  { stdout: jsonl(assistantEnd("Half an answer")) },
-  { ready: true },
-  { sleep: 300 },
-  { exit: 0 },
-];
 const partialResult = { partialOutput: "Half an answer", usage: { input: 10, output: 5, turns: 1 } };
 
 afterEach(() => vi.unstubAllEnvs());

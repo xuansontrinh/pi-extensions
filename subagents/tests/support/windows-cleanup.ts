@@ -2,7 +2,16 @@ import { chmod, copyFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { vi } from "vitest";
+import { assistantEnd, jsonl } from "./pi-events.js";
+import type { Step } from "./stand-in-pi.js";
 import { makeTempDir, writeFileIn } from "./temp-dir.js";
+
+export const exitsDuringCleanup: Step[] = [
+  { stdout: jsonl(assistantEnd("Half an answer")) },
+  { ready: true },
+  { sleep: 300 },
+  { exit: 0 },
+];
 
 const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 

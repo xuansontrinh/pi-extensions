@@ -29,8 +29,12 @@ const MODULE_PATH_VARIABLE = "PI_SUBAGENTS_PSMODULEPATH";
 /** The Windows launcher exits with this code when it could not start the command; the command itself never does. */
 const LAUNCH_FAILED_EXIT_CODE = 0x4c4e4348;
 
-const WINDOWS_LISTING =
-  "Get-CimInstance Win32_Process | ForEach-Object { '{0} {1} {2}' -f $_.ProcessId, $_.ParentProcessId, [long]($_.CreationDate.Ticks / 10000) }";
+export const WINDOWS_LISTING_ARGS = [
+  "-NoProfile",
+  "-NonInteractive",
+  "-Command",
+  "Get-CimInstance Win32_Process | ForEach-Object { '{0} {1} {2}' -f $_.ProcessId, $_.ParentProcessId, [long]($_.CreationDate.Ticks / 10000) }",
+] as const;
 
 export const isRunning = (child: ChildProcess) => child.exitCode === null && child.signalCode === null;
 
@@ -80,7 +84,7 @@ async function listProcesses(signal: AbortSignal): Promise<Map<number, Listed>> 
   const { stdout } = await until(
     promisify(execFile)(
       windows ? powershellPath() : "ps",
-      windows ? ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_LISTING] : ["-A", "-o", "pid=,ppid=,lstart="],
+      windows ? WINDOWS_LISTING_ARGS : ["-A", "-o", "pid=,ppid=,lstart="],
       { maxBuffer: 64 * 1024 * 1024, windowsHide: true, env: { ...process.env, LC_ALL: "C" }, signal, ...TOOL_TIMEOUT },
     ),
     signal,
