@@ -7,6 +7,10 @@ on:
         description: Run Windows diagnostics instead of the normal checks
         type: boolean
         default: false
+      windows_cancellation_attribution:
+        description: Run the bounded cancellation attribution experiment when Windows diagnostics are enabled
+        type: boolean
+        default: false
       scenario:
         description: Windows diagnostic scenario
         type: choice
@@ -82,8 +86,30 @@ jobs:
           cache-dependency-path: subagents/package-lock.json
       - run: npm --prefix subagents ci
       - name: Observe PowerShell and cancellation cleanup
+        if: ${{ !inputs.windows_cancellation_attribution }}
         working-directory: subagents
         env:
           WINDOWS_DIAGNOSTICS_SCENARIO: ${{ inputs.scenario }}
           WINDOWS_DIAGNOSTICS_REPETITIONS: ${{ inputs.repetitions }}
         run: npx vitest run tests/support/windows-diagnostics.run.ts --config vitest.windows-diagnostics.config.ts
+      - name: Attribute Windows cancellation leftovers
+        if: inputs.windows_cancellation_attribution
+        working-directory: subagents
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $status = 0
+          $attempt = 0
+          foreach ($round in 1..3) {
+            foreach ($mode in @('shared', 'split', '48', '56', '64', '72')) {
+              $env:WINDOWS_CANCELLATION_ATTRIBUTION = $mode
+              $attempt++
+              $report = @(& node node_modules/vitest/vitest.mjs run tests/cancellation-lifecycle.test.ts --config tests/support/windows-cancellation-attribution.config.ts 2>&1 | Where-Object { $_ -is [string] -and $_ -cmatch '^\{"outcome":' })
+              $code = $LASTEXITCODE
+              if ($report.Count -ne 1 -and $code -eq 0) { $code = 1 }
+              if ($status -eq 0 -and $code -ne 0) { $status = $code }
+              Write-Output "Attribution attempt ${attempt}: mode=$mode exit=$code"
+              if ($report.Count -eq 1) { Write-Output $report[0] }
+            }
+          }
+          exit $status

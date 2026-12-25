@@ -1,13 +1,13 @@
 import { existsSync, writeFileSync } from "node:fs";
 import { chmod, readdir } from "node:fs/promises";
 import { delimiter, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { isolateTempDir } from "./support/isolated-run.js";
 import { suiteTimeout } from "./support/ownership.js";
 import { assistantEnd, jsonl } from "./support/pi-events.js";
 import { expectGone, isAlive, killRecordedProcessesOnFinish, readPid } from "./support/processes.js";
-import { cancelOnceReady, startUntilReady, type StandIn } from "./support/run-agent.js";
+import { agent, cancelOnceReady, startUntilReady, type StandIn } from "./support/run-agent.js";
 import { standInPi, type Step } from "./support/stand-in-pi.js";
 import { makeTempDir, writeFileIn } from "./support/temp-dir.js";
 import { exitsDuringCleanup, stubTerminationTool } from "./support/windows-cleanup.js";
@@ -127,5 +127,27 @@ describe("runAgent cancellation that cannot confirm termination", () => {
     await cancelAndExpectUnconfirmed(standIn, tmp);
 
     expect(existsSync(terminationFinished)).toBe(true);
+  });
+
+  it.each([
+    ["an unrelated temporary file", "unexpected.txt", "unrelated contents"],
+    ["private instructions in a policy-named script", "__PSScriptPolicyTest_examplea.abc.ps1", agent.instructions],
+    ["private instructions in a policy-named module", "__PSScriptPolicyTest_exampleb.abc.psm1", agent.instructions],
+  ])("fails the cancellation cleanup check for %s", suiteTimeout, async (_description, name, contents) => {
+    const standIn = await standInPi(exitsDuringCleanup);
+    await stubTerminationTool("fails", join(standIn.dir, "termination-finished"));
+    const tmp = await isolateTempDir();
+    const preload = await writeFileIn(
+      standIn.dir,
+      "leave-temporary-file.mjs",
+      `import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(join(tmp, name))}, ${JSON.stringify(contents)});`,
+    );
+    const pi = { ...standIn.pi, args: ["--import", pathToFileURL(preload).href, ...standIn.pi.args] };
+
+    await expect(cancelAndExpectUnconfirmed({ ...standIn, pi }, tmp)).rejects.toMatchObject({
+      actual: expect.arrayContaining([expect.objectContaining({ name })]),
+      expected: [],
+    });
   });
 });
