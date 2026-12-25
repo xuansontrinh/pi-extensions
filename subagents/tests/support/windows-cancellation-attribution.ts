@@ -1,5 +1,5 @@
 import type { ChildProcess, SpawnOptions } from "node:child_process";
-import { existsSync, readdirSync, type Dirent } from "node:fs";
+import { existsSync, readdirSync, readFileSync, type Dirent } from "node:fs";
 import { rm } from "node:fs/promises";
 import { dirname, join, win32 } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -41,7 +41,7 @@ type Observed = {
   code?: number | null;
   tempAsExpected: boolean;
 };
-let gateImport: string | undefined;
+let gate: { preload: string; outcomePrefix: string } | undefined;
 let gatePipeError = false;
 let finishedFile: string | undefined;
 let childPid: number | undefined;
@@ -131,22 +131,25 @@ vi.mock("node:child_process", async (importOriginal) => {
       return actual.spawn(command, args, options);
     }
     const dir = dirs[role];
+    let toolArgs = args;
     if (dir) {
       const env = Object.fromEntries(
         Object.entries(options.env ?? process.env).filter(([name]) => !tempKeys.includes(name.toUpperCase())),
       );
       options = { ...options, env: { ...env, TEMP: dir, TMP: dir, TMPDIR: dir } };
-      if (role === "termination-tool" && gateImport) {
+      if (role === "termination-tool" && gate) {
         const stdio = options.stdio ?? "pipe";
         options.stdio = ["pipe", ...(Array.isArray(stdio) ? stdio.slice(1) : [stdio, stdio])];
-        options.env!.NODE_OPTIONS = `--import=${gateImport} ${env.NODE_OPTIONS ?? ""}`;
+        options.env!.NODE_OPTIONS = `--import=${gate.preload} ${env.NODE_OPTIONS ?? ""}`;
+        // If the preload defers exit, Node must not try to load /pid as its entry point.
+        toolArgs = ["-e", "0", "--", ...args];
       }
     }
-    const child = actual.spawn(command, args, options);
+    const child = actual.spawn(command, toolArgs, options);
     const entry = observe(role, child, options);
     if (role === "termination-tool") {
       entry.target = Number(args[args.findIndex((arg) => arg.toLowerCase() === "/pid") + 1]);
-      if (gateImport) child.stdin?.on("error", () => (gatePipeError = true));
+      if (gate) child.stdin?.on("error", () => (gatePipeError = true));
     }
     return child;
   };
@@ -173,35 +176,40 @@ vi.mock("./run-agent.js", async (importOriginal) => {
       const marker = join(standIn.dir, "termination-finished");
       finishedFile = marker;
       if (Number.isFinite(releaseAge)) {
-        // Keep the stub's real exit behind stdin EOF, but only after its original one-second delay and marker.
+        const outcomePrefix = join(standIn.dir, "termination-gate-");
         const preload = await writeFileIn(
           standIn.dir,
           "gate-taskkill.mjs",
           `
+import { writeFileSync } from "node:fs";
 import { basename } from "node:path";
 if (basename(process.execPath).toLowerCase() === "taskkill.exe") {
   const exit = process.exit.bind(process);
   process.exit = (code) => {
-    const fallback = setTimeout(() => exit(code), 750);
-    process.stdin.once("end", () => { clearTimeout(fallback); exit(code); });
+    const finish = (outcome) => {
+      writeFileSync(${JSON.stringify(outcomePrefix)} + process.pid, outcome);
+      exit(code);
+    };
+    const fallback = setTimeout(() => finish("fallback"), 750);
+    process.stdin.once("end", () => { clearTimeout(fallback); finish("released"); });
     process.stdin.resume();
   };
 }`,
         );
-        gateImport = pathToFileURL(preload).href;
+        gate = { preload: pathToFileURL(preload).href, outcomePrefix };
       }
       const { running, abort } = await actual.startUntilReady(standIn);
       childPid = (await standIn.readInvocation()).pid;
       cancelMs = now();
       abort();
-      const guide = gateImport
+      const guide = gate
         ? setInterval(() => {
             if (release || !existsSync(marker)) return;
             const listing = processes.findLast(
               ({ role, startMs, abortMs, exitMs }) =>
                 role === "listing" && startMs !== undefined && abortMs === undefined && exitMs === undefined,
             );
-            const tool = processes.findLast(({ role }) => role === "termination-tool");
+            const tool = processes.find(({ role }) => role === "termination-tool");
             if (listing?.startMs === undefined || !tool?.child.stdin?.writable || tool.exitMs !== undefined) return;
             const atMs = now();
             const age = atMs - listing.startMs;
@@ -262,6 +270,13 @@ function snapshot(roles: readonly Role[]) {
 function summarize() {
   const launcher = processes.find(({ role }) => role === "launcher");
   const tool = processes.find(({ role }) => role === "termination-tool");
+  const outcomeFile = gate && tool?.child.pid !== undefined ? `${gate.outcomePrefix}${tool.child.pid}` : undefined;
+  const gateAcknowledgment = outcomeFile && existsSync(outcomeFile) ? readFileSync(outcomeFile, "utf8") : undefined;
+  const gateOutcome = !gate
+    ? undefined
+    : gateAcknowledgment === "released" || gateAcknowledgment === "fallback"
+      ? gateAcknowledgment
+      : "unconfirmed";
   const abortedAtStop = processes.filter(
     ({ role, abortMs, exitMs }) =>
       role === "listing" &&
@@ -307,6 +322,7 @@ function summarize() {
     resultMatches,
     unclassified,
     release,
+    gateOutcome,
     gatePipeError,
     terminationTargetsLauncher,
     assertionMs: assertion?.atMs,
@@ -328,6 +344,7 @@ function summarize() {
     })),
     ownershipStopListingIds: abortedAtStop.map(({ id }) => id),
     guidedWindowMatched:
+      gateOutcome === "released" &&
       !gatePipeError &&
       abortedAtStop.some(({ id, abortMs, startMs, abortError }) => {
         if (id !== release?.listingId || !abortError || startMs === undefined || abortMs === undefined) return false;

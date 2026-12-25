@@ -30,7 +30,8 @@ const reporter: Reporter = {
     let outcome = "incomplete";
     if (process.platform !== "win32") outcome = "native-windows-required";
     else if (complete) {
-      const { cleanupAssertionFailed, policyPair } = report;
+      const { cleanupAssertionFailed, guidedWindowMatched, mode, policyPair } = report;
+      const guided = mode !== "shared" && mode !== "split";
       if (
         reason === "failed" &&
         result?.state === "failed" &&
@@ -44,7 +45,7 @@ const reporter: Reporter = {
         result?.state === "passed" &&
         Object.values(atAssertion).every((count) => count === 0)
       ) {
-        outcome = "no-leftovers";
+        outcome = guided && !guidedWindowMatched ? "guidance-missed" : "no-leftovers";
       } else {
         outcome = "different-failure";
       }
