@@ -1,4 +1,5 @@
 import type { ChildProcess } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -7,6 +8,7 @@ import { ownedLaunch, releaseLaunch } from "../src/process-ownership.js";
 import { runAgent } from "../src/runner.js";
 import { compilerScratchArea } from "../src/windows-scratch.js";
 import { createWindowsHost, decodedScript, type WindowsHost } from "./support/cleanup-harness.js";
+import { isolateTempDir } from "./support/isolated-run.js";
 import { agentEnd, assistantEnd, jsonl, sessionHeader, settled } from "./support/pi-events.js";
 import { runOptions } from "./support/run-agent.js";
 import { makeTempDir, writeFileIn } from "./support/temp-dir.js";
@@ -164,6 +166,28 @@ describe("resources of the simulated Windows launcher and job helper", { timeout
       expect(await readdir(area)).toEqual(["other"]);
     },
   );
+
+  it("cleans up files left by the periodic listing without redirecting the launcher or job helper", async () => {
+    const tmp = await isolateTempDir();
+    // Vitest restores stubs by spelling, but Windows treats TEMP and Temp as one key.
+    if (process.env.Temp !== tmp) vi.stubEnv("Temp", tmp);
+    const list = mocks.execFile.getMockImplementation()!;
+    mocks.execFile.mockImplementationOnce((file, args, options, callback) => {
+      writeFileSync(join(options.env.TEMP, "__PSScriptPolicyTest_listing.ps1"), "");
+      return list(file, args, options, callback);
+    });
+    const run = startRun("end");
+    const [directory] = run.compilerDirs;
+    const env = mocks.execFile.mock.calls[0]![2].env;
+    const tempVariables = Object.fromEntries(Object.entries(env).filter(([key]) => /^(?:TEMP|TMP|TMPDIR)$/i.test(key)));
+
+    expect(tempVariables).toEqual({ TEMP: directory, TMP: directory, TMPDIR: directory });
+    expect(mocks.spawn.mock.calls[0]![2].env.TEMP).toBe(tmp);
+    expect(mocks.spawn.mock.calls[1]![2].env).toBeUndefined();
+    expect(await run.finish("cancelled")).toMatchObject({ status: "cancelled" });
+    expect(await readdir(tmp)).toEqual([]);
+    expect(await readdir(area)).toEqual([]);
+  });
 
   it("reports a compiler directory it cannot remove, but not as instructions, and stops trying once it returns", async () => {
     removal.refusals = Number.POSITIVE_INFINITY;

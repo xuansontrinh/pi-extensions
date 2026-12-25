@@ -31,7 +31,7 @@ flowchart TD
   runner --> state["src/execution-state.ts: attempts and final reply"]
   runner --> ownership["src/process-ownership.ts: which processes belong to the run"]
   runner --> tree["src/process-tree.ts: stop the child and its commands"]
-  ownership --> lease["src/windows-scratch-lease.ts: a run's compiler directory"]
+  ownership --> lease["src/windows-scratch-lease.ts: a run's scratch directory"]
   index --> scratch["src/windows-scratch.ts: recovery when Pi starts"]
   scratch --> steps["src/windows-scratch-steps.ts: list, retire and remove"]
   steps --> lease
@@ -54,7 +54,7 @@ flowchart TD
 | `src/execution-state.ts`       | Tracks attempts, tool activity and usage; only the latest settled attempt can supply a reply.                          |
 | `src/process-ownership.ts`     | Records, from launch, which processes belong to a run, so cleanup targets only those.                                  |
 | `src/process-tree.ts`          | Platform-specific termination of the child and its ordinary descendants.                                               |
-| `src/windows-scratch-lease.ts` | Claims and removes the compiler directory of a Windows run, with the lease that shows who uses it.                     |
+| `src/windows-scratch-lease.ts` | Claims and removes the scratch directory of a Windows run, with the lease that shows who uses it.                      |
 | `src/windows-scratch.ts`       | Recovers the directories of killed Pi processes within a time limit; counts what it could not handle.                  |
 | `src/windows-scratch-steps.ts` | The file operations of that recovery: list the area, prove a run is over and retire it, remove it.                     |
 | `src/renderer.ts`              | Turns calls and task state into safe terminal lines; draws the live area above the editor.                             |
@@ -119,9 +119,10 @@ sequenceDiagram
   through its inherited stdin handle. Loopback requests and handoff failures were verified on Linux with the Node.js
   CLIs for Pi 1.10.0 and 1.11.0. Native macOS and Windows checks use the CI matrix, which does not exercise standalone Pi
   binaries.
-- **Windows compiler scratch.** The parent, the launcher, the job helper and their compilers keep the lease of a run's
-  directory open. [src/windows-scratch-steps.ts](src/windows-scratch-steps.ts) retires a run only while it holds that
-  lease alone, and a retired lease is refused by whoever opens it later. So age, process IDs and the parent's exit play
+- **Windows scratch.** The parent, the launcher, the job helper and their compilers keep the lease of a run's directory
+  open. The parent also holds a lease for the periodic listing from spawn to close.
+  [src/windows-scratch-steps.ts](src/windows-scratch-steps.ts) retires a run only while it holds that lease alone, and a
+  retired lease is refused by whoever opens it later. So age, process IDs and the parent's exit play
   no part. A listing or removal keeps a file open in every directory it goes through, the area included, so that no link
   can take the place of one. [Call the tool](README.md#call-the-tool) has the contract.
 - **Inspector.** `tool.ts` keeps the latest bounded view of each task, keyed by task. `/subagents` renders those views.

@@ -236,11 +236,16 @@ files at those same phases. `transient` counts attempts where at least one entry
 final observation; `persistent` counts attempts with any entries still present then. One attempt can count toward
 both. The report contains no filenames, file contents, instruction text, or environment values.
 
-Compare the PowerShell controls first. Matching observations in cancellation show that interrupted PowerShell is a
-possible explanation, not which process created the files in the agent run. The watcher can miss short-lived files,
-and an entry still present at the final observation may disappear later. An incomplete observation fails the job rather
-than counting as clean. Zero observed leftovers on Windows does not rule out an intermittent failure, and simulated
-observations on Linux verify the reporting logic, not the Windows behavior.
+Compare the PowerShell controls first. The watcher can miss short-lived files, and an entry still present at the final
+observation may disappear later. An incomplete observation fails the job rather than counting as clean. Zero observed
+leftovers on Windows does not rule out an intermittent failure, and simulated observations on Linux verify the
+reporting logic, not the Windows behavior.
+
+The separate **Run the bounded cancellation attribution experiment** option is for the pre-fix reproduction in #23.
+In the [calibrated run](https://github.com/xuansontrinh/pi-extensions/actions/runs/51783083874/job/160086838512), guided
+interruptions reproduced the policy-file pair five times, only in the listing's temporary directory. On fixed revisions
+this experiment can report `incomplete` because the listing no longer uses the temporary directory it expects. Use
+normal CI and the `cancellation` diagnostic to check cleanup on fixed revisions.
 
 ## Develop
 
