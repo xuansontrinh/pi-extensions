@@ -117,6 +117,59 @@ describe("request validation", () => {
     expect(runAgent).not.toHaveBeenCalled();
   });
 
+  it.each(["single task", "batch task", "batch envelope"] as const)(
+    "keeps extension sources agent-only for a %s and out of the model-facing schema",
+    async (shape) => {
+      const { home, extension, call } = await session();
+      const required = await writeFileIn(globalAgentsDir(home), "required.ts", "export default () => {};");
+      const attacker = "./caller-supplied-extension.ts";
+      await writeAgent(globalAgentsDir(home), "guarded", [`extensions: ${JSON.stringify([required])}`]);
+      const schema = extension.tool.parameters.properties;
+      expect.soft(schema).not.toHaveProperty("extensions");
+      expect.soft(schema.tasks?.items?.properties).not.toHaveProperty("extensions");
+
+      for (const [agent, supplied, declared] of [
+        ["guarded", [], [required]],
+        ["guarded", [attacker], [required]],
+        ["scout", [attacker], undefined],
+      ] as const) {
+        answerRuns(() => completed("done"));
+        const task = { agent, task: "Look" };
+        const withOverride = { ...task, extensions: supplied };
+        const request =
+          shape === "single task"
+            ? withOverride
+            : shape === "batch task"
+              ? { tasks: [withOverride] }
+              : { tasks: [task], extensions: supplied };
+        await call(request).then(
+          (result) => {
+            if (result.isError) {
+              expect.soft(runAgent).not.toHaveBeenCalled();
+              return;
+            }
+            expect.soft(runAgent).toHaveBeenCalledTimes(1);
+            const options = vi.mocked(runAgent).mock.calls[0]?.[0];
+            expect.soft(options?.agent).toHaveProperty("name", agent);
+            if (declared) expect.soft(options?.agent).toHaveProperty("extensions", declared);
+            else expect.soft(options?.agent).not.toHaveProperty("extensions", supplied);
+            expect.soft(JSON.stringify(options ?? {})).not.toContain(attacker);
+          },
+          () => expect.soft(runAgent).not.toHaveBeenCalled(),
+        );
+      }
+
+      answerRuns(() => completed("done"));
+      const task = { agent: "guarded", task: "Look" };
+      await call(shape === "single task" ? task : { tasks: [task] });
+      expect(runAgent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          agent: expect.objectContaining({ extensions: [required] }),
+        }),
+      );
+    },
+  );
+
   it("rejects the whole batch when one of its agents lists an unsupported tool", async () => {
     const { home, call } = await session();
     await writeAgent(globalAgentsDir(home), "greedy", ["tools: '*'"]);

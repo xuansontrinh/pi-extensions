@@ -1,5 +1,6 @@
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
+import { createEventBus } from "@earendil-works/pi-coding-agent";
 import { onTestFinished, vi } from "vitest";
 import extension from "../../index.js";
 import { DEFAULT_CONFIG } from "../../src/config.js";
@@ -144,6 +145,7 @@ export async function loadExtension() {
   const handlers = new Map<string, ((event: unknown, ctx: unknown) => unknown)[]>();
   const tools: RegisteredTool[] = [];
   const api: Record<string, unknown> = {
+    events: createEventBus(),
     registerTool: (tool: RegisteredTool) => tools.push(tool),
     on: (name: string, handler: (event: unknown, ctx: unknown) => unknown) =>
       handlers.set(name, [...(handlers.get(name) ?? []), handler]),

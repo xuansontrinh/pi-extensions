@@ -44,6 +44,7 @@ You are a scout. Report the files and functions involved, with line numbers. Do 
 | `model`         | no       | `provider/id`. Defaults to the parent session's model.                                                                  |
 | `thinkingLevel` | no       | `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. Defaults to the parent session's level. There is no alias. |
 | `tools`         | no       | Comma-separated string or list of built-in tools: `read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`, `powershell`.  |
+| `extensions`    | no       | [Required Pi extensions](#require-pi-extensions), as a YAML list of non-empty source strings.                           |
 
 A nonblank Markdown body is appended to the child's system prompt instead of Pi's project or global
 `APPEND_SYSTEM.md`. A blank body leaves Pi's normal discovery in place.
@@ -52,13 +53,52 @@ A nonblank Markdown body is appended to the child's system prompt instead of Pi'
 - A file that cannot be read or has invalid frontmatter is skipped. If a call names an agent that was not found, the
   error lists the agents that were, then each skipped file with the reason. A long list of skipped files is cut; a file
   named after the agent, such as `scout.md` for `scout`, comes first.
-- A project agent with the same name as a global one replaces it.
+- A project agent with the same name as a global one replaces it. An invalid `extensions` declaration on a named
+  project agent does not fall back to the global agent.
 
-Each child starts with a fresh conversation, the agent's instructions and its tools. User extensions, MCP, skills and
-prompt templates are disabled, so a child cannot delegate further. For nonblank instructions, only the bundled receiver
-is explicitly loaded. It confirms the handoff before the runner sends the task. The instruction text is never passed in
-arguments, environment variables, or temporary files. Pi's normal project instructions (`AGENTS.md`) still apply.
-This is not a sandbox: an agent with `bash`, `edit` or `write` can change files.
+Each child starts with a fresh conversation, the agent's instructions and its tools. Automatic user extension discovery,
+MCP, skills and prompt templates are disabled. Nonblank instructions use the bundled receiver, which confirms the
+handoff before the runner sends the task. The instruction text is never passed in arguments, environment variables,
+or temporary files. Pi's normal project instructions (`AGENTS.md`) still apply. This is not a sandbox: an agent with
+`bash`, `edit` or `write` can change files.
+
+### Require Pi extensions
+
+Put `extensions` in the agent file, not in the tool arguments. Omit it or use `[]` for the default isolation. For example:
+
+```yaml
+extensions:
+  - ./guard.ts
+  - /absolute/path/to/local-pi-package
+  - npm:@example/pi-guard@1.2.3
+  - git:github.com/example/pi-guard@v1
+```
+
+Relative paths start at the agent file's directory. Pi resolves local files, directories and remote package sources
+(such as npm and Git), installing and caching remote packages as it does for `pi --extension`. Only enabled extension
+entry points are forwarded, not the package's skills, prompt templates or themes. Pi's built-in extension sources
+are not accepted. Pin remote sources to versions or commits you have reviewed.
+
+A missing or empty source, an installation failure, or a child loader or factory failure stops that task before the
+model runs. Other tasks in the batch can still finish. Both JSON and RPC children can run guards that block `tool_call`,
+but loading a guard is not a sandbox or proof its later hooks work. Use guards that can run unattended: an RPC request
+for `confirm`, `select`, `input` or `editor` fails the task, even during startup. One-way UI updates are ignored;
+JSON mode keeps Pi's native non-interactive UI behavior.
+
+Agent-file extensions are supported starting with the Subagents revision that implements
+[issue #25](https://github.com/xuansontrinh/pi-extensions/issues/25), on Pi 1.10.0 and later. A parent Pi extension can
+check after initialization (for example in `session_start`):
+
+```ts
+let supportsAgentExtensions = false;
+pi.events.emit("subagents:capabilities", {
+  respond: ({ agentExtensions }: { agentExtensions?: boolean }) => {
+    supportsAgentExtensions = agentExtensions === true;
+  },
+});
+```
+
+The response is synchronous. If no extension responds, treat agent-file extensions as unsupported.
 
 ### Use a Loopwright role
 
@@ -98,8 +138,9 @@ truncated: the parent gets an error naming the limit and the complete results st
 **Cancellation.** Cancelling a call, quitting, reloading, or replacing the session closes the instruction pipe and
 stops the children and their ordinary descendant commands. Queued tasks never start. Cleanup shares an eight-second
 cancellation deadline. If the extension cannot confirm that commands stopped, the task is `failed` and says they may
-still be running. It keeps partial output and usage from complete records already received, even if the last record
-has no trailing newline.
+still be running. This includes a native package installation that does not finish by the deadline; further remote
+package runs in the same Pi process wait for it to finish. The task keeps partial output and usage from complete
+records already received, even if the last record has no trailing newline.
 
 **Windows compiler files.** On Windows, each run compiles a small launcher in a directory of its own under
 `%LOCALAPPDATA%\pi-subagents-compiler` and removes it at the end. If that cannot be confirmed, the task is `failed`, even
@@ -130,7 +171,10 @@ only the user sets them; the parent model cannot.
 
 Global agents are always available. A project agent runs only if Pi has an explicit trust decision recorded for the
 project, or you approve it in a prompt. Pi's implicit trust is not enough, and a non-interactive session refuses a
-project agent that has no explicit trust.
+project agent that has no explicit trust. The one-time approval lists absolute local paths and the declared remote
+sources. Review them before approving: packages may be downloaded and installed, and install scripts and extensions can
+execute code with your permissions. If any agent's required approval is refused or unavailable, no task in that batch
+resolves or installs its required extensions, and none launches.
 
 ## Watch and inspect
 

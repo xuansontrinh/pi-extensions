@@ -6,6 +6,7 @@ import {
   type ExtensionToolContext,
 } from "@earendil-works/pi-coding-agent";
 import { discoverAgents, resolveAgent, UnknownAgentError, type Discovery, type ProjectTrust } from "./agents.js";
+import { describeExtensionSource } from "./extensions.js";
 import { until } from "./process-ownership.js";
 import { resolveTask, type ResolvedTask } from "./resolve.js";
 import {
@@ -221,17 +222,20 @@ async function prepare(
   };
   const approve = ctx.hasUI
     ? (agent: AgentDefinition) =>
-        untilAborted(
-          () =>
-            ctx.ui.confirm(
-              "Run project agent?",
-              printable(
-                `The project agent "${agent.name}" from ${agent.filePath} is repo-controlled. Only continue for repositories you trust.`,
-              ),
-              { signal },
+        untilAborted(() => {
+          const message = [
+            printable(
+              `The project agent "${agent.name}" from ${agent.filePath} is repo-controlled. Only continue for repositories you trust.`,
             ),
-          signal,
-        )
+          ];
+          if (agent.extensions?.length) {
+            message.push(
+              "Required Pi extensions (may download and install packages and execute code with your permissions):",
+              ...agent.extensions.map((source) => `- ${printable(describeExtensionSource(agent.filePath, source))}`),
+            );
+          }
+          return ctx.ui.confirm("Run project agent?", message.join("\n"), { signal });
+        }, signal)
     : undefined;
 
   const agents = new Map<string, AgentDefinition | UnknownAgentError>();
@@ -267,6 +271,7 @@ function newView(id: string, item: Prepared): TaskView {
 }
 
 interface Run {
+  agentDir: string;
   cwd: string;
   projectTrusted: boolean;
   scheduler: Scheduler;
@@ -275,19 +280,26 @@ interface Run {
 }
 
 /** Returns the complete output, of which the tracked view keeps only the end. */
-async function runPrepared(item: Prepared, { cwd, projectTrusted, scheduler, signal, track }: Run): Promise<string> {
+async function runPrepared(
+  item: Prepared,
+  { agentDir, cwd, projectTrusted, scheduler, signal, track }: Run,
+): Promise<string> {
   if ("unknownAgent" in item) return "";
   const { agent, resolved, request } = item;
   let tools: ToolActivity[] = [];
   const start = () => {
-    track({ status: "running", startedAt: Date.now() });
+    const markRunning = () => track({ status: "running", startedAt: Date.now() });
+    const hasExtensions = !!agent.extensions?.length;
+    if (!hasExtensions) markRunning();
     return runAgent({
       agent,
+      agentDir,
       task: request.task,
       resolved,
       cwd,
       projectTrusted,
       signal,
+      ...(hasExtensions && { onStart: markRunning }),
       onProgress(progress) {
         tools = progress.tools;
         track({ ...progress, output: progress.output.slice(-MAX_VIEW_CHARS) });
@@ -407,6 +419,7 @@ export function createSubagentTool({ agentDir, config, scheduler, signal: sessio
         reportProgress();
         running = prepared.map((item, index) =>
           runPrepared(item, {
+            agentDir,
             cwd: ctx.cwd,
             projectTrusted: ctx.isProjectTrusted(),
             scheduler,

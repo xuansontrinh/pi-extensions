@@ -27,6 +27,7 @@ flowchart TD
   tool --> scheduler["src/scheduler.ts: concurrency and FIFO queue"]
   tool --> board["task board in tool.ts: latest state per task"]
   scheduler --> runner["src/runner.ts: one child Pi process"]
+  runner --> extensions["src/extensions.ts: declared extension sources"]
   runner --> events["src/events.ts: JSON event parser"]
   runner --> state["src/execution-state.ts: attempts and final reply"]
   runner --> ownership["src/process-ownership.ts: which processes belong to the run"]
@@ -50,6 +51,7 @@ flowchart TD
 | `src/resolve.ts`               | Resolves model and thinking level independently and checks the tool names.                                             |
 | `src/scheduler.ts`             | One concurrency limit across all calls of a session; FIFO queue; cancellation of queued work.                          |
 | `src/runner.ts`                | Launches one child with a fresh conversation, collects its events and returns a result; bounds cancellation.           |
+| `src/extensions.ts`            | Resolves only declared sources through Pi's package manager and requires an enabled entry point from each.             |
 | `src/events.ts`                | Parses the child's JSON event stream and rejects malformed records.                                                    |
 | `src/execution-state.ts`       | Tracks attempts, tool activity and usage; only the latest settled attempt can supply a reply.                          |
 | `src/process-ownership.ts`     | Records, from launch, which processes belong to a run, so cleanup targets only those.                                  |
@@ -75,7 +77,8 @@ sequenceDiagram
   Tool->>Tool: validate, discover agents, check trust, resolve
   Tool->>Sched: schedule each task
   Sched->>Run: start when capacity is free
-  Run->>Child: launch with fresh conversation and tools
+  Run->>Run: resolve required extension entry points
+  Run->>Child: launch with fresh conversation, tools and resolved extensions
   opt nonblank agent instructions
     Run->>Child: send instruction frame over inherited stdin
     Child-->>Run: receiver acknowledges handoff
@@ -93,6 +96,14 @@ sequenceDiagram
 
 - **Trust.** [Trust and permissions](README.md#trust-and-permissions) has the rules. `prepare` in
   [src/tool.ts](src/tool.ts) applies them to every agent of a call before any task starts, and says why.
+- **Required extensions.** The caller chooses agents and owns guard policy. After batch admission, the runner uses
+  Pi's temporary `--extension` cache, but forwards only resolved extension entry points with `--no-extensions`.
+  Remote-package runs in the same parent are serialized through child cleanup because Pi's temporary npm installs
+  share a mutable prefix. Pi's package resolver has no abort signal: cancellation prevents the next source and child
+  launch. If the cancellation deadline expires, the lock survives reload and stays held until the resolver settles.
+  It does not coordinate with other Pi processes.
+  The child relies on Pi's startup diagnostics for factory failures; it does not probe runtime hooks. The parent
+  advertises support via the [capability query](README.md#require-pi-extensions).
 - **Scheduling.** The limits come from `subagents.json`, never from the parent model. `execute` in
   [src/tool.ts](src/tool.ts) admits calls in submission order, including after one that leaves early.
 - **Results.** [Call the tool](README.md#call-the-tool) has the contract for replies and size limits. `src/tool.ts`

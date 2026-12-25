@@ -74,6 +74,45 @@ describe("discoverAgents", () => {
     expect(agents[0]?.tools).toBeUndefined();
   });
 
+  it("reads extension sources from frontmatter without resolving them during discovery", async () => {
+    const extensions = ["./guard.ts", "npm:@example/guard@1.2.3", "git:github.com/example/pi-guard@v1"];
+    const { agentDir, cwd } = await setup({
+      global: { "a.md": agentMarkdown(["name: a", "description: d", `extensions: ${JSON.stringify(extensions)}`]) },
+    });
+
+    const { agents, diagnostics } = await discoverAgents({ agentDir, cwd });
+
+    expect(diagnostics).toEqual([]);
+    expect(agents[0]).toMatchObject({ extensions });
+  });
+
+  it.each([
+    ["a scalar", "./guard.ts", /(?:list|array)/i],
+    ["null", "null", /(?:list|array)/i],
+    ["a mapping", "{guard: ./guard.ts}", /(?:list|array)/i],
+    ["a number in a list", "[./guard.ts, 42]", /string/i],
+    ["an empty string in a list", '[./guard.ts, ""]', /non[- ]?empty|blank/i],
+    ["a whitespace-only string in a list", '[./guard.ts, "  "]', /non[- ]?empty|blank/i],
+  ])(
+    "skips a definition with %s as its extension declaration and says how to fix it",
+    async (_case, value, expected) => {
+      const { agentDir, cwd, paths } = await setup({
+        global: {
+          "broken.md": agentMarkdown(["name: broken", "description: d", `extensions: ${value}`]),
+          "good.md": agentMarkdown(["name: good", "description: d"]),
+        },
+      });
+
+      const { agents, diagnostics } = await discoverAgents({ agentDir, cwd });
+
+      expect.soft(agents.map((agent) => agent.name)).toEqual(["good"]);
+      expect(diagnostics).toHaveLength(1);
+      expect(diagnostics[0]).toMatchObject({ filePath: paths["global:broken.md"] });
+      expect(diagnostics[0]?.message).toMatch(/extensions/i);
+      expect(diagnostics[0]?.message).toMatch(expected);
+    },
+  );
+
   it("finds project agents in .pi/agents of the working directory", async () => {
     const { agentDir, cwd, paths } = await setup({
       project: { "review.md": agentMarkdown(["name: review", "description: Reviews diffs"]) },
@@ -280,6 +319,20 @@ describe("resolveAgent", () => {
       );
     },
   );
+
+  it("reports an invalid project extension declaration instead of selecting the same-name global agent", async () => {
+    const { discovery: found, paths } = await discovery({
+      global: { "scout.md": globalScout },
+      project: {
+        "review-config.md": agentMarkdown(["name: scout", "description: project scout", "extensions: guard.ts"]),
+      },
+    });
+
+    const resolution = resolveAgent({ name: "scout", discovery: found, projectTrust: "explicit" });
+
+    await expect(resolution).rejects.toThrow(paths["project:review-config.md"]);
+    await expect(resolution).rejects.toThrow(/extensions.*(?:list|array)/is);
+  });
 
   it("rejects an unknown agent name and lists the available agents", async () => {
     const { discovery: found } = await discovery({
