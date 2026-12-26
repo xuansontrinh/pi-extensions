@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -36,7 +37,7 @@ const childScript = `
 `;
 
 async function startChild(mode: "exit-at-once" | "start-leaf-when-stopped") {
-  const marker = "shutdown-run";
+  const marker = randomUUID();
   const { child, dir } = await spawnMarkedChild(childScript, marker, (dir) => [
     mode,
     join(dir, "leaf.pid"),

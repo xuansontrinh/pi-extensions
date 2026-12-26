@@ -1,5 +1,15 @@
+import { spawn } from "node:child_process";
+import { rm } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { expectGone, isAlive, readPid } from "./support/processes.js";
+import {
+  expectGone,
+  expectStoppedAtRemoval,
+  isAlive,
+  readPid,
+  startNaming,
+  stopOnFinish,
+} from "./support/processes.js";
 import {
   expectCancelled,
   expectUnconfirmedCleanup,
@@ -90,4 +100,39 @@ describe("runAgent ownership of descendant commands", suiteTimeout, () => {
       expectUnconfirmedCleanup(await run.cancel());
     },
   );
+});
+
+// Removing the pid file simulates a startup interrupted before the process records its pid.
+describe.skipIf(windows)("ownership fixtures", () => {
+  it("have stopped an unrelated process with an unrecorded pid once a test ends", async () => {
+    const fixtureStarted = expectStoppedAtRemoval();
+    const pidFile = await startUnrelatedProcess();
+    fixtureStarted(dirname(pidFile), [await readPid(pidFile)]);
+    await rm(pidFile);
+  });
+
+  it("have stopped a command with a cleaned environment and an unrecorded pid once a test ends", async () => {
+    const fixtureStarted = expectStoppedAtRemoval();
+    const { dir, pi, leafPidFile } = await ownershipPi(hangingAfter({ holder: { scrubEnv: true } }));
+    // Without the runner, whose own cancellation could stop the command first.
+    stopOnFinish(spawn(pi.command, pi.args, { stdio: "ignore" }));
+    fixtureStarted(dir, [await readPid(leafPidFile)]);
+    await rm(leafPidFile);
+  });
+
+  it("have stopped the child of a run with an unrecorded pid once a test ends", async () => {
+    const fixtureStarted = expectStoppedAtRemoval();
+    // Starting a command on SIGTERM delays the child's exit, so a teardown that does not wait for it is noticed.
+    const standIn = await ownershipPi(hangingAfter({ spawnOnTerm: true }));
+    await startRun(standIn);
+    const pidFile = join(standIn.dir, "pi.pid");
+    fixtureStarted(standIn.dir, [await readPid(pidFile)]);
+    await rm(pidFile);
+  });
+
+  it("leave unrelated processes whose command lines name their directory running once a test ends", async () => {
+    const fixtureStarted = expectStoppedAtRemoval();
+    const { dir } = await ownershipPi([]);
+    fixtureStarted(dir, [], startNaming(dir));
+  });
 });

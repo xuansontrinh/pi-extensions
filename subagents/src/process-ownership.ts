@@ -77,6 +77,8 @@ interface Listed {
   ppid: number;
   /** Tells a process from a later one that reuses its pid. */
   started: number;
+  /** NaN when the listing shows no valid one, as always on Windows, which has no process groups. */
+  pgid: number;
 }
 
 function startListing(windows: boolean, signal: AbortSignal, directory?: string) {
@@ -91,7 +93,7 @@ function startListing(windows: boolean, signal: AbortSignal, directory?: string)
   try {
     listing = promisify(execFile)(
       windows ? powershellPath() : "ps",
-      windows ? WINDOWS_LISTING_ARGS : ["-A", "-o", "pid=,ppid=,lstart="],
+      windows ? WINDOWS_LISTING_ARGS : ["-A", "-o", "pid=,ppid=,lstart=,pgid="],
       { maxBuffer: 64 * 1024 * 1024, windowsHide: true, env, signal, ...TOOL_TIMEOUT },
     );
     return listing;
@@ -108,13 +110,16 @@ function startListing(windows: boolean, signal: AbortSignal, directory?: string)
 async function listProcesses(signal: AbortSignal, directory?: string): Promise<Map<number, Listed>> {
   const windows = process.platform === "win32";
   const { stdout } = await until(startListing(windows, signal, directory), signal);
+  // A Unix start time is always five words, so a missing group cannot take its year.
+  const row = windows ? /^\s*(\d+)\s+(\d+)\s*(.*?)\s*$/ : /^\s*(\d+)\s+(\d+)\s+(\S+(?:\s+\S+){4})(?:\s+(\d+)\s*$)?/;
   const listed = new Map<number, Listed>();
   for (const line of stdout.split(/\r?\n/)) {
-    const match = /^\s*(\d+)\s+(\d+)\s*(.*?)\s*$/.exec(line);
+    const match = row.exec(line);
     if (match)
       listed.set(Number(match[1]), {
         ppid: Number(match[2]),
         started: windows ? Number(match[3]) : Date.parse(match[3] ?? ""),
+        pgid: Number(match[4]),
       });
   }
   return listed;
@@ -170,6 +175,8 @@ export interface Ownership {
   readonly failure: Error | undefined;
   /** Every process recorded so far, whether or not it is still running. */
   readonly recorded: number[];
+  /** Unix: whether the latest successful listing shows the process in that process group. */
+  inGroup(pid: number, pgid: number): boolean;
   /**
    * Lists processes once, also looking for those that carry the run marker, and returns the owned ones in it.
    * Rejects once `signal` aborts, leaving nothing running.
@@ -529,6 +536,7 @@ function trackJob(marker: string, launcherPid: number): Job {
  */
 export function trackOwnership(child: ChildProcess, marker?: string, listingDirectory?: string): Ownership {
   const owned = new Map<number, number>();
+  let latest = new Map<number, Listed>();
   let listFailure: Error | undefined;
   let markerFailure: Error | undefined;
   let jobFailure: Error | undefined;
@@ -548,6 +556,7 @@ export function trackOwnership(child: ChildProcess, marker?: string, listingDire
     let listed = new Map<number, Listed>();
     try {
       listed = await listProcesses(signal, cleanup ? undefined : listingDirectory);
+      latest = listed;
       listFailure = undefined;
     } catch (error) {
       signal.throwIfAborted();
@@ -614,6 +623,7 @@ export function trackOwnership(child: ChildProcess, marker?: string, listingDire
     get recorded() {
       return [...owned.keys()];
     },
+    inGroup: (pid, pgid) => latest.get(pid)?.pgid === pgid,
     refresh: (signal = NEVER_ABORTED) => scan(true, signal),
     async probeJob(signal) {
       await job?.members(false, signal);

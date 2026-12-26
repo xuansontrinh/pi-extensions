@@ -141,7 +141,10 @@ async function terminateUnix(
     }
   };
   const signalGroup = (name: NodeJS.Signals) => alive && send(-pid, name);
-  const signalAll = (name: NodeJS.Signals, targets: number[]) => targets.forEach((target) => send(target, name));
+  // Pi abandons its orderly shutdown on a second SIGTERM, so a process that the group signal reached gets no other.
+  const signalOthers = (name: NodeJS.Signals, targets: number[], groupReached: boolean) => {
+    for (const target of targets) if (!groupReached || !owned.inGroup(target, pid)) send(target, name);
+  };
 
   // Listed before anything is signalled: once the child exits, its descendants no longer link to it. A listing that
   // stalls must not keep the child from being signalled, though.
@@ -154,17 +157,15 @@ async function terminateUnix(
   } finally {
     inspection.release();
   }
-  // Pi abandons its orderly shutdown on a second SIGTERM, so a child that the group signal reached gets no other.
-  const reached = signalGroup("SIGTERM");
-  signalAll("SIGTERM", reached ? found.filter((target) => target !== pid) : found);
+  signalOthers("SIGTERM", found, signalGroup("SIGTERM"));
   await waitForExit(exited, GRACE_MS, signal);
 
   // Descendants that ignore SIGTERM, or start during shutdown, outlive the child. Cleanup is only confirmed
   // once every recorded process has exited and a listing made after that finds no new one.
   const confirmBy = Date.now() + CONFIRM_MS;
   for (;;) {
-    signalGroup("SIGKILL");
-    signalAll("SIGKILL", await owned.refresh(signal));
+    const groupReached = signalGroup("SIGKILL");
+    signalOthers("SIGKILL", await owned.refresh(signal), groupReached);
     const running = owned.recorded.filter(isRunningProcess);
     if (running.length === 0 && !isRunning(child) && !(await startedNewProcess(owned, signal))) break;
     if (Date.now() >= confirmBy) {

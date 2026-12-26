@@ -1,12 +1,13 @@
 import type { ChildProcess } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { chmod } from "node:fs/promises";
 import { delimiter, join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { RUN_MARKER_VARIABLE } from "../src/process-ownership.js";
 import { terminateProcessTree } from "../src/process-tree.js";
 import { spawnMarkedChild } from "./support/marked-child.js";
-import { isAlive, readPid } from "./support/processes.js";
+import { blockFor, expectStoppedAtRemoval, isAlive, readPid, readPidSync, recordSignals } from "./support/processes.js";
 import { makeTempDir, writeFileIn } from "./support/temp-dir.js";
 
 // The grandchild ignores SIGTERM and records its pid only once that is in effect.
@@ -19,56 +20,129 @@ const grandchildScript = `
 const childScript = `
   const { spawn } = require("node:child_process");
   const { existsSync } = require("node:fs");
-  const [pidFile, exitWhenStarted] = process.argv.slice(1);
-  spawn(process.execPath, ["-e", ${JSON.stringify(grandchildScript)}, pidFile], { detached: true, stdio: "ignore" }).unref();
-  setInterval(() => { if (exitWhenStarted === "yes" && existsSync(pidFile)) process.exit(); }, 5);
+  const [pidFile, options] = process.argv.slice(1);
+  const { exitWhenStarted, sameGroup } = JSON.parse(options);
+  spawn(process.execPath, ["-e", ${JSON.stringify(grandchildScript)}, pidFile], { detached: !sameGroup, stdio: "ignore" }).unref();
+  setInterval(() => { if (exitWhenStarted && existsSync(pidFile)) process.exit(); }, 5);
 `;
 
-const blockFor = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-
-async function startChild(exitWhenStarted: boolean) {
-  const marker = "test-run";
+async function startChild(options: { exitWhenStarted?: boolean; sameGroup?: boolean } = {}) {
+  const marker = randomUUID();
   const { child, dir } = await spawnMarkedChild(childScript, marker, (dir) => [
     join(dir, "leaf.pid"),
-    exitWhenStarted ? "yes" : "no",
+    JSON.stringify(options),
   ]);
   const pidFile = join(dir, "leaf.pid");
-  if (!exitWhenStarted) return { child, marker, grandchild: await readPid(pidFile) };
+  if (!options.exitWhenStarted) return { child, dir, marker, grandchild: await readPid(pidFile) };
 
   // The child exits without the event loop noticing, as when it ends just as cancellation begins.
-  while (!existsSync(pidFile) || readFileSync(pidFile, "utf8") === "") blockFor(5);
+  const grandchild = readPidSync(pidFile);
   blockFor(300);
-  return { child, marker, grandchild: Number(readFileSync(pidFile, "utf8")) };
+  return { child, dir, marker, grandchild };
+}
+
+function expectStoppedIndividually(pid: number, targets: ReturnType<typeof recordSignals>) {
+  expect(targets("SIGTERM")).toContain(pid);
+  expect(targets("SIGKILL")).toContain(pid);
+  expect(isAlive(pid)).toBe(false);
 }
 
 describe.skipIf(process.platform === "win32")("terminateProcessTree descendants", () => {
   afterEach(() => vi.restoreAllMocks());
 
-  it("asks the child to stop only once, and a descendant in its own process group individually", async () => {
-    const { child, marker, grandchild } = await startChild(false);
-    const kill = vi.spyOn(process, "kill");
+  it.each([
+    ["its own process group individually", false],
+    ["the child's process group only through the group", true],
+  ])("asks the child to stop only once, and a descendant in %s", async (_name, sameGroup) => {
+    const { child, marker, grandchild } = await startChild({ sameGroup });
+    const targets = recordSignals();
 
     await terminateProcessTree(child, marker);
 
-    const asked = kill.mock.calls.filter(([, signal]) => signal === "SIGTERM").map(([target]) => target);
-    expect(asked).toEqual([-child.pid!, grandchild]);
-  });
-
-  it("has stopped a descendant that ignores SIGTERM by the time it resolves", async () => {
-    const { child, marker, grandchild } = await startChild(false);
-
-    await terminateProcessTree(child, marker);
-
+    expect(targets("SIGTERM")).toEqual(sameGroup ? [-child.pid!] : [-child.pid!, grandchild]);
     expect(isAlive(grandchild)).toBe(false);
   });
 
+  it("kills a surviving member of the child's process group through the group again, not individually", async () => {
+    const { child, marker, grandchild } = await startChild({ sameGroup: true });
+    const kill = process.kill.bind(process);
+    const targets = recordSignals();
+    vi.spyOn(process, "kill").mockImplementation((target, signal) => {
+      // The first request succeeds without effect, as when its members are still exiting at the next listing.
+      if (signal === "SIGKILL" && targets("SIGKILL").length === 1) return true;
+      return kill(target, signal as NodeJS.Signals);
+    });
+
+    await terminateProcessTree(child, marker);
+
+    expect(targets("SIGKILL").slice(0, 2)).toEqual([-child.pid!, -child.pid!]);
+    expect(isAlive(grandchild)).toBe(false);
+  });
+
+  it("signals a member of the child's process group individually when the group request is refused", async () => {
+    const { child, marker, grandchild } = await startChild({ sameGroup: true });
+    const kill = process.kill.bind(process);
+    const targets = recordSignals();
+    vi.spyOn(process, "kill").mockImplementation((target, signal) => {
+      if (target !== -child.pid! || signal === 0) return kill(target, signal as NodeJS.Signals);
+      throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });
+    });
+
+    await expect(terminateProcessTree(child, marker)).rejects.toThrow(/operation not permitted/);
+
+    expectStoppedIndividually(grandchild, targets);
+  });
+
+  it("signals a member of the process group of a child that already exited individually", async () => {
+    const { child, marker, grandchild } = await startChild({ sameGroup: true, exitWhenStarted: true });
+    await once(child, "exit");
+    const targets = recordSignals();
+
+    await terminateProcessTree(child, marker);
+
+    expectStoppedIndividually(grandchild, targets);
+  });
+
   it("stops a descendant in its own process group that outlives a child that already exited", async () => {
-    const { child, marker, grandchild } = await startChild(true);
+    const { child, marker, grandchild } = await startChild({ exitWhenStarted: true });
     expect(isAlive(grandchild)).toBe(true);
 
     await terminateProcessTree(child, marker);
 
     expect(isAlive(grandchild)).toBe(false);
+  });
+});
+
+describe.skipIf(process.platform === "win32")("marked child fixture", () => {
+  it("fails within its deadline when the pid file never appears", async () => {
+    const missing = join(await makeTempDir(), "leaf.pid");
+    const started = Date.now();
+
+    expect(() => readPidSync(missing, 100)).toThrow(`No pid in ${missing}`);
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
+
+  it("has stopped the child and its descendant once a test ends without stopping them", async () => {
+    const fixtureStarted = expectStoppedAtRemoval();
+    const { child, dir, grandchild } = await startChild();
+    fixtureStarted(dir, [child.pid!, grandchild]);
+  });
+
+  it("has stopped an orphaned descendant with an unrecorded pid, but no process of another run", async () => {
+    const marker = randomUUID();
+    const other = await spawnMarkedChild("setInterval(() => {}, 1000)", `${marker}-other`, () => []);
+    // Runs after the teardown of the run started below, but before that of the other run.
+    onTestFinished(() => expect(isAlive(other.child.pid!)).toBe(true));
+    const fixtureStarted = expectStoppedAtRemoval();
+    // The cleanup does not know this file name.
+    const { child, dir } = await spawnMarkedChild(childScript, marker, (dir) => [
+      join(dir, "unrecorded.pid"),
+      JSON.stringify({ exitWhenStarted: true }),
+    ]);
+    const orphan = await readPid(join(dir, "unrecorded.pid"));
+    fixtureStarted(dir, [orphan]);
+    await vi.waitFor(() => expect(child.exitCode).toBe(0), { timeout: 10_000 });
+    expect(isAlive(orphan)).toBe(true);
   });
 });
 
@@ -116,7 +190,7 @@ PATH="${process.env.PATH}" exec ps "$@"
 
   it("finds and stops a descendant whose parent exited before cancellation", async () => {
     await useStandInPs(true);
-    const { child, marker, grandchild } = await startChild(true);
+    const { child, marker, grandchild } = await startChild({ exitWhenStarted: true });
 
     await terminateAsOnMacOs(child, marker);
 
@@ -125,7 +199,7 @@ PATH="${process.env.PATH}" exec ps "$@"
 
   it("reports unconfirmed cleanup when the environments cannot be listed", async () => {
     await useStandInPs(false);
-    const { child, marker, grandchild } = await startChild(false);
+    const { child, marker, grandchild } = await startChild();
 
     await expect(terminateAsOnMacOs(child, marker)).rejects.toThrow(/ps/);
 

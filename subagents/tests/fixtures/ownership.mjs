@@ -11,13 +11,20 @@ async function waitFor(dir, name) {
   while (!exists(dir, name)) await sleep(10);
 }
 
-function startLeaf(dir, { scrubEnv = false, hold = false, ignoreTerm = false } = {}) {
-  spawn(process.execPath, [self, "leaf", dir, String(ignoreTerm)], {
+function start(role, dir, option, { hold = false, env = process.env } = {}) {
+  const child = spawn(process.execPath, [self, role, dir, option], {
     detached: true,
-    // Windows needs SystemRoot to start node; it is undefined, and so skipped, elsewhere.
-    env: scrubEnv ? { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot } : process.env,
+    env,
     stdio: ["ignore", hold ? "inherit" : "ignore", hold ? "inherit" : "ignore"],
-  }).unref();
+  });
+  writeFileSync(join(dir, `${role}.spawned`), String(child.pid));
+  child.unref();
+}
+
+function startLeaf(dir, { scrubEnv = false, hold, ignoreTerm = false } = {}) {
+  // Windows needs SystemRoot to start node; it is undefined, and so skipped, elsewhere.
+  const env = scrubEnv ? { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot } : process.env;
+  start("leaf", dir, String(ignoreTerm), { hold, env });
 }
 
 const [role, ...args] = process.argv.slice(2);
@@ -47,11 +54,7 @@ if (role === "leaf") {
   for (const step of steps) {
     if ("stdout" in step) await write(process.stdout, step.stdout);
     else if ("holder" in step) {
-      const { hold = false } = step.holder;
-      spawn(process.execPath, [self, "intermediate", dir, JSON.stringify(step.holder)], {
-        detached: true,
-        stdio: ["ignore", hold ? "inherit" : "ignore", hold ? "inherit" : "ignore"],
-      }).unref();
+      start("intermediate", dir, JSON.stringify(step.holder), { hold: step.holder.hold });
       await waitFor(dir, "intermediate-exited");
     } else if ("spawnOnTerm" in step) {
       process.on("SIGTERM", async () => {
