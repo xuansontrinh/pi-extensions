@@ -108,6 +108,10 @@ sequenceDiagram
   [src/tool.ts](src/tool.ts) admits calls in submission order, including after one that leaves early.
 - **Results.** [Call the tool](README.md#call-the-tool) has the contract for replies and size limits. `src/tool.ts`
   builds what the parent receives and the task details; the display reads both and changes neither.
+- **Child events.** `src/events.ts` checks messages of known roles and the tool results of a turn summary against Pi's
+  message types, and ignores unknown roles and event types. Execution events, tool result messages and turn summaries can
+  describe the same call. Each of them makes `src/execution-state.ts` wait for a fresh reply, but only execution events
+  count as tool activity on display.
 - **Transcript.** The conversation holds a fixed label for each call and one group of results per parent turn; progress
   goes to a widget above the editor. `index.ts` adds the group in Pi's `turn_end`; [src/transcript.ts](src/transcript.ts)
   finds what belongs in it, live and restored, and [src/renderer.ts](src/renderer.ts) draws it.

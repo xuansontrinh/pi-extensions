@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { parse, updatesReporting } from "./support/parse-events.js";
-import { agentEnd, assistantEnd, jsonl, settled } from "./support/pi-events.js";
+import { agentEnd, assistantEnd, jsonl, settled, toolResult, turnEnd } from "./support/pi-events.js";
 import { runToEnd } from "./support/run-agent.js";
 
 const malformedEvent = (record: unknown) => ({ type: "malformed", line: JSON.stringify(record) });
@@ -16,6 +16,8 @@ const expectFailedAsMalformed = (result: Awaited<ReturnType<typeof runToEnd>>) =
 const update = updatesReporting({ input: 39, output: 7, cost: { total: 0.07 } });
 
 const toolCall = { type: "toolCall", id: "call_1", name: "bash", arguments: { command: "ls" } };
+const text = { type: "text", text: "ok" };
+const image = { type: "image", data: "", mimeType: "image/png" };
 const malformedReply = { role: "assistant", content: [null], usage: { input: 1, output: -1 } };
 const notAssistant = [
   ["a user role", { role: "user", content: [], usage: {} }],
@@ -184,38 +186,84 @@ describe("nested updates", () => {
 });
 
 describe("known message roles", () => {
-  const roles = [
-    ["user", "user"],
-    ["toolResult", "toolResult"],
-    ["system", "system"],
-    ["custom", "custom"],
+  const messageTypes = ["message_start", "message_end"];
+
+  it.each(["user", "system", "custom"])("rejects a %s message with null content", (role) => {
+    for (const type of messageTypes) expectMalformed({ type, message: { role, content: null } });
+  });
+
+  it.each(
+    messageTypes.flatMap((type): [string, string, unknown][] => [
+      [type, "an image", [image]],
+      [type, "text and an image", [text, image]],
+      [type, "a thinking block", [{ type: "thinking", thinking: "considering" }]],
+    ]),
+  )("rejects a system %s holding %s, even when a valid answer follows", async (type, _name, content) => {
+    const record = { type, message: { role: "system", content } };
+    expectMalformed(record);
+
+    expectFailedAsMalformed(await runWithFinalAnswer(record));
+  });
+
+  it.each([
+    ["empty text", ""],
+    ["a string", "Be brief"],
+    ["text blocks", [text, text]],
+  ])("ignores a system message holding %s", (_name, content) => {
+    expect(parse(...messageTypes.map((type) => ({ type, message: { role: "system", content } })))).toEqual([]);
+  });
+
+  it("ignores an unknown role named like an object property", () => {
+    expect(parse({ type: "message_end", message: { role: "constructor", content: null } })).toEqual([]);
+  });
+});
+
+describe("tool results", () => {
+  const reports = [
+    ["message_start", (result: unknown) => ({ type: "message_start", message: result })],
+    ["message_end", (result: unknown) => ({ type: "message_end", message: result })],
+    ["turn_end", (result: unknown) => turnEnd(assistantEnd("x").message, toolResult(), result)],
   ] as const;
 
-  it.each(roles)("rejects a %s message with null content", (_name, role) => {
-    for (const type of ["message_start", "message_end"]) {
-      expectMalformed({ type, message: { role, content: null } });
-    }
+  it.each([
+    ["no call id", { toolCallId: undefined }],
+    ["a numeric call id", { toolCallId: 1 }],
+    ["no tool name", { toolName: undefined }],
+    ["a numeric tool name", { toolName: 7 }],
+    ["no isError", { isError: undefined }],
+    ["a string isError", { isError: "false" }],
+    ["no timestamp", { timestamp: undefined }],
+    ["a string timestamp", { timestamp: "1" }],
+    ["no content", { content: undefined }],
+    ["null content", { content: null }],
+    ["a bare string as content", { content: "text" }],
+    ["an unknown content block", { content: [{ type: "hologram" }] }],
+    ["negative usage", { usage: { input: -1 } }],
+  ])("rejects a result with %s in a message start, a message end and a turn summary", (_name, overrides) => {
+    expectMalformed(...reports.map(([, report]) => report(toolResult(overrides))));
   });
 
-  it("rejects a tool result whose content is a bare string or whose usage is negative", () => {
-    const bare = { type: "message_end", message: { role: "toolResult", content: "text" } };
-    const costly = { type: "message_end", message: { role: "toolResult", content: [], usage: { input: -1 } } };
-
-    expectMalformed(bare, costly);
-  });
-
-  it("ignores a tool result with valid content and an unknown role named like an object property", () => {
-    const result = { type: "message_end", message: { role: "toolResult", content: [{ type: "text", text: "ok" }] } };
-    const inherited = { type: "message_end", message: { role: "constructor", content: null } };
-
-    expect(parse(result, inherited)).toEqual([]);
-  });
+  it.each(reports)(
+    "fails a run whose %s holds a result without a call id despite a final answer",
+    async (_name, report) => {
+      expectFailedAsMalformed(await runWithFinalAnswer(report(toolResult({ toolCallId: undefined }))));
+    },
+  );
 
   it("fails a run that holds a tool result with null content after the answer", async () => {
-    const malformed = { type: "message_end", message: { role: "toolResult", content: null } };
+    const malformed = { type: "message_end", message: toolResult({ content: null }) };
     expectFailedAsMalformed(
       await runToEnd([{ stdout: jsonl(assistantEnd("Earlier"), malformed, agentEnd(), settled()) }]),
     );
+  });
+
+  it.each(reports)("accepts a %s holding valid results", (_name, report) => {
+    const events = parse(
+      report(toolResult()),
+      report(toolResult({ content: [text, image], isError: true, usage: { input: 1 } })),
+    );
+
+    expect(events).not.toContainEqual(expect.objectContaining({ type: "malformed" }));
   });
 });
 

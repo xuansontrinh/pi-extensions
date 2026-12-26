@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { malformedMessageRecords } from "./support/malformed-records.js";
 import { parse, updatesReporting } from "./support/parse-events.js";
-import { agentEnd, assistantEnd } from "./support/pi-events.js";
+import { agentEnd, assistantEnd, toolResult, turnEnd } from "./support/pi-events.js";
 
 const update = updatesReporting({ input: 100, output: 1, cost: { total: 0.5 } });
 
@@ -15,6 +15,8 @@ describe("createEventParser validation", () => {
     ["an update without its event", update(undefined)],
     ["an update with invalid usage", update({ type: "text_delta", contentIndex: 0, delta: "a" }, [])],
     ["a text_delta with an unsafe index", update({ type: "text_delta", contentIndex: 2 ** 53, delta: "a" })],
+    ["a turn_end without tool results", { type: "turn_end", message: assistantEnd("x").message }],
+    ["a turn_end with a user message as a tool result", turnEnd({}, toolResult({ role: "user" }))],
     ...malformedMessageRecords,
   ];
 

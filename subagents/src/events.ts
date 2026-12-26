@@ -14,6 +14,8 @@ export type SubagentEvent =
   | { type: "tool_start"; id: string; name: string; args: unknown }
   | { type: "tool_update"; id: string; name: string }
   | { type: "tool_end"; id: string; name: string; isError: boolean }
+  /** Carries no call details, because tool activity is counted from the execution events. */
+  | { type: "tool_result" }
   | {
       type: "assistant_message";
       text: string;
@@ -82,21 +84,32 @@ function usageOf(usage: unknown): MessageUsage | undefined {
   };
 }
 
+const isTextBlock = (part: unknown) => isRecord(part) && part.type === "text" && typeof part.text === "string";
+
 const isMediaBlock = (part: unknown) =>
-  isRecord(part) &&
-  ((part.type === "text" && typeof part.text === "string") ||
-    (part.type === "image" && typeof part.data === "string" && typeof part.mimeType === "string"));
+  isTextBlock(part) ||
+  (isRecord(part) && part.type === "image" && typeof part.data === "string" && typeof part.mimeType === "string");
 
 const isMediaContent = (content: unknown) => Array.isArray(content) && content.every(isMediaBlock);
 
 const hasTextOrMedia = ({ content }: Json) => typeof content === "string" || isMediaContent(content);
 
+const isToolResult = (message: unknown) =>
+  isRecord(message) &&
+  message.role === "toolResult" &&
+  typeof message.toolCallId === "string" &&
+  typeof message.toolName === "string" &&
+  typeof message.isError === "boolean" &&
+  typeof message.timestamp === "number" &&
+  isMediaContent(message.content) &&
+  (message.usage === undefined || usageOf(message.usage) !== undefined);
+
 /** Rules of the known roles other than assistant; any other role is custom and is not inspected. */
 const MESSAGE_RULES: Record<string, (message: Json) => boolean> = {
-  system: hasTextOrMedia,
+  system: ({ content }) => typeof content === "string" || (Array.isArray(content) && content.every(isTextBlock)),
   user: hasTextOrMedia,
   custom: hasTextOrMedia,
-  toolResult: ({ content, usage }) => isMediaContent(content) && (usage === undefined || usageOf(usage) !== undefined),
+  toolResult: isToolResult,
 };
 
 function isContentBlock(part: unknown): part is Json {
@@ -226,7 +239,8 @@ function toEvent(line: string, observe?: (record: Json) => void): SubagentEvent 
       }
       if (message.role !== "assistant") {
         const rule = Object.hasOwn(MESSAGE_RULES, message.role) ? MESSAGE_RULES[message.role] : undefined;
-        return rule && !rule(message) ? { type: "malformed", line } : undefined;
+        if (rule && !rule(message)) return { type: "malformed", line };
+        return message.role === "toolResult" ? { type: "tool_result" } : undefined;
       }
       if (event.type === "message_end") return assistantMessage(message, line);
       const text = blockTexts(message.content);
@@ -244,6 +258,11 @@ function toEvent(line: string, observe?: (record: Json) => void): SubagentEvent 
       return { type: "agent_start" };
     case "turn_start":
       return { type: "turn_start" };
+    case "turn_end": {
+      const { toolResults } = event;
+      if (!Array.isArray(toolResults) || !toolResults.every(isToolResult)) return { type: "malformed", line };
+      return toolResults.length > 0 ? { type: "tool_result" } : undefined;
+    }
     case "agent_end":
       return typeof event.willRetry === "boolean"
         ? { type: "agent_end", willRetry: event.willRetry }

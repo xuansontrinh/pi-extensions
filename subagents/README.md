@@ -132,6 +132,10 @@ combine `agent`/`task` with `tasks`.
 order, one object per task with `agent` and `status` (`completed`, `failed` or `cancelled`), plus `output` (the reply)
 or `error`. One failing task does not discard the others. An unknown agent name fails only its own task in a batch.
 
+**Incomplete replies.** A reply counts as final only if no tool activity follows it, including a tool result on its own.
+Otherwise the task is `failed` and keeps the earlier text as partial output. A malformed event from the child also fails
+the task, even if a complete reply follows it.
+
 **Size limit.** Pi limits tool output to 50 KB and 2,000 lines. A reply, or a serialized batch, over either limit is not
 truncated: the parent gets an error naming the limit and the complete results stay in the tool details.
 

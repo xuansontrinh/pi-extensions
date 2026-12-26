@@ -88,9 +88,10 @@ export function createExecutionState() {
           case "tool_start":
           case "tool_update":
           case "tool_end":
+          case "tool_result":
             if (phase !== "running") startAttempt();
             attempt.awaitsReply = true;
-            if (event.type !== "tool_update") recordTool(event);
+            if (event.type === "tool_start" || event.type === "tool_end") recordTool(event);
             break;
           case "agent_start":
             startAttempt();

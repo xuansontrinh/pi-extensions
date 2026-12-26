@@ -5,7 +5,7 @@ import { runAgent, type RunOptions } from "../src/runner.js";
 import { expectInputPipesReleased, expectPipeFailure, startBreakablePipe } from "./support/instruction-pipes.js";
 import { malformedMessageRecords } from "./support/malformed-records.js";
 import { suiteTimeout } from "./support/ownership.js";
-import { agentEnd, assistantEnd, jsonl, settled } from "./support/pi-events.js";
+import { agentEnd, assistantEnd, jsonl, settled, toolResult } from "./support/pi-events.js";
 import { expectGone } from "./support/processes.js";
 import { agent, cancelOnceReady, runOptions, runToEnd, type StandIn } from "./support/run-agent.js";
 import { standInPi, type Step } from "./support/stand-in-pi.js";
@@ -49,6 +49,7 @@ describe("runAgent attempt boundaries", () => {
   const starts = [
     ["agent_start", { type: "agent_start" }],
     ["an assistant message_start", { type: "message_start", message: { role: "assistant", content: [] } }],
+    ["a tool result", { type: "message_end", message: toolResult() }],
   ] as const;
 
   it.each(starts)("a settled reply cannot succeed once %s begins another attempt", async (_name, start) => {
