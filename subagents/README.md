@@ -132,9 +132,10 @@ combine `agent`/`task` with `tasks`.
 order, one object per task with `agent` and `status` (`completed`, `failed` or `cancelled`), plus `output` (the reply)
 or `error`. One failing task does not discard the others. An unknown agent name fails only its own task in a batch.
 
-**Incomplete replies.** A reply counts as final only if no tool activity follows it, including a tool result on its own.
-Otherwise the task is `failed` and keeps the earlier text as partial output. A malformed event from the child also fails
-the task, even if a complete reply follows it.
+**Incomplete replies.** After any tool activity, including a tool result on its own, the task needs a later complete
+reply. If none follows, it is `failed` and keeps the earlier text as partial output. A reply that only the child's
+summary of the run holds does not count. A malformed event from the child also fails the task, even if a complete reply
+follows it.
 
 **Size limit.** Pi limits tool output to 50 KB and 2,000 lines. A reply, or a serialized batch, over either limit is not
 truncated: the parent gets an error naming the limit and the complete results stay in the tool details.
@@ -206,8 +207,13 @@ usage and cost stay those of the task itself, even if the extension copies detai
 For this, the session holds a record of how each call ended, without the reply. The group uses it only if the reply, the
 call's own details and, without those, the agent, task, model and thinking level that the parent asked for agree with
 it. Otherwise it shows the reply once, says that the individual task statuses are unavailable and counts the call as
-neither completed nor failed. Details or records with a value that cannot be read, because another extension replaced it
-with a property that throws, do not stop the display. Such a value proves nothing, and the others still have to agree.
+neither completed nor failed.
+
+A saved value that cannot be read, because another extension replaced it with a property that throws, does not stop the
+display. It proves nothing, and the other values still have to agree. If it is the mark that tells an error from a
+success, the status is shown only if the reply and one of the two are on record together. If it is the list of results
+that a group shows, that group stays empty. Its turn is shown by the next group, or by a new one once the next parent
+turn ends or the session is resumed.
 
 Replies are checked apart from the statuses. If they are the ones on record, and the call's own details do not
 contradict that, replies and errors over the size limit are still shown without statuses, and so is the partial reply of

@@ -2,6 +2,7 @@ import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-a
 import { SUBAGENT_TOOL } from "./tool.js";
 import {
   digestOf,
+  listIn,
   outcomesOf,
   readCall,
   valueIn,
@@ -94,7 +95,7 @@ const recordsOf = (entries: SessionEntry[], ownPlace: CallPlace): CallDetails[] 
 function countShown(turns: Turn[], entries: SessionEntry[]): number {
   const grouped = new Set<unknown>(
     entries.flatMap((entry) =>
-      entry.type === "custom" && entry.customType === GROUP_ENTRY && Array.isArray(entry.data) ? entry.data : [],
+      entry.type === "custom" && entry.customType === GROUP_ENTRY ? (listIn(entry, "data") ?? []) : [],
     ),
   );
   return turns.findLastIndex((turn) => resultsIn(turn).some(({ id }) => grouped.has(id))) + 1;
@@ -119,16 +120,11 @@ export function shownTurns(session: Session, group: SessionEntry): Turn[] {
 export const savedResults = (turn: Turn): CallResult[] =>
   resultsIn(turn).map(({ message, position }) => {
     const place: CallPlace = { replyId: turn.replyId, position };
-    const { content, isError } = message;
-    const details = valueIn(message, "details");
-    return verifyCall(
-      { content, isError, details },
-      {
-        records: recordsOf(turn.entries, place),
-        hasOwnDetails: isPlace(valueIn(details, "place"), place),
-        request: turn.calls[position]!.arguments,
-      },
-    );
+    return verifyCall(message, {
+      records: recordsOf(turn.entries, place),
+      hasOwnDetails: isPlace(valueIn(valueIn(message, "details"), "place"), place),
+      request: valueIn(turn.calls[position], "arguments"),
+    });
   });
 
 /** The results of the subagent calls of the parent's latest reply, in the order of the calls. */
@@ -148,7 +144,7 @@ export const isSavedRun = (session: Session, args: unknown) =>
       reply &&
       reply.stopReason !== "error" &&
       reply.stopReason !== "aborted" &&
-      reply.content.some((block) => block.type === "toolCall" && block.arguments === args)
+      reply.content.some((block) => block.type === "toolCall" && valueIn(block, "arguments") === args)
     );
   });
 

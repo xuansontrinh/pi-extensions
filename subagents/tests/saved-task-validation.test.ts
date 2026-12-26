@@ -4,7 +4,7 @@ import { expect, it } from "vitest";
 import { describeCall, renderGroup, unchangedDetails } from "../src/renderer.js";
 import { describeOutcomes, GROUP_ENTRY, OUTCOMES_ENTRY, savedResults, shownTurns } from "../src/transcript.js";
 import { NOW, taskView } from "./support/inspection.js";
-import { unreadable, withUnreadable } from "./support/outcomes.js";
+import { groupWithoutStatuses, unreadable, withUnreadable } from "./support/outcomes.js";
 
 const REPLY = "Tokens expire late";
 const request = { agent: "scout", task: "Review auth" };
@@ -18,7 +18,7 @@ interface Changes {
   changeMessage?: (message: any) => any;
 }
 
-/** Saves a call and its result, and returns what renders their group. */
+/** Leaves the rendering to the caller, so that a limit on its duration does not include the time that saving takes. */
 function savedGroup({ requested = request, changeRecord, changeMessage = (message) => message }: Changes = {}) {
   const session = SessionManager.inMemory("/project");
   const call = fauxToolCall("subagent", requested, { id: "call-1" });
@@ -38,13 +38,6 @@ function savedGroup({ requested = request, changeRecord, changeMessage = (messag
   const group = session.getEntry(session.appendCustomEntry(GROUP_ENTRY, [resultId]))!;
   return () => renderGroup(shownTurns(session, group).flatMap(savedResults), { expanded: true });
 }
-
-const withoutStatus = [
-  "Subagents: 1 call without statuses",
-  "",
-  "Result of the call (individual task statuses are unavailable)",
-  REPLY,
-];
 
 it("a malformed task of four million characters does not hold up the group, which shows the reply once", () => {
   const render = savedGroup({
@@ -67,13 +60,13 @@ it("a result whose details cannot be read keeps its status only if the request c
 
   expect(rows[0]).toBe("Subagents: 1 completed");
   expect(rows).toEqual(savedGroup()());
-  expect(savedGroup({ changeMessage, requested: otherRequest })()).toEqual(withoutStatus);
+  expect(savedGroup({ changeMessage, requested: otherRequest })()).toEqual(groupWithoutStatuses(REPLY));
 });
 
 it("a record whose data cannot be read leaves the reply, shown once and without a status", () => {
   const changeRecord = (entry: SessionEntry) => void Object.defineProperty(entry, "data", unreadable);
 
-  expect(savedGroup({ changeRecord })()).toEqual(withoutStatus);
+  expect(savedGroup({ changeRecord })()).toEqual(groupWithoutStatuses(REPLY));
 });
 
 it("a model that cannot be read does not pass for the missing one of a task without a model", () => {
@@ -82,5 +75,5 @@ it("a model that cannot be read does not pass for the missing one of a task with
 
   const changeMessage = (message: unknown) => withUnreadable(message, "details.tasks.0.model");
   expect(savedGroup({ requested: otherRequest })()[0]).toBe("Subagents: 1 completed");
-  expect(savedGroup({ requested: otherRequest, changeMessage })()).toEqual(withoutStatus);
+  expect(savedGroup({ requested: otherRequest, changeMessage })()).toEqual(groupWithoutStatuses(REPLY));
 });

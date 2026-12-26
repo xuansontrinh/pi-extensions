@@ -5,6 +5,7 @@ import { completed, failed } from "./support/delegation.js";
 import {
   countsIn,
   expectOneGroup,
+  openPi,
   openSavedPi,
   overlappingCalls,
   rewriteResults,
@@ -13,7 +14,16 @@ import {
   tasks,
   type Pi,
 } from "./support/display.js";
-import { inEveryView, interceptExit, noticesIn, statusesIn, statusIn, type Session } from "./support/outcomes.js";
+import { scoutHome } from "./support/inspection.js";
+import {
+  inEveryView,
+  interceptExit,
+  noticesIn,
+  statusesIn,
+  statusIn,
+  unreadable,
+  type Session,
+} from "./support/outcomes.js";
 
 vi.mock("../src/runner.js");
 
@@ -175,6 +185,30 @@ describe("the outcome record of a call", { timeout: 30_000 }, () => {
     });
   });
 });
+
+it("a blocked call keeps its text and the next outcome if its error flag cannot be read when recorded", async () => {
+  const blockFirst: ExtensionFactory = (pi) => {
+    pi.on("tool_call", ({ input }) =>
+      "task" in input && input.task === tasks[0] ? { block: true, reason: "Blocked by policy" } : undefined,
+    );
+    const setFlag = (message: object, flag: PropertyDescriptor) => {
+      if ("toolCallId" in message && message.toolCallId === "call-1") {
+        Object.defineProperty(message, "isError", { configurable: true, ...flag });
+      }
+    };
+    // The subagent extension gets the same object in between. Pi itself could not go on without the flag.
+    pi.on("message_start", ({ message }) => setFlag(message, unreadable));
+    pi.on("message_end", ({ message }) => setFlag(message, { value: true }));
+  };
+  const pi = await openPi(await scoutHome(), { extensions: [blockFirst] });
+  await pi.delegate(overlappingCalls.slice(0, 2), 1);
+  await finishAll(pi);
+
+  expect(pi.history()).not.toContain("The value is gone");
+  const group = await expectOneGroup(pi, ["Blocked by policy", REPLIES[1]!], [...KNOWN, "Blocked by policy"]);
+  expect(group).toMatch(/^Subagents: 1 completed · 1 call without statuses/);
+  expect(statusIn(rowsOf(tasks[1]!, group))).toBe("completed");
+}, 30_000);
 
 describe("a saved outcome record with matching checksums", { timeout: 30_000 }, () => {
   const each = (changes: object) => (saved: object[]) => saved.map((task) => ({ ...task, ...changes }));

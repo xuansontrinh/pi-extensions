@@ -11,6 +11,15 @@ export const statusesIn = (group: string) => overlappingCalls.map(({ task }) => 
 const UNAVAILABLE = /individual\s+(task\s+)?status(es)?\s+((is|are)\s+)?(unavailable|not\s+available)/gi;
 export const noticesIn = (group: string) => group.match(UNAVAILABLE) ?? [];
 
+/** The rows of a group whose only call has unverified outcomes. */
+export const groupWithoutStatuses = (text: string, ...replies: string[]) => [
+  "Subagents: 1 call without statuses",
+  "",
+  "Result of the call (individual task statuses are unavailable)",
+  text,
+  ...replies,
+];
+
 export async function liveAndResumed({ pi, resume }: Pick<Session, "pi" | "resume">, check: Check) {
   await check(pi);
   await check(await resume());

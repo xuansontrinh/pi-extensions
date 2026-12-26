@@ -13,6 +13,7 @@ import {
   overlappingCalls,
   rewriteResults,
   scout,
+  sequence,
   shownIn,
   tasks,
   type Pi,
@@ -140,41 +141,27 @@ describe("the inspector after Pi has finalized the results", { timeout: 20_000 }
     expect(screen).not.toMatch(ORIGINALS);
   });
 
-  it("keeps the replies that Pi returned when another extension leaves details whose replies cannot be read", async () => {
-    const exit = interceptExit();
-    const withoutReplies = (details: any) => ({
-      ...details,
-      tasks: details.tasks.map((task: object) => Object.defineProperty({ ...task }, "output", unreadable)),
-    });
-    const extensions = [changeDetails("message_end", withoutReplies)];
-    const pi = await openPiRunning(overlappingCalls.slice(0, 2), { extensions });
-    await finishAll(pi, outcomes.slice(0, 2));
-
-    const results = ["Tokens expire late", "Model overloaded"];
-    const group = await expectOneGroup(pi, results, [...results, "Half an answer"]);
-    expect(group).toMatch(/^Subagents: 1 completed · 1 failed/);
-    await inspect(pi);
-    const [auth, billing] = await inspectedTasks(pi, 2);
-    expect(auth).toContain("Tokens expire late");
-    expect(billing).toContain("Error: Model overloaded");
-    expect(billing).not.toContain("Half an answer");
-    expect(exit).not.toHaveBeenCalled();
-  });
-
-  it.each(["tasks.0.status", "place", "digest"])(
-    "keeps the replies and outcomes when another extension leaves details with an unreadable %s",
-    async (path) => {
+  it.each<[string, string, string[]]>([
+    ["tasks.0.output", "but not the partial reply", []],
+    ["tasks.0.status", "and the partial reply", ["Half an answer"]],
+    ["place", "and the partial reply", ["Half an answer"]],
+    ["digest", "and the partial reply", ["Half an answer"]],
+  ])(
+    "keeps the returned replies and outcomes when another extension leaves details with an unreadable %s, %s",
+    async (path, _partial, partialReply) => {
       const exit = interceptExit();
       const extensions = [changeDetails("message_end", (details) => withUnreadable(details, path))];
       const pi = await openPiRunning(overlappingCalls.slice(0, 2), { extensions });
       await finishAll(pi, outcomes.slice(0, 2));
 
-      const group = await expectOneGroup(pi, ["Tokens expire late", "Model overloaded", "Half an answer"]);
+      const results = ["Tokens expire late", "Model overloaded"];
+      const group = await expectOneGroup(pi, [...results, ...partialReply], [...results, "Half an answer"]);
       expect(group).toMatch(/^Subagents: 1 completed · 1 failed/);
       await inspect(pi);
-      const [auth, billing] = await inspectedTasks(pi, 2);
+      const [auth, billing = ""] = await inspectedTasks(pi, 2);
       expect(auth).toContain("Tokens expire late");
-      expect(billing).toMatch(/Error: Model overloaded\s+Half an answer/);
+      expect(billing).toMatch(new RegExp(["Error: Model overloaded", ...partialReply].join("\\s+")));
+      expect(sequence(billing, ["Half an answer"])).toEqual(partialReply);
       expect(exit).not.toHaveBeenCalled();
     },
   );

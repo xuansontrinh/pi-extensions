@@ -29,6 +29,7 @@ import {
   ungroupedTurns,
   type CallPlace,
 } from "./src/transcript.js";
+import { valueIn } from "./src/verification.js";
 import { reclaimCompilerScratch } from "./src/windows-scratch.js";
 
 type SubagentTool = ReturnType<typeof createSubagentTool>;
@@ -163,13 +164,16 @@ export default function subagentExtension(pi: ExtensionAPI): void {
       return new Text([theme.fg("toolTitle", theme.bold(label)), ...rest].join("\n"), 0, 0);
     },
     renderResult(result, { expanded, isPartial }, _theme, { args, executionStarted, isError }) {
+      const { content } = result;
+      const details = valueIn(result, "details");
+      const verified = () => unchangedDetails({ content, details, isError });
       const lines = () =>
         isPartial
-          ? renderProgress((result as ToolProgress).details.tasks, { now: Date.now() })
-          : renderCallResult({ ...result, details: unchangedDetails({ ...result, isError }), isError }, { expanded });
+          ? renderProgress((details as ToolProgress["details"]).tasks, { now: Date.now() })
+          : renderCallResult({ content, details: verified(), isError }, { expanded });
       // The live area and the groups show the calls that ran. Pi does not start any other, and fails it without details.
       const isShownElsewhere = () =>
-        shownSession && (executionStarted || result.details !== undefined || isSavedRun(shownSession, args));
+        shownSession && (executionStarted || details !== undefined || isSavedRun(shownSession, args));
       return {
         render: (width) => (isShownElsewhere() ? [] : new Text(lines().join("\n"), 0, 0).render(width)),
         invalidate() {},
@@ -217,12 +221,13 @@ export default function subagentExtension(pi: ExtensionAPI): void {
     const started = startedCalls.at(-1);
     if (started && toolName === SUBAGENT_TOOL.name && !parentToolCallId) callsByInput.set(input, started);
   });
-  // A call that ran no task is recorded here, so that it does not look like one whose outcomes were lost.
+  // A call that ran no task is recorded here, so that it does not look like one whose outcomes were lost. If its error
+  // flag cannot be read, the record would have to guess it.
   pi.on("message_end", ({ message }) => {
     if (message.role !== "toolResult") return;
     const call = startedCalls.find(({ hasResult }) => !hasResult)!;
     call.hasResult = true;
-    if (!call.isSubagent || call.isRecorded) return;
+    if (!call.isSubagent || call.isRecorded || valueIn(message, "isError") === undefined) return;
     pi.appendEntry(OUTCOMES_ENTRY, describeOutcomes(call.place, describeCall("none", [], message)));
   });
   // Pi has saved the results by then, and other extensions can no longer change them.

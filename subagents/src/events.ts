@@ -14,7 +14,6 @@ export type SubagentEvent =
   | { type: "tool_start"; id: string; name: string; args: unknown }
   | { type: "tool_update"; id: string; name: string }
   | { type: "tool_end"; id: string; name: string; isError: boolean }
-  /** Carries no call details, because tool activity is counted from the execution events. */
   | { type: "tool_result" }
   | {
       type: "assistant_message";
@@ -42,7 +41,12 @@ export type SubagentEvent =
     }
   | { type: "agent_start" }
   | { type: "turn_start" }
-  | { type: "agent_end"; willRetry: boolean }
+  | {
+      type: "agent_end";
+      willRetry: boolean;
+      /** Texts of the replies around the last tool result, when the run summary holds one. */
+      replies?: { beforeTool: string[]; afterTool: string[] };
+    }
   | { type: "agent_settled"; aborted: boolean }
   | { type: "malformed"; line: string };
 
@@ -104,14 +108,6 @@ const isToolResult = (message: unknown) =>
   isMediaContent(message.content) &&
   (message.usage === undefined || usageOf(message.usage) !== undefined);
 
-/** Rules of the known roles other than assistant; any other role is custom and is not inspected. */
-const MESSAGE_RULES: Record<string, (message: Json) => boolean> = {
-  system: ({ content }) => typeof content === "string" || (Array.isArray(content) && content.every(isTextBlock)),
-  user: hasTextOrMedia,
-  custom: hasTextOrMedia,
-  toolResult: isToolResult,
-};
-
 function isContentBlock(part: unknown): part is Json {
   if (!isRecord(part)) return false;
   switch (part.type) {
@@ -145,6 +141,20 @@ const isAssistantMessage = (message: unknown) =>
   textOf(message.content) !== undefined &&
   usageOf(message.usage) !== undefined &&
   hasCompletionFields(message);
+
+/** Rules of the known roles; any other role is custom and is not inspected. */
+const MESSAGE_RULES: Record<string, (message: Json) => boolean> = {
+  assistant: isAssistantMessage,
+  system: ({ content }) => typeof content === "string" || (Array.isArray(content) && content.every(isTextBlock)),
+  user: hasTextOrMedia,
+  custom: hasTextOrMedia,
+  toolResult: isToolResult,
+};
+
+function isMessage(message: unknown): message is Json {
+  if (!isRecord(message) || typeof message.role !== "string" || message.role === "") return false;
+  return !Object.hasOwn(MESSAGE_RULES, message.role) || MESSAGE_RULES[message.role]!(message);
+}
 
 function assistantMessage(message: Json, line: string): SubagentEvent {
   const text = textOf(message.content);
@@ -207,6 +217,21 @@ function assistantUpdate(event: Json, line: string): SubagentEvent | undefined {
   return { type: "assistant_update", usage };
 }
 
+function agentEnd({ messages, willRetry }: Json, line: string): SubagentEvent {
+  if (!Array.isArray(messages) || !messages.every(isMessage) || typeof willRetry !== "boolean") {
+    return { type: "malformed", line };
+  }
+  const lastResult = messages.findLastIndex(({ role }) => role === "toolResult");
+  if (lastResult < 0) return { type: "agent_end", willRetry };
+  const textsIn = (part: Json[]) =>
+    part.flatMap(({ role, content }) => (role === "assistant" ? [textOf(content)!] : []));
+  const replies = {
+    beforeTool: textsIn(messages.slice(0, lastResult)),
+    afterTool: textsIn(messages.slice(lastResult)),
+  };
+  return { type: "agent_end", willRetry, replies };
+}
+
 function toEvent(line: string, observe?: (record: Json) => void): SubagentEvent | undefined {
   let event: unknown;
   try {
@@ -234,12 +259,8 @@ function toEvent(line: string, observe?: (record: Json) => void): SubagentEvent 
     case "message_start":
     case "message_end": {
       const { message } = event;
-      if (!isRecord(message) || typeof message.role !== "string" || message.role === "") {
-        return { type: "malformed", line };
-      }
-      if (message.role !== "assistant") {
-        const rule = Object.hasOwn(MESSAGE_RULES, message.role) ? MESSAGE_RULES[message.role] : undefined;
-        if (rule && !rule(message)) return { type: "malformed", line };
+      if (!isRecord(message) || message.role !== "assistant") {
+        if (!isMessage(message)) return { type: "malformed", line };
         return message.role === "toolResult" ? { type: "tool_result" } : undefined;
       }
       if (event.type === "message_end") return assistantMessage(message, line);
@@ -259,14 +280,14 @@ function toEvent(line: string, observe?: (record: Json) => void): SubagentEvent 
     case "turn_start":
       return { type: "turn_start" };
     case "turn_end": {
-      const { toolResults } = event;
-      if (!Array.isArray(toolResults) || !toolResults.every(isToolResult)) return { type: "malformed", line };
+      const { message, toolResults } = event;
+      if (!isAssistantMessage(message) || !Array.isArray(toolResults) || !toolResults.every(isToolResult)) {
+        return { type: "malformed", line };
+      }
       return toolResults.length > 0 ? { type: "tool_result" } : undefined;
     }
     case "agent_end":
-      return typeof event.willRetry === "boolean"
-        ? { type: "agent_end", willRetry: event.willRetry }
-        : { type: "malformed", line };
+      return agentEnd(event, line);
     case "agent_settled":
       return typeof event.aborted === "boolean"
         ? { type: "agent_settled", aborted: event.aborted }

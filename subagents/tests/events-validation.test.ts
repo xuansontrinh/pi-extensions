@@ -8,7 +8,7 @@ const update = updatesReporting({ input: 100, output: 1, cost: { total: 0.5 } })
 describe("createEventParser validation", () => {
   const malformed: ReadonlyArray<readonly [string, unknown]> = [
     ["a non-boolean agent_settled aborted", { type: "agent_settled", aborted: "true" }],
-    ["a non-boolean agent_end willRetry", { type: "agent_end", willRetry: "false" }],
+    ["a non-boolean agent_end willRetry", { ...agentEnd(), willRetry: "false" }],
     ["a text_delta without an index", update({ type: "text_delta", delta: "a" })],
     ["a text_delta with a negative index", update({ type: "text_delta", contentIndex: -1, delta: "a" })],
     ["a text_delta without text", update({ type: "text_delta", contentIndex: 0 })],
@@ -16,7 +16,10 @@ describe("createEventParser validation", () => {
     ["an update with invalid usage", update({ type: "text_delta", contentIndex: 0, delta: "a" }, [])],
     ["a text_delta with an unsafe index", update({ type: "text_delta", contentIndex: 2 ** 53, delta: "a" })],
     ["a turn_end without tool results", { type: "turn_end", message: assistantEnd("x").message }],
-    ["a turn_end with a user message as a tool result", turnEnd({}, toolResult({ role: "user" }))],
+    [
+      "a turn_end with a user message as a tool result",
+      turnEnd(assistantEnd("x").message, toolResult({ role: "user" })),
+    ],
     ...malformedMessageRecords,
   ];
 

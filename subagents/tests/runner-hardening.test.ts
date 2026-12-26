@@ -132,6 +132,33 @@ describe("runAgent tool calls", () => {
 
     expect(result).toMatchObject({ status: "completed", output: "Done" });
   });
+
+  const [first, second, third] = ["First", "Second", "Third"].map((text) => assistantEnd(text));
+  const runWithSummary = (delivered: (typeof first)[], ...listed: (typeof first | undefined)[]) => {
+    const messages = listed.map((reply) => reply?.message ?? toolResult());
+    return runToEnd([{ stdout: jsonl(...delivered, agentEnd(false, messages), settled()) }]);
+  };
+
+  it("fails when the run summary lists the latest delivered reply before a tool result, not all earlier ones", async () => {
+    const result = await runWithSummary([first, second], second, undefined, third);
+
+    expect(result).toMatchObject({ status: "failed", partialOutput: "Second" });
+    expect(result.error).toMatch(/incomplete/i);
+  });
+
+  it("fails without partial output when only the run summary holds a reply after a tool result", async () => {
+    const result = await runWithSummary([], undefined, first);
+
+    expect(result.status).toBe("failed");
+    expect(result.error).toMatch(/incomplete/i);
+    expect(result.partialOutput).toBeUndefined();
+  });
+
+  it("completes when equal replies were delivered before and after a tool result that only the summary has", async () => {
+    const result = await runWithSummary([first, first], first, undefined, first);
+
+    expect(result).toMatchObject({ status: "completed", output: "First" });
+  });
 });
 
 describe("runAgent in-progress reply", () => {

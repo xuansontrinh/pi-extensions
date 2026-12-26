@@ -24,6 +24,7 @@ import { createTaskBoard } from "../src/tool.js";
 import {
   describeOutcomes,
   GROUP_ENTRY,
+  latestResults,
   OUTCOMES_ENTRY,
   savedResults,
   shownTurns,
@@ -49,7 +50,7 @@ import {
   type Pi,
 } from "./support/display.js";
 import { NOW, scoutHome, taskView } from "./support/inspection.js";
-import { unreadable, withUnreadable } from "./support/outcomes.js";
+import { groupWithoutStatuses, interceptExit, unreadable, withUnreadable } from "./support/outcomes.js";
 
 vi.mock("../src/runner.js");
 
@@ -732,13 +733,6 @@ describe("the saved outcomes of a call", () => {
   const billing = scout("Review billing");
   const batch = { tasks: [auth, billing] };
   const ended = (request: object, status: TaskStatus = "completed") => taskView({ ...request, status });
-  const groupWithoutStatuses = (text: string, ...replies: string[]) => [
-    "Subagents: 1 call without statuses",
-    "",
-    "Result of the call (individual task statuses are unavailable)",
-    text,
-    ...replies,
-  ];
 
   /** A call is the name of a tool or the arguments of a subagent call. */
   function parentTurn(...requests: (string | Request)[]) {
@@ -1078,15 +1072,161 @@ describe("the saved outcomes of a call", () => {
     expect(group.join("\n")).not.toContain("Stale");
   });
 
-  it("are shown next to details in which the status of the only task cannot be read", () => {
-    const details = describeCall("single", [costly], done);
-    const changed = { ...done, details: withUnreadable(details, "tasks.0.status") };
-    const verified = verifyCall(changed, { records: [details], hasOwnDetails: true, request: auth });
+  it.each(["details.tasks.0.status", "details"])(
+    "are shown next to a result with unreadable %s only if the request confirms them",
+    (path) => {
+      const details = describeCall("single", [costly], done);
+      const changed = withUnreadable({ ...done, details }, path);
+      const groupOf = (request: typeof auth) =>
+        renderGroup([verifyCall(changed, { records: [details], hasOwnDetails: true, request })], { expanded: true });
 
-    const [heading, ...rows] = renderGroup([verified], { expanded: true });
-    expect(heading).toBe("Subagents: 1 completed");
-    expect(rows.join("\n")).toContain("$123.0000");
-    expect(rows.filter((row) => row === "Done")).toHaveLength(1);
+      const [heading, ...rows] = groupOf(auth);
+      expect(heading).toBe("Subagents: 1 completed");
+      expect(rows.join("\n")).toContain("$123.0000");
+      expect(rows.filter((row) => row === "Done")).toHaveLength(1);
+      expect(groupOf(billing)).toEqual(groupWithoutStatuses("Done"));
+    },
+  );
+
+  /** The conversation and the inspector look up the results of a turn in different ways. */
+  function groupInBothLookups(turn: ReturnType<typeof parentTurn>) {
+    const group = turn.group();
+    expect(renderGroup(latestResults(turn.session), { expanded: true })).toEqual(group);
+    return group;
+  }
+
+  describe("of a call with one unreadable value in its request", () => {
+    const chosen = { ...auth, model: "acme/fast", thinkingLevel: "high" };
+    const ran = { ...costly, model: chosen.model, thinkingLevel: "high" as const };
+    const fields = ["agent", "task", "model", "thinkingLevel"];
+
+    describe.each<[string, Request, Mode, TaskView[], string, string[]]>([
+      ["a single call", chosen, "single", [ran], "Done", fields],
+      [
+        "a batch",
+        { tasks: [chosen, billing] },
+        "parallel",
+        [ran, ended(billing)],
+        REPLIES,
+        ["tasks", "tasks.0", ...fields.map((field) => `tasks.0.${field}`)],
+      ],
+    ])("for %s", (_what, request, mode, tasks, text, paths) => {
+      it.each(["arguments", ...paths.map((path) => `arguments.${path}`)])(
+        "are shown without %s only if the details of the result confirm them",
+        (path) => {
+          const result = resultOf("same-id", text);
+          const groupOf = (details?: object) => {
+            const turn = parentTurn(request);
+            turn.saveRecord(0, mode, tasks, result);
+            turn.saveResult(text, details);
+            const { message } = turn.session.getEntry(turn.replyId) as unknown as { message: { content: object[] } };
+            message.content = message.content.map((call) => withUnreadable(call, path));
+            return groupInBothLookups(turn);
+          };
+
+          expect(groupOf()).toEqual(groupWithoutStatuses(text));
+          const [heading, ...rows] = groupOf(describeCall(mode, tasks, result));
+          expect(heading).toBe(`Subagents: ${tasks.length} completed`);
+          expect(rows.join("\n")).toContain("$123.0000");
+        },
+      );
+    });
+  });
+
+  describe("of a result whose error flag cannot be read", () => {
+    const error = 'Agent "scout" failed: Overloaded';
+    const failure = { ...costly, status: "failed" as const, error: "Overloaded" };
+    const failedResult = { ...resultOf("same-id", error), isError: true };
+
+    /** The flag cannot be read unless it is given. */
+    function groupOf(
+      text: string,
+      records: Parameters<typeof describeCall>[],
+      request: Request = auth,
+      isError?: boolean,
+    ) {
+      const turn = parentTurn(request);
+      for (const record of records) turn.saveRecord(0, ...record);
+      turn.saveResult(text, undefined, isError);
+      if (isError === undefined) {
+        const entry = turn.session.getLeafEntry() as unknown as { message: object };
+        entry.message = withUnreadable(entry.message, "isError");
+      }
+      return groupInBothLookups(turn);
+    }
+
+    it.each<[string, string, Parameters<typeof describeCall>, string]>([
+      ["a success", "Done", ["single", [costly], done], "1 completed"],
+      ["an error", error, ["single", [failure], failedResult], "1 failed"],
+    ])("are shown as with a readable flag if only %s fits their record", (_which, text, record, count) => {
+      const readable = groupOf(text, [record], auth, record[2].isError);
+      expect(readable[0]).toBe(`Subagents: ${count}`);
+      expect(readable.join("\n")).toContain("$123.0000");
+
+      expect(groupOf(text, [record])).toEqual(readable);
+    });
+
+    it.each<[string, string, Parameters<typeof describeCall>[], Request?]>([
+      ["there is no record", "Done", []],
+      ["neither flag fits the record", "Two findings", [["single", [costly], done]]],
+      [
+        "each flag fits another record",
+        "Done",
+        [
+          ["single", [costly], done],
+          ["single", [costly], { ...done, isError: true }],
+        ],
+      ],
+      ["the call asked for another task", "Done", [["single", [costly], done]], billing],
+    ])("leave only the text, shown once, if %s", (_why, text, records, request) => {
+      expect(groupOf(text, records, request)).toEqual(groupWithoutStatuses(text));
+    });
+  });
+
+  describe("next to evidence in the shape of a list", () => {
+    const asList = (record: object) => Object.assign([], record);
+    const own = describeCall("single", [costly], done);
+
+    function groupOf(request: Request, change?: (saved: any) => unknown, changeRecord = (data: object) => data) {
+      const turn = parentTurn(request);
+      const data = describeOutcomes({ replyId: turn.replyId, position: 0 }, own);
+      turn.saveData(changeRecord(data));
+      turn.saveResult("Done", change && own, false, change);
+      return turn.group();
+    }
+
+    it.each<[string, (saved: any) => unknown]>([
+      ["details", asList],
+      ["place", (saved) => ({ ...saved, place: asList(saved.place) })],
+    ])("are confirmed by the request but not by the listed %s of the result", (_what, change) => {
+      expect(groupOf(auth, change)).toEqual(groupOf(auth));
+      expect(groupOf(billing, change)).toEqual(groupWithoutStatuses("Done"));
+    });
+
+    it("are not used if only a listed digest tells that the details had another cost", () => {
+      const withListedDigest = ({ digest, ...saved }: any) => ({
+        ...saved,
+        tasks: [{ ...saved.tasks[0], usage: { ...costly.usage, cost: 99 } }],
+        digest: asList(digest),
+      });
+
+      expect(groupOf(auth, withListedDigest)).toEqual(groupWithoutStatuses("Done"));
+    });
+
+    it.each<[string, (data: any) => object]>([
+      ["data", asList],
+      ["place", (data) => ({ ...data, place: asList(data.place) })],
+      ["outcomes", (data) => ({ ...data, outcomes: asList(data.outcomes) })],
+      ["digest", (data) => ({ ...data, outcomes: { ...data.outcomes, digest: asList(data.outcomes.digest) } })],
+    ])("are not taken from a record with listed %s", (_what, changeRecord) => {
+      expect(groupOf(auth, undefined, changeRecord)).toEqual(groupWithoutStatuses("Done"));
+    });
+
+    it("leave only the text of the result in Pi's own row", () => {
+      expect(unchangedDetails({ ...done, details: own })).toBeDefined();
+      expect(unchangedDetails({ ...done, details: asList(own) })).toBeUndefined();
+      expect(unchangedDetails({ ...done, details: { ...own, digest: asList(own.digest) } })).toBeUndefined();
+    });
   });
 
   describe("of a batch whose details have one value that cannot be read", () => {
@@ -1149,11 +1289,38 @@ describe("the saved outcomes of a call", () => {
       expect(groupWithout(path, { request: otherRequest })).toEqual(groupWithout());
     });
 
-    it.each(unreadablePaths)("leave only the text of the result in Pi's own row, without %s", (path) => {
-      const unverified = unchangedDetails({ ...result, details: withUnreadable(details, path) });
+    it.each(["details", ...unreadablePaths.map((path) => `details.${path}`)])(
+      "leave only the text of the result in Pi's own row, without %s",
+      (path) => {
+        const unverified = unchangedDetails(withUnreadable({ ...result, details }, path));
 
-      const rows = renderCallResult({ ...result, details: unverified }, { expanded: true });
-      expect(rows).toEqual(["Result of the call", REPLIES]);
+        const rows = renderCallResult({ ...result, details: unverified }, { expanded: true });
+        expect(rows).toEqual(["Result of the call", REPLIES]);
+      },
+    );
+
+    describe("are verified as usual although the list of tasks has an unreadable property named keys", () => {
+      it("in Pi's own row", () => {
+        const rowsOf = (saved: unknown) =>
+          renderCallResult({ ...result, details: unchangedDetails({ ...result, details: saved }) }, { expanded: true });
+
+        expect(rowsOf(details).join("\n")).toContain("$5.0000");
+        expect(rowsOf(withUnreadable(details, "tasks.keys"))).toEqual(rowsOf(details));
+      });
+
+      it("in the details of a saved result", () => {
+        expect(groupWithout("tasks.keys", { request: otherRequest })).toEqual(groupWithout());
+        expect(groupWithout("tasks.keys", { recorded: withCost(99) })).toEqual(groupWithoutStatuses(REPLIES));
+      });
+
+      it("in their record", () => {
+        const turn = parentTurn(batch);
+        const data = describeOutcomes({ replyId: turn.replyId, position: 0 }, details);
+        turn.saveData(withUnreadable(data, "outcomes.tasks.keys"));
+        turn.saveResult(REPLIES);
+
+        expect(turn.group()).toEqual(groupWithout());
+      });
     });
   });
 
@@ -1689,6 +1856,46 @@ describe("the groups of several saved turns", { timeout: 20_000 }, () => {
     });
     return { session, saveGroup, repliesIn, turns };
   }
+
+  /** The expected numbers are the positions of the turns that each group shows, with the added groups at the end. */
+  it.each<[string, number, number[][]]>([
+    ["the group of the next turn shows its turn", 0, [[], [0, 1]]],
+    ["its turn is grouped again when no later group shows it", 1, [[0], [], [1]]],
+  ])("skip one whose data cannot be read, and %s", (_what, damaged, expected) => {
+    const { session, saveGroup, repliesIn, turns } = savedTurns(["Review auth", "Review billing"]);
+    Object.defineProperty(session.getEntry(turns[damaged]!.group), "data", unreadable);
+
+    const added = ungroupedTurns(session).map(([result]) => saveGroup(result!));
+
+    const shown = [...turns.map(({ group }) => group), ...added].map(repliesIn);
+    expect(shown).toEqual(expected.map((positions) => positions.map((position) => turns[position]!.reply)));
+    expect(ungroupedTurns(session)).toEqual([]);
+  });
+
+  it("include a new one for a turn whose own cannot be read, at the end of the next turn", async () => {
+    const exit = interceptExit();
+    const pi = await openPiRunning([scout("Review auth")]);
+    await pi.finish("Review auth");
+    await pi.parentReplied();
+    const entries = pi.runtime.session.sessionManager.getEntries();
+    const group = entries.find((entry) => entry.type === "custom" && entry.customType === GROUP_ENTRY);
+    Object.defineProperty(group, "data", unreadable);
+    await pi.replaceRows();
+    expect(await shownGroups(pi)).toEqual([]);
+
+    await pi.delegate([scout("Review billing")], 2);
+    await pi.finish("Review billing");
+    await pi.parentReplied();
+
+    const answers = ["Review auth", "Review billing"].map(answerTo);
+    for (const change of [pi.settle, pi.replaceRows]) {
+      await change();
+      const groups = await shownGroups(pi);
+      expect(groups.map((shown) => sequence(shown, answers))).toEqual(answers.map((answer) => [answer]));
+      expect(await shownIn(pi, answers)).toEqual(answers);
+    }
+    expect(exit).not.toHaveBeenCalled();
+  });
 
   it("are found without delay in a session of hundreds of turns", () => {
     const { session, repliesIn, turns } = savedTurns(Array.from({ length: 400 }, (_, index) => `Review ${index}`));

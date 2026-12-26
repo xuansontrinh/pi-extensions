@@ -39,7 +39,7 @@ export const toolResult = (overrides: Record<string, unknown> = {}) => ({
 
 export const turnEnd = (message: unknown, ...toolResults: unknown[]) => ({ type: "turn_end", message, toolResults });
 
-export const agentEnd = (willRetry = false) => ({ type: "agent_end", messages: [], willRetry });
+export const agentEnd = (willRetry = false, messages: unknown[] = []) => ({ type: "agent_end", messages, willRetry });
 
 export const settled = (aborted = false) => ({ type: "agent_settled", aborted });
 

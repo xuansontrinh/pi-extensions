@@ -218,6 +218,54 @@ describe("known message roles", () => {
   });
 });
 
+describe("turn and run summaries", () => {
+  const { message: reply } = assistantEnd("Final");
+  const withoutUsage = { ...reply, usage: undefined };
+  const expectFailureAfterAnswer = async (record: unknown) =>
+    expectFailedAsMalformed(await runToEnd([{ stdout: jsonl(assistantEnd("Final"), record, agentEnd(), settled()) }]));
+
+  it.each<[string, unknown]>([
+    ["no message", undefined],
+    ["a null message", null],
+    ["text as its message", "Final"],
+    ["a message without a role", { ...reply, role: undefined }],
+    ["a user message", { ...reply, role: "user" }],
+    ["a message with a null content block", { ...reply, content: [null] }],
+    ["a message without usage", withoutUsage],
+    ["a message with a numeric stop reason", { ...reply, stopReason: 42 }],
+  ])("rejects a turn summary with %s, with and without tool results, after a valid answer", async (_name, message) => {
+    const summary = turnEnd(message, toolResult());
+    expectMalformed(turnEnd(message), summary);
+
+    await expectFailureAfterAnswer(summary);
+  });
+
+  const invalidMessages: [string, unknown][] = [
+    ["a null message", null],
+    ["text as a message", "Final"],
+    ["a message without a role", { ...reply, role: undefined }],
+    ["a message with an empty role", { ...reply, role: "" }],
+    ["a reply with a null content block", { ...reply, content: [null] }],
+    ["a reply without usage", withoutUsage],
+    ["a user message with null content", { role: "user", content: null }],
+    ["a custom message with null content", { role: "custom", content: null }],
+    ["a system message with an image", { role: "system", content: [image] }],
+    ["a tool result without a call id", toolResult({ toolCallId: undefined })],
+  ];
+
+  it.each<[string, unknown]>([
+    ["no messages", undefined],
+    ["null messages", null],
+    ["a record as its messages", { 0: reply }],
+    ...invalidMessages.map(([name, message]): [string, unknown] => [name, [message, reply]]),
+  ])("rejects a run summary with %s after a valid answer", async (_name, messages) => {
+    const summary = { ...agentEnd(), messages };
+    expectMalformed(summary);
+
+    await expectFailureAfterAnswer(summary);
+  });
+});
+
 describe("tool results", () => {
   const reports = [
     ["message_start", (result: unknown) => ({ type: "message_start", message: result })],
@@ -257,13 +305,13 @@ describe("tool results", () => {
     );
   });
 
-  it.each(reports)("accepts a %s holding valid results", (_name, report) => {
+  it.each(reports)("reports tool activity for a %s with a valid result or a mixed-content error", (_name, report) => {
     const events = parse(
       report(toolResult()),
       report(toolResult({ content: [text, image], isError: true, usage: { input: 1 } })),
     );
 
-    expect(events).not.toContainEqual(expect.objectContaining({ type: "malformed" }));
+    expect(events).toMatchObject([{ type: "tool_result" }, { type: "tool_result" }]);
   });
 });
 
