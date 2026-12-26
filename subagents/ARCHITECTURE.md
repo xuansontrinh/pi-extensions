@@ -123,7 +123,9 @@ sequenceDiagram
   [src/renderer.ts](src/renderer.ts) draws that without looking at saved data itself. There is one saved format, defined
   by `CallDetails` and `CallOutcomes`; anything else counts as unverified. Reading a saved value can throw, which
   `src/verification.ts` turns into missing evidence, also for `src/transcript.ts` and `index.ts`. A group entry whose
-  list is missing this way shows nothing, and `ungroupedTurns` finds its turn again.
+  list is missing this way shows nothing, and `ungroupedTurns` finds its turn again. Pi keeps the component of a group,
+  which keeps what it drew. So if `turn_end` adds a group for results that are already on screen, `index.ts` makes every
+  group draw itself again.
   [Watch and inspect](README.md#watch-and-inspect) has the guarantee and its limit.
 - **Native rows.** Pi alone draws the rows of other tools. [Watch and inspect](README.md#watch-and-inspect) has the limit
   that follows, of which the group only warns.

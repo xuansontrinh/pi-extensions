@@ -213,7 +213,8 @@ A saved value that cannot be read, because another extension replaced it with a 
 display. It proves nothing, and the other values still have to agree. If it is the mark that tells an error from a
 success, the status is shown only if the reply and one of the two are on record together. If it is the list of results
 that a group shows, that group stays empty. Its turn is shown by the next group, or by a new one once the next parent
-turn ends or the session is resumed.
+turn ends or the session is resumed. A group that is already on screen keeps its replies until it is redrawn. When a
+new group takes them over, all groups are redrawn, so that each reply is still shown once.
 
 Replies are checked apart from the statuses. If they are the ones on record, and the call's own details do not
 contradict that, replies and errors over the size limit are still shown without statuses, and so is the partial reply of
@@ -228,8 +229,9 @@ matches results to its own conversation rows, `/tree` labels and HTML exports by
 result, show it twice or for the wrong call, or keep text that another extension replaced later. The extension cannot
 correct them, but the group, the area above the editor and `/subagents` stay correct.
 
-In Pi's regular mode, expanding a group, resizing, changing the theme and Pi's own command suggestions on a very small
-screen can clear the terminal's scrollback. Running and inspecting tasks does not.
+In Pi's regular mode, expanding a group, redrawing the groups because a new one takes over replies, resizing, changing
+the theme and Pi's own command suggestions on a very small screen can clear the terminal's scrollback. Running and
+inspecting tasks does not.
 
 Run `/subagents` in the interactive terminal to open a read-only view of one task:
 

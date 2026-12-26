@@ -88,6 +88,8 @@ export default function subagentExtension(pi: ExtensionAPI): void {
   /** By arguments, because Pi passes the same object to the tool_call event of a call and to its execution. */
   const callsByInput = new WeakMap<object, StartedCall>();
   let hasLiveArea = false;
+  /** The IDs of the saved entries in the groups drawn so far. A group draws itself again once this is another set. */
+  let drawnEntries = new Set<string>();
 
   /** Created on first use, so a broken subagents.json is reported by the tool call rather than at startup. */
   function openSession() {
@@ -185,6 +187,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
     function draw(session: ExtensionContext["sessionManager"]): Component {
       const groups = new Container();
       for (const turn of shownTurns(session, entry)) {
+        turn.entries.forEach(({ id }) => drawnEntries.add(id));
         const [heading = "", ...rest] = renderGroup(savedResults(turn), { expanded });
         const hint = expanded ? "" : ` (${keyHint("app.tools.expand", "to expand")})`;
         const warnings = sharesIdWithOtherTool(turn) ? [theme.fg("warning", SHARED_ID_WARNING)] : [];
@@ -195,9 +198,13 @@ export default function subagentExtension(pi: ExtensionAPI): void {
       return groups;
     }
     let group: Component | undefined;
+    let drawnWith: typeof drawnEntries | undefined;
     return {
       render(width) {
-        group ??= shownSession && draw(shownSession);
+        if (shownSession && drawnWith !== drawnEntries) {
+          drawnWith = drawnEntries;
+          group = draw(shownSession);
+        }
         return group?.render(width) ?? [];
       },
       invalidate() {},
@@ -244,11 +251,10 @@ export default function subagentExtension(pi: ExtensionAPI): void {
       // Also those already finalized, because a record that was saved since can contradict theirs.
       subagentCalls.forEach(({ tasks }, index) => board?.finalize(tasks, results[index]));
     }
-    const groups = ungroupedTurns(ctx.sessionManager).map((data) => ({
-      type: "custom" as const,
-      customType: GROUP_ENTRY,
-      data,
-    }));
+    const ungrouped = ungroupedTurns(ctx.sessionManager);
+    // A group on screen has lost its list of results, and would show its turn next to the new group.
+    if (ungrouped.flat().some((id) => drawnEntries.has(id))) drawnEntries = new Set();
+    const groups = ungrouped.map((data) => ({ type: "custom" as const, customType: GROUP_ENTRY, data }));
     return groups.length > 0 ? { entries: [...entries, ...groups] } : undefined;
   });
 
