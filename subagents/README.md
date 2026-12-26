@@ -206,7 +206,8 @@ usage and cost stay those of the task itself, even if the extension copies detai
 For this, the session holds a record of how each call ended, without the reply. The group uses it only if the reply, the
 call's own details and, without those, the agent, task, model and thinking level that the parent asked for agree with
 it. Otherwise it shows the reply once, says that the individual task statuses are unavailable and counts the call as
-neither completed nor failed.
+neither completed nor failed. Details or records with a value that cannot be read, because another extension replaced it
+with a property that throws, do not stop the display. Such a value proves nothing, and the others still have to agree.
 
 Replies are checked apart from the statuses. If they are the ones on record, and the call's own details do not
 contradict that, replies and errors over the size limit are still shown without statuses, and so is the partial reply of

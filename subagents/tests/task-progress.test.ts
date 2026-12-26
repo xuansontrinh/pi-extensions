@@ -12,9 +12,11 @@ import { createExecutionState } from "../src/execution-state.js";
 import {
   describeCall,
   outcomesOf,
+  renderCallResult,
   renderGroup,
   renderLive,
   renderProgress,
+  unchangedDetails,
   type TaskStatus,
   type TaskView,
 } from "../src/renderer.js";
@@ -30,6 +32,7 @@ import {
   type CallPlace,
 } from "../src/transcript.js";
 import type { ThinkingLevel } from "../src/types.js";
+import { verifyCall } from "../src/verification.js";
 import { completed, failed } from "./support/delegation.js";
 import {
   answerTo,
@@ -46,6 +49,7 @@ import {
   type Pi,
 } from "./support/display.js";
 import { NOW, scoutHome, taskView } from "./support/inspection.js";
+import { unreadable, withUnreadable } from "./support/outcomes.js";
 
 vi.mock("../src/runner.js");
 
@@ -982,7 +986,19 @@ describe("the saved outcomes of a call", () => {
     ["a stale error", withStaleError],
   ] as const;
 
-  describe.each([["other properties", withOtherProperties] as const, ...replyChanges])(
+  const withProperty =
+    (name: string, property: PropertyDescriptor) =>
+    ({ tasks, ...details }: any) => ({
+      ...details,
+      tasks: tasks.map((task: object) => Object.defineProperty({ ...task }, name, { enumerable: true, ...property })),
+    });
+  const withUnreadableReply = withProperty("output", unreadable);
+  const unreadableButUnneeded = [
+    ["a reply that cannot be read", withUnreadableReply],
+    ["a position of its only task that cannot be read", withProperty("position", unreadable)],
+  ] as const;
+
+  describe.each([["other properties", withOtherProperties] as const, ...replyChanges, ...unreadableButUnneeded])(
     "are not used, unlike details with %s,",
     (_how, change) => {
       it.each<[string, TaskView, string]>([
@@ -1003,17 +1019,6 @@ describe("the saved outcomes of a call", () => {
     tasks: details.tasks.map(({ position: _position, ...task }: { position: number }) => task),
   });
 
-  const unreadable: PropertyDescriptor = {
-    get() {
-      throw new Error("The value is gone");
-    },
-  };
-  const withProperty =
-    (name: string, property: PropertyDescriptor) =>
-    ({ tasks, ...details }: any) => ({
-      ...details,
-      tasks: tasks.map((task: object) => Object.defineProperty({ ...task }, name, { enumerable: true, ...property })),
-    });
   const withOddTraces = [
     ["a property of a task that cannot be read", withProperty("trace", unreadable)],
     [
@@ -1021,7 +1026,6 @@ describe("the saved outcomes of a call", () => {
       withProperty("trace", { value: Array.from({ length: 15_000 }).reduce<unknown[]>((trace) => [trace], []) }),
     ],
   ] as const;
-  const withUnreadableReply = withProperty("output", unreadable);
 
   it.each([...harmless, ...withOddTraces, ["a reply that cannot be read", withUnreadableReply] as const])(
     "count when their record has %s",
@@ -1061,7 +1065,7 @@ describe("the saved outcomes of a call", () => {
     ...digestChanges,
     ["no position for its only task", withoutPositions] as const,
     ...withOddTraces,
-    ["a reply that cannot be read", withUnreadableReply] as const,
+    ...unreadableButUnneeded,
   ])("are confirmed by details that another extension gave %s", (_what, change) => {
     // The call asked for another task, so that nothing but the details can confirm the record.
     const turn = parentTurn(billing);
@@ -1072,6 +1076,127 @@ describe("the saved outcomes of a call", () => {
     expect(group[0]).toBe("Subagents: 1 completed");
     expect(group.join("\n")).toContain("$123.0000");
     expect(group.join("\n")).not.toContain("Stale");
+  });
+
+  it("are shown next to details in which the status of the only task cannot be read", () => {
+    const details = describeCall("single", [costly], done);
+    const changed = { ...done, details: withUnreadable(details, "tasks.0.status") };
+    const verified = verifyCall(changed, { records: [details], hasOwnDetails: true, request: auth });
+
+    const [heading, ...rows] = renderGroup([verified], { expanded: true });
+    expect(heading).toBe("Subagents: 1 completed");
+    expect(rows.join("\n")).toContain("$123.0000");
+    expect(rows.filter((row) => row === "Done")).toHaveLength(1);
+  });
+
+  describe("of a batch whose details have one value that cannot be read", () => {
+    const unreadableTasks = [
+      "mode",
+      "tasks",
+      "tasks.0",
+      "tasks.0.agent",
+      "tasks.0.task",
+      "tasks.0.model",
+      "tasks.0.thinkingLevel",
+      "tasks.0.reportedThinkingLevel",
+      "tasks.0.startedAt",
+      "tasks.0.endedAt",
+      "tasks.0.status",
+      "tasks.0.position",
+      "tasks.0.usage",
+      "tasks.0.usage.cost",
+    ];
+    const unreadableDigests = ["digest", "digest.content", "digest.tasks", "digest.replies"];
+    const unreadablePaths = [...unreadableTasks, ...unreadableDigests];
+
+    const withCost = (cost: number): TaskView[] =>
+      [auth, billing].map((request) => ({
+        ...ended(request),
+        model: "acme/fast",
+        thinkingLevel: "high",
+        reportedThinkingLevel: "medium",
+        startedAt: NOW,
+        endedAt: NOW + 2000,
+        usage: { ...ended(request).usage, cost },
+      }));
+    const result = resultOf("same-id", REPLIES);
+    const details = describeCall("parallel", withCost(5), result);
+    const otherRequest = { tasks: [auth, scout("Review docs")] };
+
+    function groupWithout(path?: string, { request = batch, recorded = withCost(5) } = {}) {
+      const turn = parentTurn(request);
+      turn.saveRecord(0, "parallel", recorded, result);
+      turn.saveResult(REPLIES, details, false, (own) => (path ? withUnreadable(own, path) : own));
+      return turn.group();
+    }
+
+    it.each(unreadablePaths)("are shown if the record and the request agree, without %s", (path) => {
+      const group = groupWithout(path);
+
+      expect(group[0]).toBe("Subagents: 2 completed");
+      expect(group).toEqual(groupWithout());
+    });
+
+    it.each(unreadablePaths)("are not used if the other evidence contradicts the record, without %s", (path) => {
+      expect(groupWithout(path, { recorded: withCost(99) })).toEqual(groupWithoutStatuses(REPLIES));
+    });
+
+    it.each(unreadableTasks)("are not used if the call asked for another task, without %s", (path) => {
+      expect(groupWithout(path, { request: otherRequest })).toEqual(groupWithoutStatuses(REPLIES));
+    });
+
+    it.each(unreadableDigests)("are confirmed by the tasks if the call asked for another one, without %s", (path) => {
+      expect(groupWithout(path, { request: otherRequest })).toEqual(groupWithout());
+    });
+
+    it.each(unreadablePaths)("leave only the text of the result in Pi's own row, without %s", (path) => {
+      const unverified = unchangedDetails({ ...result, details: withUnreadable(details, path) });
+
+      const rows = renderCallResult({ ...result, details: unverified }, { expanded: true });
+      expect(rows).toEqual(["Result of the call", REPLIES]);
+    });
+  });
+
+  const placePaths = ["place", "place.replyId", "place.position"];
+
+  it.each(placePaths)("are confirmed by the request but not by details with an unreadable %s", (path) => {
+    const groupOf = (request: Request, change?: (own: unknown) => unknown) => {
+      const turn = parentTurn(request);
+      turn.saveRecord(0, "single", [costly], done);
+      turn.saveResult("Done", describeCall("single", [costly], done), false, change);
+      return turn.group();
+    };
+    const change = (own: unknown) => withUnreadable(own, path);
+
+    expect(groupOf(auth, change)).toEqual(groupOf(auth));
+    expect(groupOf(billing, change)).toEqual(groupWithoutStatuses("Done"));
+  });
+
+  it.each([
+    ...placePaths,
+    "outcomes",
+    "outcomes.mode",
+    "outcomes.tasks",
+    "outcomes.tasks.0.status",
+    "outcomes.tasks.0.usage.cost",
+    "outcomes.digest",
+    "outcomes.digest.tasks",
+    "digest",
+  ])("are taken only from an intact record when another one has an unreadable %s", (path) => {
+    const turn = parentTurn(auth, billing);
+    const texts = ["Auth is fine", "Billing is fine"];
+    for (const [position, request] of [auth, billing].entries()) {
+      const outcomes = describeCall("single", [ended(request)], resultOf("same-id", texts[position]!));
+      const data = describeOutcomes({ replyId: turn.replyId, position }, outcomes);
+      if (position === 1) turn.saveData(data);
+      turn.saveData(withUnreadable(data, path));
+      turn.saveResult(texts[position]);
+    }
+
+    const [heading, ...rows] = turn.group();
+    expect(heading).toBe("Subagents: 1 completed · 1 call without statuses");
+    expect(rows.slice(0, 3)).toEqual(groupWithoutStatuses("Auth is fine").slice(1));
+    expect(rows.filter((row) => texts.includes(row))).toEqual(texts);
   });
 
   it("do not hold up the group when the details of the result list thousands of malformed tasks", () => {
@@ -1243,6 +1368,13 @@ describe("the saved outcomes of a call", () => {
       expectOnceInOrder(rows, testCase[5]);
       expect(rows.join("\n")).toContain("$123.0000");
       expect(rows.join("\n")).not.toContain("$99");
+    });
+
+    it.each(cases)("of %s when the status of a task cannot be read either", (...testCase) => {
+      const change = (own: unknown) => withUnreadable(own, "tasks.0.status");
+      for (const request of [testCase[1], otherRequest]) {
+        expect(groupAfter(testCase, { request, change })).toEqual(groupAfter(testCase, { request }));
+      }
     });
 
     it("of a batch that was too long, and marks those of tasks that did not complete as partial", () => {

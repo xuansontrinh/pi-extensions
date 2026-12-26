@@ -32,3 +32,18 @@ export function interceptExit() {
   onTestFinished(() => exit.mockRestore());
   return exit;
 }
+
+/** What another extension can put in the place of a value. */
+export const unreadable: PropertyDescriptor = {
+  get() {
+    throw new Error("The value is gone");
+  },
+};
+
+/** A copy in which only the value at the path, such as `tasks.0.status`, cannot be read. */
+export function withUnreadable(saved: any, path: string): any {
+  const [key = "", ...rest] = path.split(".");
+  const copy = Array.isArray(saved) ? [...saved] : { ...saved };
+  const property = rest.length > 0 ? { value: withUnreadable(saved[key], rest.join(".")) } : unreadable;
+  return Object.defineProperty(copy, key, property);
+}

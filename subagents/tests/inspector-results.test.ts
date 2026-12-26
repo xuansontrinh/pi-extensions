@@ -2,6 +2,7 @@ import { DEFAULT_MAX_BYTES, type ExtensionFactory } from "@earendil-works/pi-cod
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type { RunResult } from "../src/runner.js";
 import { createTaskBoard } from "../src/tool.js";
+import { OUTCOMES_ENTRY } from "../src/transcript.js";
 import { completed, failed } from "./support/delegation.js";
 import {
   changeDetails,
@@ -17,7 +18,7 @@ import {
   type Pi,
 } from "./support/display.js";
 import { KEYS, scoutHome, taskView } from "./support/inspection.js";
-import { interceptExit } from "./support/outcomes.js";
+import { interceptExit, unreadable, withUnreadable } from "./support/outcomes.js";
 
 vi.mock("../src/runner.js");
 
@@ -47,6 +48,17 @@ const replaceAndRename = replaceWith({ toolName: "redacted" });
 const changeRequest: ExtensionFactory = (pi) => {
   pi.on("tool_call", ({ input }) => void Object.assign(input, { task: "Review auth" }));
 };
+
+const spoilRecords =
+  (property: string): ExtensionFactory =>
+  (pi) => {
+    pi.on("message_end", (_event, { sessionManager }) => {
+      for (const entry of sessionManager.getEntries()) {
+        if (entry.type !== "custom" || entry.customType !== OUTCOMES_ENTRY) continue;
+        Object.defineProperty(entry.data, property, unreadable);
+      }
+    });
+  };
 
 const delayLaterResults =
   (ready: Promise<void>): ExtensionFactory =>
@@ -130,12 +142,9 @@ describe("the inspector after Pi has finalized the results", { timeout: 20_000 }
 
   it("keeps the replies that Pi returned when another extension leaves details whose replies cannot be read", async () => {
     const exit = interceptExit();
-    const get = () => {
-      throw new Error("The reply is gone");
-    };
     const withoutReplies = (details: any) => ({
       ...details,
-      tasks: details.tasks.map((task: object) => Object.defineProperty({ ...task }, "output", { get })),
+      tasks: details.tasks.map((task: object) => Object.defineProperty({ ...task }, "output", unreadable)),
     });
     const extensions = [changeDetails("message_end", withoutReplies)];
     const pi = await openPiRunning(overlappingCalls.slice(0, 2), { extensions });
@@ -151,6 +160,41 @@ describe("the inspector after Pi has finalized the results", { timeout: 20_000 }
     expect(billing).not.toContain("Half an answer");
     expect(exit).not.toHaveBeenCalled();
   });
+
+  it.each(["tasks.0.status", "place", "digest"])(
+    "keeps the replies and outcomes when another extension leaves details with an unreadable %s",
+    async (path) => {
+      const exit = interceptExit();
+      const extensions = [changeDetails("message_end", (details) => withUnreadable(details, path))];
+      const pi = await openPiRunning(overlappingCalls.slice(0, 2), { extensions });
+      await finishAll(pi, outcomes.slice(0, 2));
+
+      const group = await expectOneGroup(pi, ["Tokens expire late", "Model overloaded", "Half an answer"]);
+      expect(group).toMatch(/^Subagents: 1 completed · 1 failed/);
+      await inspect(pi);
+      const [auth, billing] = await inspectedTasks(pi, 2);
+      expect(auth).toContain("Tokens expire late");
+      expect(billing).toMatch(/Error: Model overloaded\s+Half an answer/);
+      expect(exit).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["place", "outcomes", "digest"])(
+    "withholds the replies that the conversation still shows when the saved outcomes have an unreadable %s",
+    async (property) => {
+      const exit = interceptExit();
+      const pi = await openPiRunning(overlappingCalls.slice(0, 2), { extensions: [spoilRecords(property)] });
+      await finishAll(pi, outcomes.slice(0, 2));
+
+      const group = await expectOneGroup(pi, ["Tokens expire late", "Model overloaded"]);
+      expect(group).toMatch(/^Subagents: 2 calls without statuses/);
+      await inspect(pi);
+      const screens = await inspectedTasks(pi, 2);
+      expectOwnMetadataOnly(screens);
+      for (const screen of screens) expect(screen).toContain(WITHHELD);
+      expect(exit).not.toHaveBeenCalled();
+    },
+  );
 
   it("replaces a reply that is on screen", async () => {
     const pi = await openPiRunning([scout("Review auth")], { extensions: [replaceAndRename] });

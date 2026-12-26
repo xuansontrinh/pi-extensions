@@ -119,7 +119,8 @@ sequenceDiagram
   saved parent reply and the position among its calls. [src/transcript.ts](src/transcript.ts) finds the records of a
   result by it, [src/verification.ts](src/verification.ts) decides what they and the result prove, and
   [src/renderer.ts](src/renderer.ts) draws that without looking at saved data itself. There is one saved format, defined
-  by `CallDetails` and `CallOutcomes`; anything else counts as unverified.
+  by `CallDetails` and `CallOutcomes`; anything else counts as unverified. Reading a saved value can throw, which
+  `src/verification.ts` turns into missing evidence, also for `src/transcript.ts`.
   [Watch and inspect](README.md#watch-and-inspect) has the guarantee and its limit.
 - **Native rows.** Pi alone draws the rows of other tools. [Watch and inspect](README.md#watch-and-inspect) has the limit
   that follows, of which the group only warns.
