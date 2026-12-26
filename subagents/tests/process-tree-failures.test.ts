@@ -1,12 +1,13 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { readFile, writeFile } from "node:fs/promises";
-import { delimiter, join } from "node:path";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { terminateProcessTree } from "../src/process-tree.js";
 import { suiteTimeout } from "./support/ownership.js";
+import { stopOnFinish } from "./support/processes.js";
+import { countScans } from "./support/scans.js";
 import { makeTempDir } from "./support/temp-dir.js";
 import { stubTerminationTool } from "./support/windows-cleanup.js";
 
@@ -16,7 +17,7 @@ afterEach(() => vi.unstubAllEnvs());
 
 describe("terminateProcessTree edge cases", () => {
   it.skipIf(!detached)("resolves when the child exits while the process tree is being listed", async () => {
-    const child = spawn(process.execPath, ["-e", ""], { detached, stdio: "ignore" });
+    const child = stopOnFinish(spawn(process.execPath, ["-e", ""], { detached, stdio: "ignore" }));
 
     await expect(terminateProcessTree(child)).resolves.toBeUndefined();
     expect(child.exitCode ?? child.signalCode).not.toBeNull();
@@ -27,7 +28,7 @@ describe("terminateProcessTree edge cases", () => {
     async function terminateExitingChild(outcome: "succeeds" | "fails") {
       const toolFinished = join(await makeTempDir(), "termination-finished");
       await stubTerminationTool(outcome, toolFinished);
-      const child = spawn(process.execPath, ["-e", ""], { detached, stdio: "ignore" });
+      const child = stopOnFinish(spawn(process.execPath, ["-e", ""], { detached, stdio: "ignore" }));
       const exitedFirst = once(child, "exit").then(() => !existsSync(toolFinished));
       const [termination] = await Promise.allSettled([terminateProcessTree(child)]);
       expect(await exitedFirst).toBe(true);
@@ -48,7 +49,7 @@ describe("terminateProcessTree edge cases", () => {
   });
 
   it.skipIf(!detached)("asks a child that leads no process group to stop before killing it", async () => {
-    const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+    const child = stopOnFinish(spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" }));
     await once(child, "spawn");
 
     await terminateProcessTree(child);
@@ -57,7 +58,9 @@ describe("terminateProcessTree edge cases", () => {
   });
 
   it.skipIf(!detached)("still ends the child and reports the failure when ps is unavailable", async () => {
-    const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { detached, stdio: "ignore" });
+    const child = stopOnFinish(
+      spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { detached, stdio: "ignore" }),
+    );
     await once(child, "spawn");
     vi.stubEnv("PATH", await makeTempDir());
 
@@ -67,18 +70,14 @@ describe("terminateProcessTree edge cases", () => {
   });
 
   it.skipIf(!detached)("starts no process scans for a child that never started", async () => {
-    const bin = await makeTempDir();
-    const log = join(bin, "ps.log");
-    await writeFile(join(bin, "ps"), `#!/bin/sh\necho scan >> "${log}"\n`, { mode: 0o755 });
-    vi.stubEnv("PATH", `${bin}${delimiter}${process.env.PATH}`);
+    const scans = await countScans();
     const child = spawn("pi-subagents-command-that-does-not-exist", { detached, stdio: "ignore" });
     child.on("error", () => undefined);
-    const scans = async () => (await readFile(log, "utf8").catch(() => "")).split("\n").length;
 
     await terminateProcessTree(child);
-    const atReturn = await scans();
+    expect(scans()).toBe(0);
     await delay(1000);
 
-    expect(await scans()).toBe(atReturn);
+    expect(scans()).toBe(0);
   });
 });

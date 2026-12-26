@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { expect, vi } from "vitest";
 import type { RunResult } from "../../src/runner.js";
 import { assistantEnd, jsonl } from "./pi-events.js";
-import { killRecordedProcessesOnFinish } from "./processes.js";
+import { stopOnFinish, stopSpawnedOnFinish } from "./processes.js";
 import { startUntilReady } from "./run-agent.js";
 import { makeTempDir } from "./temp-dir.js";
 import { stubTerminationTool } from "./windows-cleanup.js";
@@ -34,9 +34,6 @@ const fixture = fileURLToPath(new URL("../fixtures/ownership.mjs", import.meta.u
 // The real kill: a test that fails while process.kill is spied must still stop its processes.
 const realKill = process.kill.bind(process);
 
-const stopRecordedProcessesOnFinish = (dir: string) =>
-  killRecordedProcessesOnFinish(dir, ["leaf.pid", "intermediate.pid", "pi.pid"], realKill);
-
 export const hangingAfter = (...steps: OwnershipStep[]): OwnershipStep[] => [
   { stdout: jsonl(assistantEnd(partialText)) },
   ...steps,
@@ -47,7 +44,7 @@ export const hangingAfter = (...steps: OwnershipStep[]): OwnershipStep[] => [
 // A `holder` step returns only after the command's parent has exited, so the command outlives it.
 export async function ownershipPi(steps: OwnershipStep[]) {
   const dir = await makeTempDir();
-  stopRecordedProcessesOnFinish(dir);
+  stopSpawnedOnFinish(dir, ["leaf", "intermediate", "pi"], realKill);
   const scenario = join(dir, "scenario.json");
   await writeFile(scenario, JSON.stringify({ steps }));
   return {
@@ -83,8 +80,7 @@ export async function startRun(standIn: OwnershipPi) {
 
 export async function startUnrelatedProcess(): Promise<string> {
   const dir = await makeTempDir();
-  stopRecordedProcessesOnFinish(dir);
-  spawn(process.execPath, [fixture, "leaf", dir, "false"], { detached: true, stdio: "ignore" }).unref();
+  stopOnFinish(spawn(process.execPath, [fixture, "leaf", dir, "false"], { detached: true, stdio: "ignore" }));
   return join(dir, "leaf.pid");
 }
 

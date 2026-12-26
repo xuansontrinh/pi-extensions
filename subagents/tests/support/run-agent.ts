@@ -36,8 +36,12 @@ export async function startUntilReady(
   overrides: Omit<Partial<RunOptions>, "signal"> = {},
 ) {
   const controller = new AbortController();
-  onTestFinished(() => controller.abort());
   const running = runAgent(runOptions(standIn, { ...overrides, signal: controller.signal }));
+  // Only the runner knows a child that has not recorded its pid yet, so wait until it has stopped that child.
+  onTestFinished(async () => {
+    controller.abort();
+    await running;
+  });
   await vi.waitFor(() => expect(existsSync(standIn.readyFile)).toBe(true), { timeout: 10_000, interval: 5 });
   return { running, abort: () => controller.abort() };
 }

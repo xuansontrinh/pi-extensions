@@ -1,13 +1,24 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, writeFileSync } from "node:fs";
-import { chmod, readdir } from "node:fs/promises";
+import { chmod, readdir, readFile, rm } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { BUDGET_MS } from "../src/process-ownership.js";
 import { isolateTempDir } from "./support/isolated-run.js";
-import { suiteTimeout } from "./support/ownership.js";
+import { hangingAfter, ownershipPi, suiteTimeout } from "./support/ownership.js";
 import { assistantEnd, jsonl } from "./support/pi-events.js";
-import { expectGone, isAlive, killRecordedProcessesOnFinish, readPid } from "./support/processes.js";
-import { agent, cancelOnceReady, startUntilReady, type StandIn } from "./support/run-agent.js";
+import {
+  expectGone,
+  expectStoppedAtRemoval,
+  isAlive,
+  readPid,
+  startNaming,
+  stopOnFinish,
+  stopSpawnedOnFinish,
+} from "./support/processes.js";
+import { agent, cancelOnceReady, runOptions, startUntilReady, type StandIn } from "./support/run-agent.js";
 import { standInPi, type Step } from "./support/stand-in-pi.js";
 import { makeTempDir, writeFileIn } from "./support/temp-dir.js";
 import { exitsDuringCleanup, stubTerminationTool } from "./support/windows-cleanup.js";
@@ -16,6 +27,44 @@ const partialWork: Step[] = [{ stdout: jsonl(assistantEnd("Half an answer")) }, 
 const partialResult = { partialOutput: "Half an answer", usage: { input: 10, output: 5, turns: 1 } };
 
 afterEach(() => vi.unstubAllEnvs());
+
+/** Starts a run whose child exits on EOF and leaves an unmarked detached descendant that periodic polls cannot see. */
+async function startExitingOnEof() {
+  const dir = await makeTempDir();
+  stopSpawnedOnFinish(dir, ["leaf", "pi"]);
+  const leafPidFile = join(dir, "leaf.pid");
+  const leaf = fileURLToPath(new URL("./fixtures/leaf.mjs", import.meta.url));
+  const fixture = new URL("./fixtures/instruction-prompt.mjs", import.meta.url).href;
+  const script = await writeFileIn(
+    dir,
+    "exit-on-eof.mjs",
+    `import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
+import { receiveInstructionPrompt } from ${JSON.stringify(fixture)};
+writeFileSync("pi.pid", String(process.pid));
+await receiveInstructionPrompt({ keepInputOpen: true });
+const leaf = spawn(process.execPath, ${JSON.stringify([leaf, leafPidFile])}, { detached: true, env: {}, stdio: "ignore" });
+writeFileSync("leaf.spawned", String(leaf.pid));
+leaf.unref();
+process.stdin.resume();`,
+  );
+  // Hide the leaf from periodic polls and give EOF time to cause exit before the cancellation snapshot.
+  const ps = await writeFileIn(
+    dir,
+    "ps",
+    `#!/bin/sh
+[ -f "$(dirname "$0")/inspect" ] || exit 0
+sleep 0.3
+PATH="$TEST_ORIGINAL_PATH" exec ps "$@"
+`,
+  );
+  await chmod(ps, 0o755);
+  vi.stubEnv("TEST_ORIGINAL_PATH", process.env.PATH);
+  vi.stubEnv("PATH", `${dir}${delimiter}${process.env.PATH}`);
+  const pi = { command: process.execPath, args: [script] };
+  const { running, abort } = await startUntilReady({ dir, pi, readyFile: leafPidFile });
+  return { dir, leafPid: await readPid(leafPidFile), leafPidFile, running, abort };
+}
 
 describe("runAgent cancellation waits for cleanup", () => {
   it("returns cancelled only after the child and its descendant commands have exited", async () => {
@@ -33,38 +82,7 @@ describe("runAgent cancellation waits for cleanup", () => {
     "stops an unmarked detached descendant of an acknowledged RPC child that exits on EOF",
     suiteTimeout,
     async () => {
-      const dir = await makeTempDir();
-      killRecordedProcessesOnFinish(dir);
-      const leaf = fileURLToPath(new URL("./fixtures/leaf.mjs", import.meta.url));
-      const fixture = new URL("./fixtures/instruction-prompt.mjs", import.meta.url).href;
-      const script = await writeFileIn(
-        dir,
-        "exit-on-eof.mjs",
-        `import { spawn } from "node:child_process";
-import { writeFileSync } from "node:fs";
-import { receiveInstructionPrompt } from ${JSON.stringify(fixture)};
-writeFileSync("pi.pid", String(process.pid));
-await receiveInstructionPrompt({ keepInputOpen: true });
-spawn(process.execPath, [${JSON.stringify(leaf)}, "leaf.pid"], { detached: true, env: {}, stdio: "ignore" }).unref();
-process.stdin.resume();`,
-      );
-      // Hide the leaf from periodic polls and give EOF time to cause exit before the cancellation snapshot.
-      const ps = await writeFileIn(
-        dir,
-        "ps",
-        `#!/bin/sh
-[ -f "$(dirname "$0")/inspect" ] || exit 0
-sleep 0.3
-PATH="$TEST_ORIGINAL_PATH" exec ps "$@"
-`,
-      );
-      await chmod(ps, 0o755);
-      vi.stubEnv("TEST_ORIGINAL_PATH", process.env.PATH);
-      vi.stubEnv("PATH", `${dir}${delimiter}${process.env.PATH}`);
-      const pi = { command: process.execPath, args: [script] };
-      const leafPidFile = join(dir, "leaf.pid");
-      const { running, abort } = await startUntilReady({ dir, pi, readyFile: leafPidFile });
-      const leafPid = await readPid(leafPidFile);
+      const { dir, leafPid, running, abort } = await startExitingOnEof();
       expect(isAlive(leafPid)).toBe(true);
 
       writeFileSync(join(dir, "inspect"), "");
@@ -73,6 +91,21 @@ PATH="$TEST_ORIGINAL_PATH" exec ps "$@"
       expect(await running).toMatchObject({ status: "cancelled" });
       expect(isAlive(await readPid(join(dir, "pi.pid")))).toBe(false);
       expect(isAlive(leafPid)).toBe(false);
+    },
+  );
+
+  // Removing the pid file simulates a startup interrupted before the descendant records its pid.
+  it.skipIf(process.platform !== "linux")(
+    "has stopped only the unmarked descendant of a child that exits on EOF, with an unrecorded pid, once a test ends",
+    async () => {
+      const fixtureStarted = expectStoppedAtRemoval();
+      const { dir, leafPid, leafPidFile, running } = await startExitingOnEof();
+      fixtureStarted(dir, [leafPid], startNaming(dir));
+      await rm(leafPidFile);
+      // End the run while polls cannot see the leaf, so that the runner does not stop it in the fixture's place.
+      process.kill(await readPid(join(dir, "pi.pid")), "SIGKILL");
+      await running;
+      expect(isAlive(leafPid)).toBe(true);
     },
   );
 
@@ -91,6 +124,26 @@ PATH="$TEST_ORIGINAL_PATH" exec ps "$@"
       expect(result.error).toBeUndefined();
     },
   );
+});
+
+describe.skipIf(process.platform === "win32")("the parent of a cancelled run", suiteTimeout, () => {
+  const cancelledRun = fileURLToPath(new URL("./fixtures/cancelled-run.mjs", import.meta.url));
+
+  it.each([
+    ["commands ignore SIGTERM", "cancelled", []],
+    ["the system refuses to stop pi", "failed", ["pi.pid"]],
+  ])("gets the result within the cleanup budget and exits by itself when %s", async (_when, status, refused) => {
+    const { dir, pi } = await ownershipPi(hangingAfter({ holder: { ignoreTerm: true } }));
+    const args = [cancelledRun, JSON.stringify(runOptions({ dir, pi })), ...refused];
+    const parent = stopOnFinish(spawn(process.execPath, args, { stdio: "ignore" }));
+
+    expect(await once(parent, "exit", { signal: AbortSignal.timeout(20_000) })).toEqual([0, null]);
+
+    const result = JSON.parse(await readFile(join(dir, "result.json"), "utf8"));
+    expect(result.status).toBe(status);
+    expect(result.cleanupMs).toBeLessThanOrEqual(BUDGET_MS);
+    expect(result.lingeredMs).toBeLessThan(1000);
+  });
 });
 
 async function cancelAndExpectUnconfirmed(standIn: StandIn, tmp: string): Promise<void> {

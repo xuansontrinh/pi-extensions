@@ -192,7 +192,9 @@ describe.skipIf(process.platform === "win32")(
       const started = { listings: mocks.execFile.mock.calls.length, spawns: mocks.spawn.mock.calls.length };
       const sent = [...signals];
 
-      for (const callback of late) callback(null, { stdout: `${piPid} 1 ${new Date().toUTCString()}\n` });
+      const [day, month, date, year, time] = new Date().toString().split(" ");
+      const row = `${piPid} 1 ${day} ${month} ${date} ${time} ${year} ${piPid}\n`;
+      for (const callback of late) callback(null, { stdout: row });
       await sleep(1000);
 
       expect({ listings: mocks.execFile.mock.calls.length, spawns: mocks.spawn.mock.calls.length }).toEqual(started);
