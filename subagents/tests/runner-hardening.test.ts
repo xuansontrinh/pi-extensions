@@ -5,7 +5,7 @@ import { runAgent, type RunOptions } from "../src/runner.js";
 import { expectInputPipesReleased, expectPipeFailure, startBreakablePipe } from "./support/instruction-pipes.js";
 import { malformedMessageRecords } from "./support/malformed-records.js";
 import { suiteTimeout } from "./support/ownership.js";
-import { agentEnd, assistantEnd, jsonl, settled } from "./support/pi-events.js";
+import { agentEnd, assistantEnd, jsonl, settled, toolResult } from "./support/pi-events.js";
 import { expectGone } from "./support/processes.js";
 import { agent, cancelOnceReady, runOptions, runToEnd, type StandIn } from "./support/run-agent.js";
 import { standInPi, type Step } from "./support/stand-in-pi.js";
@@ -49,6 +49,7 @@ describe("runAgent attempt boundaries", () => {
   const starts = [
     ["agent_start", { type: "agent_start" }],
     ["an assistant message_start", { type: "message_start", message: { role: "assistant", content: [] } }],
+    ["a tool result", { type: "message_end", message: toolResult() }],
   ] as const;
 
   it.each(starts)("a settled reply cannot succeed once %s begins another attempt", async (_name, start) => {
@@ -130,6 +131,33 @@ describe("runAgent tool calls", () => {
     ]);
 
     expect(result).toMatchObject({ status: "completed", output: "Done" });
+  });
+
+  const [first, second, third] = ["First", "Second", "Third"].map((text) => assistantEnd(text));
+  const runWithSummary = (delivered: (typeof first)[], ...listed: (typeof first | undefined)[]) => {
+    const messages = listed.map((reply) => reply?.message ?? toolResult());
+    return runToEnd([{ stdout: jsonl(...delivered, agentEnd(false, messages), settled()) }]);
+  };
+
+  it("fails when the run summary lists the latest delivered reply before a tool result, not all earlier ones", async () => {
+    const result = await runWithSummary([first, second], second, undefined, third);
+
+    expect(result).toMatchObject({ status: "failed", partialOutput: "Second" });
+    expect(result.error).toMatch(/incomplete/i);
+  });
+
+  it("fails without partial output when only the run summary holds a reply after a tool result", async () => {
+    const result = await runWithSummary([], undefined, first);
+
+    expect(result.status).toBe("failed");
+    expect(result.error).toMatch(/incomplete/i);
+    expect(result.partialOutput).toBeUndefined();
+  });
+
+  it("completes when equal replies were delivered before and after a tool result that only the summary has", async () => {
+    const result = await runWithSummary([first, first], first, undefined, first);
+
+    expect(result).toMatchObject({ status: "completed", output: "First" });
   });
 });
 

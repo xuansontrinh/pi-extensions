@@ -108,6 +108,12 @@ sequenceDiagram
   [src/tool.ts](src/tool.ts) admits calls in submission order, including after one that leaves early.
 - **Results.** [Call the tool](README.md#call-the-tool) has the contract for replies and size limits. `src/tool.ts`
   builds what the parent receives and the task details; the display reads both and changes neither.
+- **Child events.** `src/events.ts` checks messages of known roles against Pi's message types, also those in the summaries
+  of a turn (`turn_end`) and of a run (`agent_end`), and ignores unknown roles and event types. Execution events, tool
+  result messages and both summaries can describe the same call. Each of them makes `src/execution-state.ts` wait for a
+  fresh reply, but only execution events count as tool activity on display. Only a `message_end` delivers a reply and its
+  usage. A run summary arrives after the replies, so its last tool result counts unless the latest delivered reply is
+  among those that the summary lists after it.
 - **Transcript.** The conversation holds a fixed label for each call and one group of results per parent turn; progress
   goes to a widget above the editor. `index.ts` adds the group in Pi's `turn_end`; [src/transcript.ts](src/transcript.ts)
   finds what belongs in it, live and restored, and [src/renderer.ts](src/renderer.ts) draws it.
@@ -115,7 +121,11 @@ sequenceDiagram
   saved parent reply and the position among its calls. [src/transcript.ts](src/transcript.ts) finds the records of a
   result by it, [src/verification.ts](src/verification.ts) decides what they and the result prove, and
   [src/renderer.ts](src/renderer.ts) draws that without looking at saved data itself. There is one saved format, defined
-  by `CallDetails` and `CallOutcomes`; anything else counts as unverified.
+  by `CallDetails` and `CallOutcomes`; anything else counts as unverified. Reading a saved value can throw, which
+  `src/verification.ts` turns into missing evidence, also for `src/transcript.ts` and `index.ts`. A group entry whose
+  list is missing this way shows nothing, and `ungroupedTurns` finds its turn again. Pi keeps the component of a group,
+  which keeps what it drew. So if `turn_end` adds a group for results that are already on screen, `index.ts` makes every
+  group draw itself again.
   [Watch and inspect](README.md#watch-and-inspect) has the guarantee and its limit.
 - **Native rows.** Pi alone draws the rows of other tools. [Watch and inspect](README.md#watch-and-inspect) has the limit
   that follows, of which the group only warns.

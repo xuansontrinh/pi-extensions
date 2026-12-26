@@ -9,6 +9,8 @@ type Tool = ToolActivity & { id: string };
 
 interface Attempt {
   message?: AssistantMessage;
+  /** Texts of all its completed messages, to compare with the run summary. */
+  replies: string[];
   draft: string;
   streaming?: { text: Map<number, string>; usage: MessageUsage } | undefined;
   /** Set by a declared tool call or any tool activity, until a later complete reply arrives. */
@@ -19,7 +21,7 @@ interface Attempt {
 /** The child decides how many tools it runs, so the oldest finished ones are dropped. */
 const MAX_TOOLS = 50;
 
-const newAttempt = (): Attempt => ({ draft: "", awaitsReply: false, willRetry: false });
+const newAttempt = (): Attempt => ({ replies: [], draft: "", awaitsReply: false, willRetry: false });
 
 const isRunning = ({ state }: Tool) => state === "running";
 
@@ -77,6 +79,13 @@ export function createExecutionState() {
     phase = "running";
   }
 
+  /** Replies can be equal, so the latest one follows the tool only if more like it arrived than came before the tool. */
+  function isLatestAfterTool({ beforeTool, afterTool }: { beforeTool: string[]; afterTool: string[] }): boolean {
+    const text = attempt.message?.text;
+    const countIn = (texts: string[]) => texts.filter((other) => other === text).length;
+    return countIn(afterTool) > 0 && countIn(attempt.replies) > countIn(beforeTool);
+  }
+
   return {
     apply(events: SubagentEvent[]): void {
       for (const event of events) {
@@ -88,9 +97,10 @@ export function createExecutionState() {
           case "tool_start":
           case "tool_update":
           case "tool_end":
+          case "tool_result":
             if (phase !== "running") startAttempt();
             attempt.awaitsReply = true;
-            if (event.type !== "tool_update") recordTool(event);
+            if (event.type === "tool_start" || event.type === "tool_end") recordTool(event);
             break;
           case "agent_start":
             startAttempt();
@@ -126,10 +136,12 @@ export function createExecutionState() {
               addUsage(total, streaming && isZero(event.usage) ? streaming.usage : event.usage).turns++;
               attempt.draft = event.text || streamedText() || attempt.draft;
               attempt.message = event;
+              attempt.replies.push(event.text);
               reportedThinkingLevel = event.thinkingLevel ?? reportedThinkingLevel;
               attempt.awaitsReply = event.requestsTool === true || (attempt.awaitsReply && !isComplete(event));
               attempt.streaming = undefined;
             } else {
+              if (event.replies && !isLatestAfterTool(event.replies)) attempt.awaitsReply = true;
               attempt.willRetry = event.willRetry;
               phase = "ended";
             }

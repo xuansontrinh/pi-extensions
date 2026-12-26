@@ -27,7 +27,19 @@ export function assistantEnd(text: string, overrides: Record<string, unknown> = 
   };
 }
 
-export const agentEnd = (willRetry = false) => ({ type: "agent_end", messages: [], willRetry });
+export const toolResult = (overrides: Record<string, unknown> = {}) => ({
+  role: "toolResult",
+  toolCallId: "call_1",
+  toolName: "bash",
+  content: [{ type: "text", text: "ok" }],
+  isError: false,
+  timestamp: 1,
+  ...overrides,
+});
+
+export const turnEnd = (message: unknown, ...toolResults: unknown[]) => ({ type: "turn_end", message, toolResults });
+
+export const agentEnd = (willRetry = false, messages: unknown[] = []) => ({ type: "agent_end", messages, willRetry });
 
 export const settled = (aborted = false) => ({ type: "agent_settled", aborted });
 

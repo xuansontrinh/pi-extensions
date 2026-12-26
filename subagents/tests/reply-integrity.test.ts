@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { createExecutionState } from "../src/execution-state.js";
 import { parse, updatesReporting } from "./support/parse-events.js";
-import { agentEnd, assistantEnd, jsonl, settled } from "./support/pi-events.js";
+import { agentEnd, assistantEnd, jsonl, settled, toolResult, turnEnd } from "./support/pi-events.js";
 import { runToEnd } from "./support/run-agent.js";
 
 const toolCall = { type: "toolCall", id: "call_1", name: "bash", arguments: { command: "ls" } };
@@ -10,6 +11,14 @@ const requestingTool = (stopReason: string) =>
 const toolStart = { type: "tool_execution_start", toolCallId: "call_1", toolName: "bash", args: {} };
 const toolUpdate = { ...toolStart, type: "tool_execution_update", partialResult: { content: [] } };
 const toolEnd = { type: "tool_execution_end", toolCallId: "call_1", toolName: "bash", isError: false };
+
+const resultStart = { type: "message_start", message: toolResult() };
+const resultEnd = { type: "message_end", message: toolResult() };
+const resultOnly: [string, object[]][] = [
+  ["has only its result message", [resultEnd]],
+  ["has only the start of its result message", [resultStart]],
+  ["has only its result in a turn summary", [turnEnd(assistantEnd("Before").message, toolResult())]],
+];
 
 const streamUpdate = updatesReporting({ input: 100, output: 1 });
 
@@ -34,11 +43,53 @@ describe("runAgent replies around tool calls", () => {
     ["starts, reports progress and finishes", [toolStart, toolUpdate, toolEnd]],
     ["reports progress", [toolUpdate]],
     ["finishes", [toolEnd]],
+    ...resultOnly,
   ])("a reply cannot succeed when tool activity follows it and a tool call %s", async (_name, activity) => {
     const result = await runToEnd([{ stdout: jsonl(assistantEnd("Before"), ...activity, agentEnd(), settled()) }]);
 
-    expect(result).toMatchObject({ status: "failed", partialOutput: "Before", usage: oneTurn });
     expect(result.output).toBeUndefined();
+    expect(result).toMatchObject({ status: "failed", partialOutput: "Before", usage: oneTurn });
+    expect(result.error).toMatch(/incomplete/i);
+  });
+
+  it.each(resultOnly)("completes with the fresh reply that follows a tool call that %s", async (_name, activity) => {
+    const result = await runToEnd([
+      { stdout: jsonl(assistantEnd("Before"), ...activity, assistantEnd("Done"), agentEnd(), settled()) },
+    ]);
+
+    expect(result).toMatchObject({ status: "completed", output: "Done", usage: { input: 20, output: 10, turns: 2 } });
+  });
+
+  it("counts a call once, without the usage of its tool, when events, messages and both summaries describe it", () => {
+    const request = requestingTool("toolUse");
+    const reply = assistantEnd("Done");
+    const result = toolResult({ usage: { input: 1000, output: 500, cost: { total: 3 } } });
+    const state = createExecutionState();
+    state.apply(
+      parse(
+        request,
+        toolStart,
+        toolEnd,
+        { type: "message_start", message: result },
+        { type: "message_end", message: result },
+        turnEnd(request.message, result),
+        reply,
+        turnEnd(reply.message),
+        agentEnd(false, [request.message, result, reply.message]),
+        settled(),
+      ),
+    );
+
+    expect(state.result()).toEqual({ output: "Done" });
+    expect(state.tools()).toEqual([{ name: "bash", state: "done" }]);
+    expect(state.usage()).toEqual({ input: 20, output: 10, cacheRead: 0, cacheWrite: 0, cost: 0.02, turns: 2 });
+  });
+
+  it("completes with a reply that a turn summary without tool results follows", async () => {
+    const reply = assistantEnd("Done");
+    const result = await runToEnd([{ stdout: jsonl(reply, turnEnd(reply.message), agentEnd(), settled()) }]);
+
+    expect(result).toMatchObject({ status: "completed", output: "Done", usage: oneTurn });
   });
 
   it.each(["stop", "toolUse"])(
@@ -61,6 +112,46 @@ describe("runAgent replies around tool calls", () => {
       expect(result).toMatchObject({ status: "completed", output: "Done", usage: { input: 20, output: 10, turns: 2 } });
     },
   );
+});
+
+describe("runAgent replies next to a run summary", () => {
+  const before = assistantEnd("Before");
+  const done = assistantEnd("Done");
+  const bothTurns = { input: 20, output: 10, turns: 2 };
+
+  it.each([
+    ["ends with a tool result", [before.message, toolResult()]],
+    ["holds a newer reply after a tool result", [before.message, toolResult(), done.message]],
+    ["repeats the reply after a tool result", [before.message, toolResult(), before.message]],
+  ])("a reply cannot succeed when no other was delivered after it and the summary %s", async (_name, messages) => {
+    const result = await runToEnd([{ stdout: jsonl(before, agentEnd(false, messages), settled()) }]);
+
+    expect(result.output).toBeUndefined();
+    expect(result).toMatchObject({ status: "failed", partialOutput: "Before", usage: oneTurn });
+    expect(result.error).toMatch(/incomplete/i);
+  });
+
+  const unknown = [
+    { role: "notification", content: null },
+    { role: "constructor" },
+    { role: "bashExecution", command: "ls", output: "a.txt" },
+  ];
+
+  it.each([
+    ["is the only report of a tool result before it", [before.message, toolResult(), done.message]],
+    ["holds messages of unknown roles", [...unknown, before.message, done.message, ...unknown]],
+  ])("completes with the delivered fresh reply when the summary %s", async (_name, messages) => {
+    const result = await runToEnd([{ stdout: jsonl(before, done, agentEnd(false, messages), settled()) }]);
+
+    expect(result).toMatchObject({ status: "completed", output: "Done", usage: bothTurns });
+  });
+
+  it("completes with the reply of a retry when the summary of the earlier attempt ends with a tool result", async () => {
+    const attempts = [before, agentEnd(true, [before.message, toolResult()]), done, agentEnd(false, [done.message])];
+    const result = await runToEnd([{ stdout: jsonl(...attempts, settled()) }]);
+
+    expect(result).toMatchObject({ status: "completed", output: "Done", usage: bothTurns });
+  });
 });
 
 const malformedRecords = [

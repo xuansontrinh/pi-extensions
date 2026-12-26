@@ -195,7 +195,9 @@ describe("createEventParser message records", () => {
     expect(parse(record)).toEqual([{ type: "malformed", line: JSON.stringify(record) }]);
   });
 
-  it.each(["user", "toolResult"])("ignores a well-formed %s message", (role) => {
-    expect(parse({ type: "message_end", message: { role, content: [{ type: "text", text: "x" }] } })).toEqual([]);
+  it("ignores a well-formed user message", () => {
+    const message = { role: "user", content: [{ type: "text", text: "x" }] };
+
+    expect(parse({ type: "message_end", message })).toEqual([]);
   });
 });

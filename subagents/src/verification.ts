@@ -103,35 +103,64 @@ const isTask = (task: unknown): task is TaskResult =>
   isRecord(task.usage) &&
   USAGE_FIELDS.every((field) => task.usage[field] !== undefined && isCount(task.usage[field]));
 
-const tasksIn = (saved: unknown): unknown[] => (isRecord(saved) && Array.isArray(saved.tasks) ? saved.tasks : []);
+/** Another extension can put a property that throws in the place of a value. That tells as little as a missing one. */
+function tryRead<T>(read: () => T): T | undefined {
+  try {
+    return read();
+  } catch {
+    return undefined;
+  }
+}
+
+export const valueIn = (saved: unknown, key: string): unknown =>
+  tryRead(() => (isRecord(saved) ? saved[key] : undefined));
+
+/** Reads a list by its indexes only, because its methods can have been replaced too. */
+export function listIn(saved: unknown, key: string): unknown[] | undefined {
+  const list = valueIn(saved, key);
+  if (!Array.isArray(list)) return undefined;
+  return Array.from({ length: list.length }, (_, index) => tryRead(() => list[index]));
+}
+
+/** Each part is read on its own, so that one that cannot be read does not hide what the others say. */
+function digestIn(saved: unknown) {
+  const digest = valueIn(saved, "digest");
+  return {
+    content: valueIn(digest, "content"),
+    tasks: valueIn(digest, "tasks"),
+    replies: valueIn(digest, "replies"),
+  };
+}
 
 /** Tasks that another extension may have reordered. The only task of a call needs no position to be told apart. */
 function inOriginalOrder(tasks: unknown[], count: number): unknown[] {
   if (count === 1 && tasks.length === 1) return tasks;
   const byPosition = new Map<unknown, unknown>();
   for (const task of tasks) {
-    if (isRecord(task) && !byPosition.has(task.position)) byPosition.set(task.position, task);
+    const position = valueIn(task, "position");
+    if (!byPosition.has(position)) byPosition.set(position, task);
   }
   return Array.from({ length: count }, (_, position) => byPosition.get(position));
 }
 
 /** How the tasks of a call ended according to something read from a session, which can hold anything. */
 function readOutcomes(saved: unknown): Outcomes | undefined {
-  if (!isRecord(saved) || !Array.isArray(saved.tasks)) return undefined;
-  const { mode, tasks } = saved;
+  const mode = valueIn(saved, "mode") as Outcomes["mode"];
+  const tasks = listIn(saved, "tasks");
+  if (!tasks) return undefined;
   const count = tasks.length;
   const isFitting = mode === "parallel" ? count > 0 : (mode === "single" && count === 1) || (mode === "none" && !count);
   if (!isFitting) return undefined;
   const ordered = inOriginalOrder(tasks, count);
-  return ordered.every(isTask) ? { mode, tasks: ordered.map(withoutReply) } : undefined;
+  // Here a value that cannot be read must not pass for a missing one, because a task can lack a model or level.
+  return tryRead(() => (ordered.every(isTask) ? { mode, tasks: ordered.map(withoutReply) } : undefined));
 }
 
 /** A saved call, if its evidence of how the tasks ended is complete and unchanged. */
 export function readCall(saved: unknown): CallDetails | undefined {
   const outcomes = readOutcomes(saved);
-  if (!outcomes || !isRecord(saved) || !isRecord(saved.digest)) return undefined;
-  const { content, tasks, replies } = saved.digest;
-  if (!isDigest(content) || !isDigest(replies) || tasks !== tasksDigest(outcomes)) return undefined;
+  const { content, tasks, replies } = digestIn(saved);
+  if (!outcomes || !isDigest(content) || !isDigest(replies) || tasks !== tasksDigest(outcomes)) return undefined;
   return { ...outcomes, digest: { content, tasks, replies } };
 }
 
@@ -178,24 +207,17 @@ const isRequestOf = ({ agent, task, model, thinkingLevel }: TaskResult, request:
   (request.model ?? model) === model &&
   (request.thinkingLevel ?? thinkingLevel) === thinkingLevel;
 
-function isAsRequested({ mode, tasks }: CallDetails, args: Record<string, unknown>): boolean {
+function isAsRequested({ mode, tasks }: CallDetails, args: unknown): boolean {
   if (mode === "none") return true;
-  const requests = mode === "parallel" ? args.tasks : [args];
-  return (
-    Array.isArray(requests) &&
-    requests.length === tasks.length &&
-    tasks.every((task, index) => isRequestOf(task, requests[index]))
-  );
+  const requests = mode === "parallel" ? listIn(args, "tasks") : [args];
+  if (requests?.length !== tasks.length) return false;
+  // A choice that cannot be read must not pass for one that the parent left open.
+  return tryRead(() => tasks.every((task, index) => isRequestOf(task, requests[index]))) ?? false;
 }
 
-/** Another extension can put a property that throws in the place of a text. That tells as little as a missing one. */
 function textIn(task: unknown, field: keyof Reply): string | undefined {
-  try {
-    const text = isRecord(task) ? task[field] : undefined;
-    return typeof text === "string" ? text : undefined;
-  } catch {
-    return undefined;
-  }
+  const text = valueIn(task, field);
+  return typeof text === "string" ? text : undefined;
 }
 
 /**
@@ -203,8 +225,8 @@ function textIn(task: unknown, field: keyof Reply): string | undefined {
  * extension added is not, so the digest is compared without those that the task may not have had.
  */
 function originalReplies(details: unknown, { tasks, digest }: CallDetails): Reply[] | undefined {
-  const saved = inOriginalOrder(tasksIn(details), tasks.length).map((task) => ({
-    status: isRecord(task) ? task.status : undefined,
+  const saved = inOriginalOrder(listIn(details, "tasks") ?? [], tasks.length).map((task) => ({
+    status: valueIn(task, "status"),
     output: textIn(task, "output") ?? "",
     error: textIn(task, "error"),
   }));
@@ -231,8 +253,9 @@ const withReplies = (call: CallDetails, replies: Reply[] | undefined): CallDetai
 
 /** The details of a result if they still tell how its tasks ended, even if their replies were changed. */
 export function unchangedDetails(result: Returned & { details?: unknown }): CallDetails | undefined {
-  const call = readCall(result.details);
-  return call && fitsContent(call, result) ? withReplies(call, originalReplies(result.details, call)) : undefined;
+  const details = valueIn(result, "details");
+  const call = readCall(details);
+  return call && fitsContent(call, result) ? withReplies(call, originalReplies(details, call)) : undefined;
 }
 
 /**
@@ -264,22 +287,34 @@ export interface CallEvidence {
   /** Whether the details of the result are those of this call. A copy of another one's tells nothing about it. */
   hasOwnDetails: boolean;
   /** The arguments of the call. An extension can change them before the tasks run. */
-  request: Record<string, unknown>;
+  request: unknown;
+}
+
+/** The digest on record covers the error flag, so it fits at most one value of a flag that cannot be read. */
+function errorFlagOf(result: Returned, record: CallDetails | undefined): boolean | undefined {
+  const isError = valueIn(result, "isError");
+  if (typeof isError === "boolean") return isError;
+  const { content } = result;
+  return [false, true].find((value) => record && hasOwnContent(record, { content, isError: value }));
 }
 
 /** Verifies the outcomes of a call and its replies independently, so that damage to one does not hide the other. */
 export function verifyCall(
-  { content, isError, details }: Returned & { details?: unknown },
+  result: Returned & { details?: unknown },
   { records, hasOwnDetails, request }: CallEvidence,
 ): CallResult {
-  const returned = { content, isError };
+  const { content } = result;
+  const details = valueIn(result, "details");
   const [record] = records;
-  if (!record) return { ...returned, details: undefined };
-  const own = hasOwnDetails && isRecord(details) ? details : {};
+  const isError = errorFlagOf(result, record);
+  // Without details, the flag is not shown.
+  if (!record || isError === undefined) return { content, isError: isError ?? false, details: undefined };
+  const returned = { content, isError };
+  const own = hasOwnDetails ? details : undefined;
   const outcomes = readOutcomes(own);
   const tasks = outcomes && tasksDigest(outcomes);
-  const { content: ownContent, tasks: ownTasks, replies: ownReplies } = isRecord(own.digest) ? own.digest : {};
-  const ownDigest = { content: ownContent, tasks: isDigest(ownTasks) ? ownTasks : tasks, replies: ownReplies };
+  const savedDigest = digestIn(own);
+  const ownDigest = { ...savedDigest, tasks: isDigest(savedDigest.tasks) ? savedDigest.tasks : tasks };
   // A missing or malformed digest says nothing, and leaves what the others say.
   const isAgreed = (...parts: (keyof CallDetails["digest"])[]) =>
     [...records.map(({ digest }) => digest), ownDigest].every((digest) =>
@@ -299,7 +334,7 @@ export function verifyCall(
   if (isVerified) return { ...returned, details: withReplies(record, replies) };
 
   if (!replies || !isAgreed("content", "replies")) return { ...returned, details: undefined };
-  const isSingle = [...records, details].every((saved) => isRecord(saved) && saved.mode === "single");
+  const isSingle = [...records, details].every((saved) => valueIn(saved, "mode") === "single");
   return { ...returned, details: undefined, replies: unreturnedReplies(record, replies, returned, isSingle) };
 }
 

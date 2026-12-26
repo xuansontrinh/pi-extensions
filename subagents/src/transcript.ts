@@ -1,7 +1,15 @@
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
-import { isRecord } from "./events.js";
 import { SUBAGENT_TOOL } from "./tool.js";
-import { digestOf, outcomesOf, readCall, verifyCall, type CallDetails, type CallResult } from "./verification.js";
+import {
+  digestOf,
+  listIn,
+  outcomesOf,
+  readCall,
+  valueIn,
+  verifyCall,
+  type CallDetails,
+  type CallResult,
+} from "./verification.js";
 
 /**
  * The entry that shows the results of one parent turn as a group. It holds the IDs of the entries in which Pi saved the
@@ -60,8 +68,8 @@ function turnsOf(branch: SessionEntry[]): Turn[] {
 /** The results of the subagent calls. The call tells which these are, because other extensions can rename a result. */
 const resultsIn = ({ calls, entries }: Turn) =>
   entries
-    .flatMap(({ id, ...entry }) =>
-      entry.type === "message" && entry.message.role === "toolResult" ? [{ id, message: entry.message }] : [],
+    .flatMap((entry) =>
+      entry.type === "message" && entry.message.role === "toolResult" ? [{ id: entry.id, message: entry.message }] : [],
     )
     .map((result, position) => ({ ...result, position }))
     .filter(({ position }) => calls[position]?.name === SUBAGENT_TOOL.name);
@@ -73,21 +81,21 @@ export const describeOutcomes = (place: CallPlace, outcomes: CallDetails): CallO
 });
 
 const isPlace = (value: unknown, { replyId, position }: CallPlace) =>
-  isRecord(value) && value.replyId === replyId && value.position === position;
+  valueIn(value, "replyId") === replyId && valueIn(value, "position") === position;
 
 const recordsOf = (entries: SessionEntry[], ownPlace: CallPlace): CallDetails[] =>
   entries.flatMap((entry) => {
     if (entry.type !== "custom" || entry.customType !== OUTCOMES_ENTRY) return [];
-    const { place, outcomes, digest } = (entry.data ?? {}) as Partial<CallOutcomes>;
-    const call = isPlace(place, ownPlace) ? readCall(outcomes) : undefined;
-    return call && digest === digestOf([ownPlace, call]) ? [call] : [];
+    const data = valueIn(entry, "data");
+    const call = isPlace(valueIn(data, "place"), ownPlace) ? readCall(valueIn(data, "outcomes")) : undefined;
+    return call && valueIn(data, "digest") === digestOf([ownPlace, call]) ? [call] : [];
   });
 
 /** How many of the turns the groups among the entries show. */
 function countShown(turns: Turn[], entries: SessionEntry[]): number {
   const grouped = new Set<unknown>(
     entries.flatMap((entry) =>
-      entry.type === "custom" && entry.customType === GROUP_ENTRY && Array.isArray(entry.data) ? entry.data : [],
+      entry.type === "custom" && entry.customType === GROUP_ENTRY ? (listIn(entry, "data") ?? []) : [],
     ),
   );
   return turns.findLastIndex((turn) => resultsIn(turn).some(({ id }) => grouped.has(id))) + 1;
@@ -112,11 +120,10 @@ export function shownTurns(session: Session, group: SessionEntry): Turn[] {
 export const savedResults = (turn: Turn): CallResult[] =>
   resultsIn(turn).map(({ message, position }) => {
     const place: CallPlace = { replyId: turn.replyId, position };
-    const { place: origin } = (message.details ?? {}) as { place?: unknown };
     return verifyCall(message, {
       records: recordsOf(turn.entries, place),
-      hasOwnDetails: isPlace(origin, place),
-      request: turn.calls[position]!.arguments,
+      hasOwnDetails: isPlace(valueIn(valueIn(message, "details"), "place"), place),
+      request: valueIn(turn.calls[position], "arguments"),
     });
   });
 
@@ -137,7 +144,7 @@ export const isSavedRun = (session: Session, args: unknown) =>
       reply &&
       reply.stopReason !== "error" &&
       reply.stopReason !== "aborted" &&
-      reply.content.some((block) => block.type === "toolCall" && block.arguments === args)
+      reply.content.some((block) => block.type === "toolCall" && valueIn(block, "arguments") === args)
     );
   });
 

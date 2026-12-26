@@ -11,6 +11,7 @@ import {
   type ToolResult,
 } from "./support/delegation.js";
 import { liveChildren, loadFromPi, patient, runningReviews, scoutSession } from "./support/inspection.js";
+import { withUnreadable } from "./support/outcomes.js";
 
 const extensionRoot = join(import.meta.dirname, "..");
 const WORKFLOW_REPLY =
@@ -75,6 +76,15 @@ describe("what the terminal shows for a delegation", { timeout: 20_000 }, () => 
     expect(shown).toContain("high");
     expect(shown).toMatch(/\$0\.\d+/);
     expect(shown).toMatch(/\b\d+(\.\d+)?m?s\b/);
+  });
+
+  it("keeps the reply, once and without a status, of a synthetic result whose details cannot be read", async () => {
+    const pi = await loadFromPi(await delegationHome());
+    const content = [{ type: "text", text: "Tokens expire late" }];
+
+    const shown = pi.renderResult(withUnreadable({ content, details: {} }, "details"), { expanded: true });
+
+    expect(shown.split("\n").map((row) => row.trimEnd())).toEqual(["Result of the call", "Tokens expire late"]);
   });
 
   it("reports the live progress of concurrent runs while they work", async () => {

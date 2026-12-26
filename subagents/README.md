@@ -132,6 +132,11 @@ combine `agent`/`task` with `tasks`.
 order, one object per task with `agent` and `status` (`completed`, `failed` or `cancelled`), plus `output` (the reply)
 or `error`. One failing task does not discard the others. An unknown agent name fails only its own task in a batch.
 
+**Incomplete replies.** After any tool activity, including a tool result on its own, the task needs a later complete
+reply. If none follows, it is `failed` and keeps the earlier text as partial output. A reply that only the child's
+summary of the run holds does not count. A malformed event from the child also fails the task, even if a complete reply
+follows it.
+
 **Size limit.** Pi limits tool output to 50 KB and 2,000 lines. A reply, or a serialized batch, over either limit is not
 truncated: the parent gets an error naming the limit and the complete results stay in the tool details.
 
@@ -204,6 +209,13 @@ call's own details and, without those, the agent, task, model and thinking level
 it. Otherwise it shows the reply once, says that the individual task statuses are unavailable and counts the call as
 neither completed nor failed.
 
+A saved value that cannot be read, because another extension replaced it with a property that throws, does not stop the
+display. It proves nothing, and the other values still have to agree. If it is the mark that tells an error from a
+success, the status is shown only if the reply and one of the two are on record together. If it is the list of results
+that a group shows, that group stays empty. Its turn is shown by the next group, or by a new one once the next parent
+turn ends or the session is resumed. A group that is already on screen keeps its replies until it is redrawn. When a
+new group takes them over, all groups are redrawn, so that each reply is still shown once.
+
 Replies are checked apart from the statuses. If they are the ones on record, and the call's own details do not
 contradict that, replies and errors over the size limit are still shown without statuses, and so is the partial reply of
 a single task that failed or was cancelled. A reply is marked as partial only if that is certain. In a batch over the
@@ -217,8 +229,9 @@ matches results to its own conversation rows, `/tree` labels and HTML exports by
 result, show it twice or for the wrong call, or keep text that another extension replaced later. The extension cannot
 correct them, but the group, the area above the editor and `/subagents` stay correct.
 
-In Pi's regular mode, expanding a group, resizing, changing the theme and Pi's own command suggestions on a very small
-screen can clear the terminal's scrollback. Running and inspecting tasks does not.
+In Pi's regular mode, expanding a group, redrawing the groups because a new one takes over replies, resizing, changing
+the theme and Pi's own command suggestions on a very small screen can clear the terminal's scrollback. Running and
+inspecting tasks does not.
 
 Run `/subagents` in the interactive terminal to open a read-only view of one task:
 
