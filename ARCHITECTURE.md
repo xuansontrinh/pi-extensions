@@ -8,11 +8,11 @@ its own internals next to its code.
 ```mermaid
 flowchart TD
   root["pi-extensions/"] --> docs["README.md, AGENTS.md, GLOSSARY.md, ARCHITECTURE.md"]
-  root --> subagents["subagents/"]
-  subagents --> pkg["package.json, lockfile, tsconfig.json"]
-  subagents --> subdocs["README.md, ARCHITECTURE.md"]
-  subagents --> src["src/ and index.ts"]
-  subagents --> tests["tests/"]
+  root --> taskcrew["taskcrew/"]
+  taskcrew --> pkg["package.json, lockfile, tsconfig.json"]
+  taskcrew --> subdocs["README.md, ARCHITECTURE.md"]
+  taskcrew --> src["src/ and index.ts"]
+  taskcrew --> tests["tests/"]
 ```
 
 ## Boundaries
@@ -25,10 +25,10 @@ flowchart TD
 
 ## Checks
 
-Each extension defines its own scripts. For `subagents/`, run from the repository root:
+Each extension defines its own scripts. For `taskcrew/`, run from the repository root:
 
-- `npm --prefix subagents ci` installs from the lockfile.
-- `npm --prefix subagents run typecheck`, `run format:check` and `test` verify it.
+- `npm --prefix taskcrew ci` installs from the lockfile.
+- `npm --prefix taskcrew run typecheck`, `run format:check` and `test` verify it.
 
 ## Adding an extension
 
@@ -38,8 +38,8 @@ Each extension defines its own scripts. For `subagents/`, run from the repositor
 
 ## Status
 
-| Area                                                                                      | State                                                      |
-| ----------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| `subagents/` configuration, discovery, trust, execution, scheduling, tool and terminal UI | Implemented                                                |
-| Per-extension architecture map ([subagents/ARCHITECTURE.md](subagents/ARCHITECTURE.md))   | Available                                                  |
-| Continuous integration                                                                    | Ubuntu and Windows tests, Ubuntu formatting check          |
+| Area                                                                                     | State                                                      |
+| ---------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| `taskcrew/` configuration, discovery, trust, execution, scheduling, tool and terminal UI | Implemented                                                |
+| Per-extension architecture map ([taskcrew/ARCHITECTURE.md](taskcrew/ARCHITECTURE.md))    | Available                                                  |
+| Continuous integration                                                                   | Ubuntu and Windows tests, Ubuntu formatting check          |
