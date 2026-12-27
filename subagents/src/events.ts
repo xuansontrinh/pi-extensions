@@ -13,7 +13,7 @@ export interface MessageUsage {
 export type SubagentEvent =
   | { type: "tool_start"; id: string; name: string; args: unknown }
   | { type: "tool_update"; id: string; name: string }
-  | { type: "tool_end"; id: string; name: string; isError: boolean }
+  | { type: "tool_end"; id: string; name: string; isError: boolean; result?: string }
   | { type: "tool_result" }
   | {
       type: "assistant_message";
@@ -95,6 +95,12 @@ const isMediaBlock = (part: unknown) =>
   (isRecord(part) && part.type === "image" && typeof part.data === "string" && typeof part.mimeType === "string");
 
 const isMediaContent = (content: unknown) => Array.isArray(content) && content.every(isMediaBlock);
+
+/** For display only, so a result of another shape is left out rather than malformed. */
+function resultText(result: unknown): string | undefined {
+  if (!isRecord(result) || !isMediaContent(result.content)) return undefined;
+  return result.content.map((part: Json) => (part.type === "text" ? part.text : "[image]")).join("\n");
+}
 
 const hasTextOrMedia = ({ content }: Json) => typeof content === "string" || isMediaContent(content);
 
@@ -250,9 +256,9 @@ function toEvent(line: string, observe?: (record: Json) => void): SubagentEvent 
       if (typeof id !== "string" || typeof name !== "string") return { type: "malformed", line };
       if (event.type === "tool_execution_update") return { type: "tool_update", id, name };
       if (event.type === "tool_execution_start") return { type: "tool_start", id, name, args: event.args };
-      return typeof event.isError === "boolean"
-        ? { type: "tool_end", id, name, isError: event.isError }
-        : { type: "malformed", line };
+      if (typeof event.isError !== "boolean") return { type: "malformed", line };
+      const result = resultText(event.result);
+      return { type: "tool_end", id, name, isError: event.isError, ...(result && { result }) };
     }
     case "message_update":
       return assistantUpdate(event, line);

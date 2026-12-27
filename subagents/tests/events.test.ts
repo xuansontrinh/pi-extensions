@@ -34,7 +34,7 @@ const stream = jsonl(
 const expectedEvents = [
   { type: "agent_start" },
   { type: "tool_start", id: "call_1", name: "bash", args: { command: "ls" } },
-  { type: "tool_end", id: "call_1", name: "bash", isError: false },
+  { type: "tool_end", id: "call_1", name: "bash", isError: false, result: "a.txt" },
   {
     type: "assistant_message",
     text: reply,

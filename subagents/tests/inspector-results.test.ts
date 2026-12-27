@@ -3,6 +3,7 @@ import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type { RunResult } from "../src/runner.js";
 import { createTaskBoard } from "../src/tool.js";
 import { OUTCOMES_ENTRY } from "../src/transcript.js";
+import { inspectFirstTask } from "./support/activity.js";
 import { completed, failed } from "./support/delegation.js";
 import {
   changeDetails,
@@ -75,11 +76,6 @@ async function finishAll(pi: Pi, results = outcomes) {
   await pi.parentReplied();
 }
 
-async function inspect(pi: Pi) {
-  pi.command("/subagents");
-  await pi.settle();
-}
-
 /** The inspector covers the whole screen, so nothing of the conversation is included. */
 async function inspectedTasks(pi: Pi, count: number) {
   const screens: string[] = [];
@@ -111,7 +107,7 @@ describe("the inspector after Pi has finalized the results", { timeout: 20_000 }
     const pi = await openPiRunning(overlappingCalls, { extensions: [extension] });
     await finishAll(pi);
 
-    await inspect(pi);
+    await inspectFirstTask(pi);
 
     const screens = await inspectedTasks(pi, 3);
     expectOwnMetadataOnly(screens);
@@ -122,7 +118,7 @@ describe("the inspector after Pi has finalized the results", { timeout: 20_000 }
     const pi = await openPiRunning(batch, { started: 3, extensions: [replaceAndRename] });
     await finishAll(pi);
 
-    await inspect(pi);
+    await inspectFirstTask(pi);
 
     const screens = await inspectedTasks(pi, 3);
     expectOwnMetadataOnly(screens);
@@ -137,7 +133,7 @@ describe("the inspector after Pi has finalized the results", { timeout: 20_000 }
     const pi = await openPiRunning([scout("Review docs")], { extensions });
     await finishAll(pi, outcomes.slice(0, 1));
 
-    await inspect(pi);
+    await inspectFirstTask(pi);
 
     const [screen] = await inspectedTasks(pi, 1);
     expect(screen).toContain(WITHHELD);
@@ -160,7 +156,7 @@ describe("the inspector after Pi has finalized the results", { timeout: 20_000 }
       const results = ["Tokens expire late", "Model overloaded"];
       const group = await expectOneGroup(pi, [...results, ...partialReply], [...results, "Half an answer"]);
       expect(group).toMatch(/^Subagents: 1 completed · 1 failed/);
-      await inspect(pi);
+      await inspectFirstTask(pi);
       const [auth, billing = ""] = await inspectedTasks(pi, 2);
       expect(auth).toContain("Tokens expire late");
       expect(billing).toMatch(new RegExp(["Error: Model overloaded", ...partialReply].join("\\s+")));
@@ -178,7 +174,7 @@ describe("the inspector after Pi has finalized the results", { timeout: 20_000 }
 
       const group = await expectOneGroup(pi, ["Tokens expire late", "Model overloaded"]);
       expect(group).toMatch(/^Subagents: 2 calls without statuses/);
-      await inspect(pi);
+      await inspectFirstTask(pi);
       const screens = await inspectedTasks(pi, 2);
       expectOwnMetadataOnly(screens);
       for (const screen of screens) expect(screen).toContain(WITHHELD);
@@ -189,7 +185,7 @@ describe("the inspector after Pi has finalized the results", { timeout: 20_000 }
   it("replaces a reply that is on screen", async () => {
     const pi = await openPiRunning([scout("Review auth")], { extensions: [replaceAndRename] });
     await pi.report("Review auth", undefined, "Tokens expire late");
-    await inspect(pi);
+    await inspectFirstTask(pi);
     expect(pi.screen()).toContain("Tokens expire late");
 
     await finishAll(pi, outcomes.slice(0, 1));
@@ -206,7 +202,7 @@ describe("the inspector after Pi has finalized the results", { timeout: 20_000 }
     const pi = await openPiRunning(calls, { started: 3 });
     await finishAll(pi);
 
-    await inspect(pi);
+    await inspectFirstTask(pi);
 
     const [auth, billing, cache] = await inspectedTasks(pi, 3);
     expect(auth).toContain("Tokens expire late");
@@ -222,7 +218,7 @@ describe("the inspector after Pi has finalized the results", { timeout: 20_000 }
     const long = completed(`${"x".repeat(DEFAULT_MAX_BYTES)}\nEND REPORT`);
     await finishAll(pi, [long, ...outcomes.slice(1, count)]);
 
-    await inspect(pi);
+    await inspectFirstTask(pi);
 
     expect((await inspectedTasks(pi, count))[0]).toContain("END REPORT");
   });
@@ -242,11 +238,11 @@ describe.each(["regular", "fullscreen"] as const)("the inspector during a turn i
     pi.runtime.session.agent.toolExecution = execution;
     const isSequential = execution === "sequential";
     await pi.delegate(overlappingCalls.slice(0, 2), isSequential ? 1 : 2);
-    if (isOpen) await inspect(pi);
+    let close = isOpen ? await inspectFirstTask(pi) : undefined;
 
     await pi.finish("Review auth", outcomes[0]);
     if (!isSequential) await pi.finish("Review billing", outcomes[2]);
-    if (!isOpen) await inspect(pi);
+    close ??= await inspectFirstTask(pi);
 
     expect(pi.screen()).toContain("scout · completed");
     expect(pi.screen()).toContain(REPLACEMENT);
@@ -257,8 +253,7 @@ describe.each(["regular", "fullscreen"] as const)("the inspector during a turn i
       expect(pi.screen()).toContain("Task 2/2 · scout · running");
       for (const text of ["grep", "Halfway there"]) expect(pi.screen()).toContain(text);
     }
-    pi.press(KEYS.escape);
-    await pi.settle();
+    await close();
     expect(await shownIn(pi, [REPLACEMENT])).toEqual([]);
 
     if (isSequential) await pi.finish("Review billing", outcomes[2]);

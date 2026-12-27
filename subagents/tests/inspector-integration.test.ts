@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { TO_FIRST_TASK } from "./support/activity.js";
 import { textOf, toolContext } from "./support/delegation.js";
 import {
   KEYS,
@@ -10,12 +11,17 @@ import {
   scoutSession,
 } from "./support/inspection.js";
 
+async function inspectFirstReview() {
+  const session = await runningReviews();
+  const inspector = await session.pi.openInspector(session.home);
+  await inspector.view();
+  inspector.press(...TO_FIRST_TASK);
+  return { ...session, inspector };
+}
+
 describe("the read-only inspector in the interactive parent", { timeout: 20_000 }, () => {
   it("opens with /subagents while tasks run and shows their live activity without private reasoning", async () => {
-    const { home, pi } = await runningReviews();
-
-    const inspector = await pi.openInspector(home);
-    await inspector.view();
+    const { inspector } = await inspectFirstReview();
 
     await vi.waitFor(() => {
       const screen = inspector.screen();
@@ -30,9 +36,7 @@ describe("the read-only inspector in the interactive parent", { timeout: 20_000 
   });
 
   it("switches between tasks without mixing their updates", async () => {
-    const { home, pi } = await runningReviews();
-    const inspector = await pi.openInspector(home);
-    await inspector.view();
+    const { inspector } = await inspectFirstReview();
     await vi.waitFor(() => expect(inspector.screen()).toContain("Notes for Review auth"), patient);
 
     inspector.press(KEYS.right);
@@ -45,9 +49,7 @@ describe("the read-only inspector in the interactive parent", { timeout: 20_000 
   });
 
   it("shows tasks finishing while it is open and repaints, without changing the call's reply", async () => {
-    const { home, children, pi, call } = await runningReviews();
-    const inspector = await pi.openInspector(home);
-    await inspector.view();
+    const { children, call, inspector } = await inspectFirstReview();
     await vi.waitFor(() => expect(inspector.screen()).toContain("running"), patient);
     const rendersBefore = inspector.requestRender.mock.calls.length;
 
@@ -62,10 +64,8 @@ describe("the read-only inspector in the interactive parent", { timeout: 20_000 
   });
 
   it("closes on Escape without cancelling, steering or restarting any task", async () => {
-    const { home, children, pi, cancel, call } = await runningReviews();
-    const inspector = await pi.openInspector(home);
-    await inspector.view();
-    inspector.press(KEYS.right, KEYS.left, KEYS.down, "x");
+    const { children, cancel, call, inspector } = await inspectFirstReview();
+    inspector.press(KEYS.right, KEYS.left, KEYS.down, "x", KEYS.escape);
     expect(inspector.closed()).toBe(false);
 
     inspector.press(KEYS.escape);

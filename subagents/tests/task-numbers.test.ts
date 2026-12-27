@@ -1,6 +1,6 @@
 import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
-import { createInspector } from "../src/inspector.js";
+import { inspectTasks } from "./support/activity.js";
 import {
   gate,
   LARGE,
@@ -13,7 +13,7 @@ import {
   SMALL,
   type Pi,
 } from "./support/display.js";
-import { KEYS, NOW, plain, scoutHome, taskView } from "./support/inspection.js";
+import { KEYS, scoutHome, taskView } from "./support/inspection.js";
 import { liveAndResumed } from "./support/outcomes.js";
 
 vi.mock("../src/runner.js");
@@ -63,7 +63,9 @@ describe("the number of a task", { timeout: 20_000 }, () => {
       const ran = ["scout", "#1", "scout", "#2", "scout", "#3"];
       const { conversation, live } = await pi.panes();
       expect(labelsIn(conversation)).toEqual([skipped.agent, ...ran]);
-      expect(labelsIn(live)).toEqual(ran);
+      // A small terminal has no room for all three tasks, so any of them may be left out, but not all.
+      if (options.size === SMALL) expect(labelsIn(live).join(" ")).toMatch(/^(?:(scout #[1-3])(?!.*\1)(?: |$))+$/);
+      else expect(labelsIn(live)).toEqual(ran);
 
       const clears = pi.scrollbackClears();
       await finishAll(pi);
@@ -198,22 +200,17 @@ describe("the instructions in the inspector", () => {
   const firstTask = taskView({ id: "1", task: rows("rule", 30), output: rows("note", 60) });
 
   function inspect() {
-    const inspector = createInspector({ now: () => NOW, height: 14, onClose: vi.fn() });
-    inspector.update(firstTask);
-    inspector.update(taskView({ id: "2", task: rows("check", 30), output: rows("line", 60) }));
-    const shown = () => plain(inspector.render(80)).match(/^(rule|note|check|line)-\d+$/gm) ?? [];
+    const secondTask = taskView({ id: "2", task: rows("check", 30), output: rows("line", 60) });
+    const { inspector, press } = inspectTasks([firstTask, secondTask], { height: 14, width: 80 });
     return {
       inspector,
-      press(...keys: string[]) {
-        keys.forEach((key) => inspector.handleInput(key));
-        return shown();
-      },
+      press: (...keys: string[]) => press(...keys).match(/^(rule|note|check|line)-\d+$/gm) ?? [],
     };
   }
 
   it.each(["p", "P"])("give way to the output where it was left once %s hides them", (key) => {
     const { press } = inspect();
-    const left = press(KEYS.pageUp, KEYS.up);
+    const left = press(KEYS.pageUp, KEYS.pageUp);
 
     expect(press(key)[0]).toBe("rule-1");
     press(KEYS.pageDown, KEYS.pageDown);
@@ -243,12 +240,11 @@ describe("the instructions in the inspector", () => {
 });
 
 it("a title that is too long for the header of the inspector can be read by scrolling up", () => {
-  const inspector = createInspector({ now: () => NOW, height: 14, onClose: vi.fn() });
   const title = `${"Rounding of invoices ".repeat(6)}and refunds`;
-  inspector.update(taskView({ title, output: "note\n".repeat(60) }));
-  expect(plain(inspector.render(60))).not.toContain("refunds");
+  const { screen, press } = inspectTasks([taskView({ title, output: "note\n".repeat(60) })], { height: 14, width: 60 });
+  expect(screen()).not.toContain("refunds");
 
-  for (let page = 0; page < 20; page++) inspector.handleInput(KEYS.pageUp);
+  const top = press(...Array<string>(20).fill(KEYS.pageUp));
 
-  expect(plain(inspector.render(60)).replace(/\s+/g, " ")).toContain(`Title: ${title}`);
+  expect(top.replace(/\s+/g, " ")).toContain(`Title: ${title}`);
 });

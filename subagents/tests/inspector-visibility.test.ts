@@ -18,9 +18,9 @@ describe("full layout", () => {
 
     const first = plain(inspector.render(width));
     expect(first).toContain("Reading the diff");
-    expect(first).toContain("switch task");
+    expect(first).toContain("Switch task");
     const scrolled = Array.from({ length: 20 }, () => {
-      inspector.handleInput(KEYS.up);
+      inspector.handleInput(KEYS.pageUp);
       return plain(inspector.render(width));
     });
     const accessible = [first, ...scrolled].join("\n").replace(/\s/g, "");
@@ -46,8 +46,8 @@ describe("one long wrapped line whose start is cut off as it grows", () => {
   const window = (end: number) => line.slice(end - 50_000, end);
 
   it.each([
-    ["full", 80, 18, "switch task"],
-    ["compact", 40, 10, "←→ task"],
+    ["full", 80, 18, "Switch task"],
+    ["compact", 40, 10, "↑↓ Select"],
   ])(
     "keeps the text being read in place, then follows new text at the bottom, in the %s layout",
     (_, width, height, hint) => {
@@ -61,7 +61,7 @@ describe("one long wrapped line whose start is cut off as it grows", () => {
       const start = 60_000;
       write(start);
       shown();
-      for (let press = 0; press < 30; press++) inspector.handleInput(KEYS.up);
+      for (let press = 0; press < 3; press++) inspector.handleInput(KEYS.pageUp);
       const reading = shown()[0]!.match(/word\d{5}/)![0];
 
       // Two words' worth of single characters, so the cut falls on every part of an escape sequence.

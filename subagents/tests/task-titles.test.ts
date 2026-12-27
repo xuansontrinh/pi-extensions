@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createInspector } from "../src/inspector.js";
 import { renderLive } from "../src/renderer.js";
 import { SUBAGENT_TOOL } from "../src/tool.js";
+import { inspectFirstTask, TO_FIRST_TASK } from "./support/activity.js";
 import { completed, failed, holdRuns, sessionTool, startedTasks, toolContext } from "./support/delegation.js";
 import { onlyGroup, openPi, openPiRunning, openSavedPi, scout, sequence, tasks } from "./support/display.js";
 import { KEYS, NOW, plain, scoutHome, taskView } from "./support/inspection.js";
@@ -53,8 +54,7 @@ describe("the title of a task", { timeout: 20_000 }, () => {
 
     const { conversation, live } = await pi.panes();
     for (const text of [conversation, live]) expect(sequence(text, titlesAndInstructions)).toEqual(titles);
-    pi.command("/subagents");
-    await pi.settle();
+    await inspectFirstTask(pi);
     for (const title of titles) {
       expect(new Set(sequence(pi.screen(), titlesAndInstructions))).toEqual(new Set([title]));
       pi.press(KEYS.right);
@@ -91,8 +91,7 @@ describe("the title of a task", { timeout: 20_000 }, () => {
 
   it("stays in the inspector while P shows and hides the original instructions of the selected task", async () => {
     const pi = await openPiRunning(singleAndBatch, { started: 3 });
-    pi.command("/subagents");
-    await pi.settle();
+    await inspectFirstTask(pi);
 
     for (const expected of [auth.task.split("\n"), []]) {
       pi.press("p");
@@ -143,12 +142,16 @@ describe("tasks without a title", { timeout: 20_000 }, () => {
 
     pi.command("/subagents");
     await pi.settle();
+    // The list starts with either the current run or the session.
+    if (!labelsIn(pi.screen()).includes("#1")) pi.press("\t");
+    for (const key of TO_FIRST_TASK) pi.press(key);
+    await pi.settle();
     for (const number of [1, 2, 3, 4]) {
       expect(labelsIn(pi.screen())).toEqual(labels(number));
       pi.press(KEYS.right);
       await pi.settle();
     }
-    pi.press(KEYS.escape);
+    for (const key of [KEYS.escape, KEYS.escape]) pi.press(key);
     await pi.settle();
 
     const resumed = await resume();

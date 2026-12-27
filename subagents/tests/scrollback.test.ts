@@ -1,4 +1,5 @@
 import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { inspectFirstTask } from "./support/activity.js";
 import {
   answerTo,
   EXPAND,
@@ -58,15 +59,13 @@ describe("terminal scrollback in regular mode", { timeout: 20_000 }, () => {
 
   it.each([LARGE, SMALL])("survives inspecting the tasks while they finish at $columns×$rows", async (size) => {
     const pi = await delegateMidConversation(size);
-    pi.command("/subagents");
-    await pi.settle();
-    expect(pi.screen()).toContain("Esc back");
+    const close = await inspectFirstTask(pi);
+    expect(pi.screen()).toMatch(/Esc\s+Back/);
 
     for (const key of [KEYS.right, KEYS.pageUp, KEYS.pageDown, KEYS.left]) pi.press(key);
     await finishOutOfOrder(pi);
-    pi.press(KEYS.escape);
-    await pi.settle();
-    expect(pi.screen()).not.toContain("Esc back");
+    await close();
+    expect(pi.screen()).not.toMatch(/Esc\s+Back/);
     await pi.ask("Carry on.");
 
     expect(pi.scrollbackClears()).toBe(0);

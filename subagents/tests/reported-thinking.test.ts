@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { createExecutionState } from "../src/execution-state.js";
 import { OUTCOMES_ENTRY } from "../src/transcript.js";
+import { inspectFirstTask } from "./support/activity.js";
 import { changeDetails, onlyGroup, openSavedPi, scout, sequence, type Pi } from "./support/display.js";
 import { KEYS } from "./support/inspection.js";
 import { parse } from "./support/parse-events.js";
@@ -42,7 +43,7 @@ describe("the thinking level that a child reports", { timeout: 30_000 }, () => {
   ])("replaces the requested one of %s in the inspector and the results, but not in the request", async (_, calls) => {
     const { pi, sessionManager, resume } = await openSavedPi();
     await pi.delegate(calls, 2);
-    pi.command("/subagents");
+    const close = await inspectFirstTask(pi);
     expect(await inspectedLevels(pi)).toEqual(shown(requested));
 
     const children = [await runChild(pi, 0), await runChild(pi, 1)];
@@ -54,7 +55,7 @@ describe("the thinking level that a child reports", { timeout: 30_000 }, () => {
     for (const [index, { result }] of children.entries()) pi.runs[index]!.finish(result);
     await pi.parentReplied();
     expect(await inspectedLevels(pi)).toEqual(shown(reported));
-    pi.press(KEYS.escape);
+    await close();
     expect(levelsIn(await onlyGroup(pi))).toEqual(shown(reported));
     const resumed = await resume();
     await resumed.toggleExpansion();

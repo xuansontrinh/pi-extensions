@@ -1,3 +1,4 @@
+import { argumentsText, describeTool } from "./activity.js";
 import type { MessageUsage, SubagentEvent } from "./events.js";
 import type { ThinkingLevel, ToolActivity, Usage } from "./types.js";
 
@@ -5,7 +6,7 @@ type AssistantMessage = Extract<SubagentEvent, { type: "assistant_message" }>;
 
 type Phase = "running" | "ended" | "settled";
 
-type Tool = ToolActivity & { id: string };
+type Tool = ToolActivity & { id: string; number: number };
 
 interface Attempt {
   message?: AssistantMessage;
@@ -20,8 +21,13 @@ interface Attempt {
 
 /** The child decides how many tools it runs, so the oldest finished ones are dropped. */
 const MAX_TOOLS = 50;
+/** Longer arguments and results of a tool lose their end. */
+const MAX_DETAIL_CHARS = 20_000;
 
 const newAttempt = (): Attempt => ({ replies: [], draft: "", awaitsReply: false, willRetry: false });
+
+const cut = (text: string) =>
+  text.length > MAX_DETAIL_CHARS ? `${text.slice(0, MAX_DETAIL_CHARS)}\n… (the rest was not kept)` : text;
 
 const isRunning = ({ state }: Tool) => state === "running";
 
@@ -50,6 +56,7 @@ export function createExecutionState() {
   let reportedThinkingLevel: ThinkingLevel | undefined;
   /** Only those of the latest attempt can be running. */
   let tools: Tool[] = [];
+  let toolCount = 0;
 
   // Content indexes come from the child, so they key a map rather than size an array.
   const streamedText = () =>
@@ -58,15 +65,30 @@ export function createExecutionState() {
       .map(([, text]) => text)
       .join("");
 
-  function recordTool(event: Extract<SubagentEvent, { type: "tool_start" | "tool_end" }>) {
+  function recordTool(event: Extract<SubagentEvent, { type: "tool_start" | "tool_end" }>, observedAt?: number) {
     const { id, name } = event;
-    if (event.type === "tool_start") tools.push({ id, name, state: "running" });
-    else {
-      const state = event.isError ? "failed" : "done";
+    if (event.type === "tool_start") {
+      const label = describeTool(name, event.args);
+      const args = cut(argumentsText(event.args));
+      tools.push({
+        id,
+        name,
+        state: "running",
+        number: ++toolCount,
+        ...(label && { label }),
+        ...(args && { args }),
+        ...(observedAt !== undefined && { startedAt: observedAt }),
+      });
+    } else {
+      const outcome: Pick<Tool, "state" | "result" | "endedAt"> = {
+        state: event.isError ? "failed" : "done",
+        ...(event.result && { result: cut(event.result) }),
+        ...(observedAt !== undefined && { endedAt: observedAt }),
+      };
       // Providers can repeat an ID, even among tools that run at once.
       const tool = tools.find((other) => other.id === id && other.name === name && isRunning(other));
-      if (tool) tool.state = state;
-      else tools.push({ id, name, state });
+      if (tool) Object.assign(tool, outcome);
+      else tools.push({ id, name, number: ++toolCount, ...outcome });
     }
     const finished = tools.findIndex((tool) => !isRunning(tool));
     if (tools.length > MAX_TOOLS && finished !== -1) tools.splice(finished, 1);
@@ -87,7 +109,8 @@ export function createExecutionState() {
   }
 
   return {
-    apply(events: SubagentEvent[]): void {
+    /** Tool calls have no times unless it is known when the events were observed. */
+    apply(events: SubagentEvent[], observedAt?: number): void {
       for (const event of events) {
         switch (event.type) {
           case "malformed":
@@ -100,7 +123,7 @@ export function createExecutionState() {
           case "tool_result":
             if (phase !== "running") startAttempt();
             attempt.awaitsReply = true;
-            if (event.type === "tool_start" || event.type === "tool_end") recordTool(event);
+            if (event.type === "tool_start" || event.type === "tool_end") recordTool(event, observedAt);
             break;
           case "agent_start":
             startAttempt();
@@ -150,8 +173,14 @@ export function createExecutionState() {
     },
 
     tools(): ToolActivity[] {
-      return tools.map(({ name, state }) => ({ name, state }));
+      return tools.map(({ id: _id, number, ...tool }, index) => ({
+        ...tool,
+        ...(number !== index + 1 && { number }),
+      }));
     },
+
+    /** Also of those that were dropped. */
+    toolCount: () => toolCount,
 
     usage(): Usage {
       return attempt.streaming ? addUsage({ ...total }, attempt.streaming.usage) : { ...total };

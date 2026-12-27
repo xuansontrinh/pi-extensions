@@ -1,4 +1,4 @@
-import type { Theme } from "@earendil-works/pi-coding-agent";
+import type { Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
 import {
   replaceControlCharacters,
   stripTerminalSequences,
@@ -38,28 +38,63 @@ export interface TaskView {
   endedAt?: number;
   usage: Usage;
   tools: ToolActivity[];
+  toolCount?: number;
   output: string;
   error?: string;
 }
 
 /** What is saved of a finished task, without its progress. Sessions saved by older versions have no numbers. */
-export type TaskResult = Omit<TaskView, "id" | "tools"> & { number?: number };
+export type TaskResult = Omit<TaskView, "id" | "tools" | "toolCount"> & { number?: number };
 
-const ICONS: Record<TaskStatus, string> = { queued: "○", running: "▶", completed: "✓", failed: "✗", cancelled: "⊘" };
+export type Colors = Pick<Theme, "fg">;
+
+export const ICONS: Record<TaskStatus, string> = {
+  queued: "○",
+  running: "▶",
+  completed: "✓",
+  failed: "✗",
+  cancelled: "⊘",
+};
+const STATUS_COLORS: Record<TaskStatus, ThemeColor> = {
+  queued: "dim",
+  running: "accent",
+  completed: "success",
+  failed: "error",
+  cancelled: "warning",
+};
 const TOOL_MARKS: Record<ToolActivity["state"], string> = { running: "…", done: "✓", failed: "✗" };
+const TOOL_COLORS: Record<ToolActivity["state"], ThemeColor> = { running: "accent", done: "success", failed: "error" };
 const PREVIEW_LINES = 2;
-const MAX_LIVE_ROWS = 10;
-/** A longer agent name gives way to the rest of a live row, but not entirely. */
-const MIN_AGENT_WIDTH = 4;
+/** A longer agent name or title gives way to the rest of a live row, but not entirely. */
+const MIN_NAME_WIDTH = 4;
+/** What the elapsed time and the number of calls take up on a live row, unless a task runs for hours. */
+const STATS_WIDTH = 22;
 /** Which tasks the live area keeps when it has no room for all of them. */
-const LIVE_PRIORITY: TaskStatus[] = ["running", "queued", "completed", "failed", "cancelled"];
-const INSPECT_HINT = "/subagents to inspect the tasks";
+const LIVE_PRIORITY: TaskStatus[] = ["running", "failed", "queued", "completed", "cancelled"];
+const COMMAND = "/subagents";
 
 /** Models write most of what is shown, and a control sequence in it could redraw the parent's terminal. */
 export const printable = (line: string) =>
   replaceControlCharacters(stripTerminalSequences(line).replaceAll("\t", "   "));
 
-export const toolLabel = ({ name, state }: ToolActivity) => `${name} ${TOOL_MARKS[state]}`;
+/** Colors the symbol of a status that the line starts with. */
+export function colorSymbol(line: string, theme: Colors): string {
+  const status = LIVE_PRIORITY.find((status) => line.startsWith(ICONS[status]));
+  return status ? theme.fg(STATUS_COLORS[status], ICONS[status]) + line.slice(ICONS[status].length) : line;
+}
+
+const actionOf = ({ label, name }: ToolActivity) => oneLine(printable(label ?? name), 200);
+
+/** The mark stays in sight however long the action is. The time gives way if it would take half of the row. */
+export function toolLine(tool: ToolActivity, width: number, theme: Colors, now: number): string {
+  const time = elapsedTime(tool, now);
+  const timePart = time && time.length < width / 2 ? ` ${time}` : "";
+  const action = truncateToWidth(actionOf(tool), width - 2 - timePart.length, "…");
+  return `${action} ${theme.fg(TOOL_COLORS[tool.state], TOOL_MARKS[tool.state])}${timePart}`;
+}
+
+export const countCalls = ({ tools, toolCount = tools.length }: Pick<TaskView, "tools" | "toolCount">) => toolCount;
+export const callsText = (count: number) => `${count} ${count === 1 ? "call" : "calls"}`;
 
 const oneLine = (text: string, max: number) => {
   const flat = text.replace(/\s+/g, " ").trim();
@@ -70,6 +105,9 @@ function formatDuration(ms: number): string {
   const seconds = Math.floor(Math.max(0, ms) / 1000);
   return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
 }
+
+const elapsedTime = ({ startedAt, endedAt }: Pick<TaskView, "startedAt" | "endedAt">, now: number) =>
+  startedAt !== undefined && formatDuration((endedAt ?? now) - startedAt);
 
 const tokens = (count: number) => (count < 1000 ? String(count) : `${(count / 1000).toFixed(1)}k`);
 
@@ -84,10 +122,11 @@ function formatUsage({ input, output, cacheRead, cacheWrite, cost }: Usage): str
     .join(" ");
 }
 
-export function metaLine(view: TaskResult, now: number): string {
+export function metaLine(view: TaskResult, now: number, calls = ""): string {
   const thinkingLevel = view.reportedThinkingLevel ?? view.thinkingLevel;
   return [
-    view.startedAt !== undefined && formatDuration((view.endedAt ?? now) - view.startedAt),
+    elapsedTime(view, now),
+    calls,
     formatUsage(view.usage),
     thinkingLevel && `thinking ${thinkingLevel}`,
     // Last, because a long identifier would push the rest off a line cut to the terminal's width.
@@ -97,52 +136,91 @@ export function metaLine(view: TaskResult, now: number): string {
     .join(" · ");
 }
 
-const titlePart = (title: unknown) => (title ? ` — ${oneLine(String(title), 80)}` : "");
+const titlePart = (title: unknown, max = 80) => (title ? ` — ${oneLine(String(title), max)}` : "");
 const numberPart = (number: string | number | undefined) => (number === undefined ? "" : ` #${number}`);
-
-function taskLabel({ agent, title, status }: TaskResult, { activity = "", width = Infinity } = {}): string {
-  const icon = ICONS[status];
-  const rest = printable(` ${status}${activity}${titlePart(title)}`);
-  const agentWidth = Math.max(MIN_AGENT_WIDTH, width - visibleWidth(`${icon} ${rest}`));
-  return `${icon} ${truncateToWidth(printable(agent), agentWidth, "…")}${rest}`;
-}
-
-const statusLine = (view: TaskResult, now: number, room?: Parameters<typeof taskLabel>[1]) =>
-  printable([taskLabel(view, room), metaLine(view, now)].filter(Boolean).join(" · "));
 
 /** Many running tools must not push the task off a narrow row. */
 const maxActivity = (width: number) => Math.min(30, Math.floor(width / 4));
+
+const liveTitle = ({ title = "" }: TaskView, width: number) =>
+  oneLine(printable(title), Math.min(80, Math.max(20, width - 70)));
+
+interface LiveParts {
+  agent: string;
+  number: string;
+  title: string;
+  activity: string;
+}
+
+/** Leaves out what does not fit, the least important parts first, and shortens the names to the room that is left. */
+function fitLabel(status: TaskStatus, { agent, number, title, activity }: LiveParts, room: number) {
+  let left = room - visibleWidth(ICONS[status]);
+  let isWhole = true;
+  const take = (width: number) => {
+    const fits = width <= left;
+    if (fits) left -= width;
+    else isWhole = false;
+    return fits;
+  };
+  const keep = (part: string) => (take(visibleWidth(part)) ? part : "");
+  const reserve = (lead: string, name: string) => {
+    const least = Math.min(MIN_NAME_WIDTH, visibleWidth(name));
+    const isKept = least > 0 && take(visibleWidth(lead) + least);
+    return () => {
+      if (!isKept) return "";
+      const width = Math.min(visibleWidth(name), least + left);
+      left -= width - least;
+      return lead + truncateToWidth(name, width, "…");
+    };
+  };
+
+  const shownNumber = keep(number);
+  const fillAgent = reserve(" ", agent);
+  const fillTitle = reserve(" — ", title);
+  const shownActivity = keep(activity);
+  // The symbol before it says the same.
+  const shownStatus = keep(` ${status}`);
+  const shownTitle = fillTitle();
+  const label = ICONS[status] + fillAgent() + shownStatus + shownNumber + shownActivity + shownTitle;
+  return { label, isWhole };
+}
 
 export function renderProgress(
   views: readonly TaskView[],
   { now, width = Infinity, numbered = [] }: { now: number; width?: number; numbered?: readonly TaskView[] },
 ): string[] {
   return views.map((view) => {
-    const tools = view.tools.flatMap(({ name, state }) => (state === "running" ? [name] : []));
-    const number = !view.title || numbered.includes(view) ? numberPart(view.id) : "";
-    const activity =
-      view.status === "running" && tools.length > 0 ? ` (${oneLine(tools.join(", "), maxActivity(width))})` : "";
-    return statusLine(view, now, { activity: number + activity, width });
+    const tools = view.tools.flatMap((tool) => (tool.state === "running" ? [actionOf(tool)] : []));
+    const parts = {
+      agent: printable(view.agent),
+      number: !view.title || numbered.includes(view) ? numberPart(view.id) : "",
+      title: liveTitle(view, width),
+      activity:
+        view.status === "running" && tools.length > 0 ? ` (${oneLine(tools.join(", "), maxActivity(width))})` : "",
+    };
+    const calls = view.status === "queued" ? "" : callsText(countCalls(view));
+    const stats = [elapsedTime(view, now), calls].filter(Boolean);
+    const roomNextTo = (text: string) => width - visibleWidth(text);
+
+    const { label, isWhole } = fitLabel(view.status, parts, roomNextTo(stats.map((stat) => ` · ${stat}`).join("")));
+    if (isWhole) return printable([label, metaLine(view, now, calls)].filter(Boolean).join(" · "));
+    const shortStats = stats.map((stat) => ` ${stat}`).join("");
+    return printable(fitLabel(view.status, parts, roomNextTo(shortStats)).label + shortStats);
   });
 }
 
 /**
- * The tasks whose rows can look the same once cut to the width. Judged by the least room that a task can get, and among
- * all tasks, so that a task does not gain or lose its number as tools and rows come and go.
+ * The tasks whose titles can look the same once cut to the width. Judged by the least room that a title can get, and
+ * among all tasks, so that a task does not gain or lose its number as tools and rows come and go.
  */
 function lookalikes(views: readonly TaskView[], width: number): TaskView[] {
-  const activity = ` (${"x".repeat(maxActivity(width))})`;
-  const visibleLabel = (view: TaskView, room: number) => {
-    const label = truncateToWidth(taskLabel({ ...view, status: "running" }, { activity, width: room }), width, "");
-    // Only a label that was cut ends in a reset sequence, which nobody can see, and maybe in a blank.
-    return stripTerminalSequences(label).trimEnd();
-  };
-  const labels = views.map((view) => visibleLabel(view, width));
-  // How much of an agent's name fits depends on the task, but does not tell which task of that agent a row shows.
-  const tasksOfAgent = views.map((view) => `${view.agent}\n${visibleLabel(view, 0)}`);
-  return views.filter((_view, index) =>
-    [labels, tasksOfAgent].some((keys) => keys.indexOf(keys[index]!) !== keys.lastIndexOf(keys[index]!)),
-  );
+  const namesWidth = visibleWidth(`${ICONS.running}  — `) + 2 * MIN_NAME_WIDTH;
+  const spare = width - STATS_WIDTH - namesWidth;
+  const optionalWidth = visibleWidth(` running (${"x".repeat(maxActivity(width))})`);
+  // Too little room for a part of each title leaves only the numbers to tell the tasks apart.
+  const room = spare < 0 ? 0 : MIN_NAME_WIDTH + Math.max(0, spare - optionalWidth);
+  const titles = views.map((view) => truncateToWidth(liveTitle(view, width), room, "…"));
+  return views.filter((_view, index) => titles.indexOf(titles[index]!) !== titles.lastIndexOf(titles[index]!));
 }
 
 function renderText(text: string, expanded: boolean): string[] {
@@ -173,7 +251,8 @@ const renderReply = (
 export function renderResult(views: readonly TaskResult[], { expanded = false, marksPartial = false } = {}): string[] {
   const now = Date.now();
   return views.flatMap((view, index) => {
-    const line = statusLine(view, now, { activity: view.title ? "" : numberPart(view.number) });
+    const label = `${ICONS[view.status]} ${view.agent} ${view.status}${titlePart(view.title) || numberPart(view.number)}`;
+    const line = printable([label, metaLine(view, now)].filter(Boolean).join(" · "));
     return [
       ...(expanded && index > 0 ? [""] : []),
       expanded ? line : oneLine(line, 200),
@@ -218,16 +297,23 @@ export function renderCallResult(result: CallResult, { expanded }: { expanded: b
   ];
 }
 
+const countStatuses = (
+  statuses: TaskStatus[],
+  order: readonly TaskStatus[],
+  describe = (count: number, status: TaskStatus) => `${count} ${status}`,
+) =>
+  order.flatMap((counted) => {
+    const count = statuses.filter((status) => status === counted).length;
+    return count > 0 ? [describe(count, counted)] : [];
+  });
+
 export function renderGroup(results: readonly CallResult[], { expanded }: { expanded: boolean }): string[] {
   const statuses = results.flatMap(({ details }): TaskStatus[] =>
     details?.mode === "none" ? ["failed"] : (details?.tasks ?? []).map(({ status }) => status),
   );
-  const counts = FINAL_STATUSES.flatMap((outcome) => {
-    const count = statuses.filter((status) => status === outcome).length;
-    return count > 0 ? [`${count} ${outcome}`] : [];
-  });
+  const counts = countStatuses(statuses, FINAL_STATUSES);
   const unverified = results.filter(({ details }) => !details).length;
-  if (unverified > 0) counts.push(`${unverified} ${unverified === 1 ? "call" : "calls"} without statuses`);
+  if (unverified > 0) counts.push(`${callsText(unverified)} without statuses`);
   return [
     `Subagents: ${counts.join(" · ")}`,
     ...results.flatMap((result) => [
@@ -246,19 +332,65 @@ export function renderGroup(results: readonly CallResult[], { expanded }: { expa
   ];
 }
 
+interface BoardOptions {
+  /** Compact only counts the tasks that were completed or cancelled. */
+  mode?: "compact" | "full";
+  /** Which tasks come first: the active and failed ones, or the newest. */
+  order?: "active" | "newest";
+  /** The most tasks to list, however much room there is. */
+  maxRows?: number;
+}
+
+const isEnded = ({ status }: TaskView) => status === "completed" || status === "cancelled";
+
+/** At most `rows` lines: a header with the counts, the tasks, and a count of those that are left out. */
 export function renderLive(
   views: readonly TaskView[],
-  { now, rows, width = Infinity }: { now: number; rows: number; width?: number },
+  {
+    now,
+    rows,
+    width = Infinity,
+    mode = "compact",
+    order = "active",
+    maxRows = Infinity,
+  }: { now: number; rows: number; width?: number } & BoardOptions,
 ): string[] {
-  const options = { now, width, numbered: lookalikes(views, width) };
-  if (views.length <= rows) return [...renderProgress(views, options), INSPECT_HINT].slice(0, rows);
-  const kept = views
-    .toSorted((a, b) => LIVE_PRIORITY.indexOf(a.status) - LIVE_PRIORITY.indexOf(b.status))
-    .slice(0, Math.max(0, rows - 1));
-  const shown = views.filter((view) => kept.includes(view));
-  const more = `+${views.length - shown.length} more · ${INSPECT_HINT}`;
-  return [...renderProgress(shown, options), more].slice(0, rows);
+  if (rows < 1) return [];
+  const candidates = mode === "full" ? views : views.filter((view) => !isEnded(view));
+  const ordered =
+    order === "newest"
+      ? candidates.toReversed()
+      : candidates.toSorted((a, b) => Number(isEnded(a)) - Number(isEnded(b)));
+  const ranked =
+    order === "newest"
+      ? ordered
+      : ordered.toSorted((a, b) => LIVE_PRIORITY.indexOf(a.status) - LIVE_PRIORITY.indexOf(b.status));
+  // The count of the others joins the header if a line of its own would take the place of the only task.
+  const hasMoreLine = rows > 2 && ranked.length > Math.min(maxRows, rows - 1);
+  const kept = ranked.slice(0, Math.min(maxRows, rows - (hasMoreLine ? 2 : 1)));
+  const hidden = ranked.length - kept.length;
+  const more = `+${hidden} more`;
+  const moreInHeader = hidden > 0 && !hasMoreLine ? [more] : [];
+  const statuses = views.map(({ status }) => status);
+  const symbols = countStatuses(statuses, LIVE_PRIORITY, (count, status) => `${ICONS[status]}${count}`).join(" ");
+  const headers = [
+    [COMMAND, ...countStatuses(statuses, LIVE_PRIORITY), ...moreInHeader].join(" · "),
+    [COMMAND, symbols, ...moreInHeader].join(" · "),
+    // The counts are nowhere else, unlike the name of the command.
+    [symbols, ...(moreInHeader.length > 0 ? [`+${hidden}`] : [])].join(" "),
+  ];
+  return [
+    headers.find((header) => visibleWidth(header) <= width) ?? headers.at(-1)!,
+    ...renderProgress(
+      ordered.filter((view) => kept.includes(view)),
+      { now, width, numbered: lookalikes(views, width) },
+    ),
+    ...(hasMoreLine ? [`${more} in ${COMMAND}`] : []),
+  ];
 }
+
+/** How many tasks the live area lists in a terminal of the given height. */
+const automaticRows = (lines: number) => (lines < 15 ? 2 : lines < 25 ? 4 : lines < 40 ? 5 : lines < 60 ? 6 : 10);
 
 export function refreshElapsedTimes(tui: TUI): () => void {
   const clock = setInterval(() => tui.requestRender(), 1000);
@@ -282,7 +414,7 @@ export function createLiveArea(tui: TUI, theme: Theme, tasks: () => TaskView[]):
     measuring = true;
     const around = below.flatMap((component) => component.render(width));
     measuring = false;
-    const rows = Math.max(0, Math.min(MAX_LIVE_ROWS, tui.terminal.rows - around.length));
+    const rows = Math.max(0, tui.terminal.rows - around.length);
     if (!conversation || !(tui instanceof TuiMainScreen)) return { rows, scrolledOff: [] };
 
     const start = conversation.render(width).length + around.indexOf(PLACE);
@@ -299,9 +431,14 @@ export function createLiveArea(tui: TUI, theme: Theme, tasks: () => TaskView[]):
       if (tasks().length === 0) return [];
       const { rows, scrolledOff } = measure(width);
       if (rows === 0) return [];
-      const lines = renderLive(tasks(), { now: Date.now(), rows, width });
-      // Without an ellipsis, which would hide the end of a task that just fits.
-      return [...scrolledOff, ...lines.map((line) => theme.fg("muted", truncateToWidth(line, width, "")))];
+      const maxRows = automaticRows(tui.terminal.rows);
+      const lines = renderLive(tasks(), { now: Date.now(), rows, width, maxRows }).map((line) => {
+        // Without an ellipsis, which would hide the end of a task that just fits.
+        const cut = truncateToWidth(line, width, "");
+        const colored = colorSymbol(cut, theme);
+        return colored === cut ? theme.fg("muted", cut) : colored;
+      });
+      return [...scrolledOff, ...lines];
     },
     invalidate() {},
     dispose: refreshElapsedTimes(tui),

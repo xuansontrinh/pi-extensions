@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { inspectFirstTask } from "./support/activity.js";
 import { failed, globalAgentsDir, writeAgent } from "./support/delegation.js";
 import { answerTo, onlyGroup, openPi, openPiRunning, rowsOf, scout, SMALL, tasks, type Pi } from "./support/display.js";
 import { KEYS, scoutHome } from "./support/inspection.js";
@@ -78,8 +79,7 @@ describe("live progress", { timeout: 20_000 }, () => {
       expect(statusIn(rows)).toBe("running");
       expect(TOOLS.filter((tool) => rows.includes(tool))).toEqual([TOOLS[index]]);
     }
-    pi.command("/subagents");
-    await pi.settle();
+    await inspectFirstTask(pi);
     expect(pi.screen().replace(/\s+/g, "")).toContain(agent);
   });
 

@@ -42,6 +42,16 @@ export interface Usage {
 export interface ToolActivity {
   name: string;
   state: "running" | "done" | "failed";
+  /** What a recognized call does, such as "Read session.ts". */
+  label?: string;
+  /** Its place among all calls of the task, unless that is its place in the list. */
+  number?: number;
+  /** Shown only on demand, like the result. */
+  args?: string;
+  result?: string;
+  /** When the parent observed its start and end, not what the child reports. */
+  startedAt?: number;
+  endedAt?: number;
 }
 
 /** What a running child has shown so far, for display only. */
@@ -49,6 +59,8 @@ export interface Progress {
   usage: Usage;
   output: string;
   tools: ToolActivity[];
+  /** The number of all calls, unless `tools` still has them all. */
+  toolCount?: number;
   reportedThinkingLevel?: ThinkingLevel;
 }
 

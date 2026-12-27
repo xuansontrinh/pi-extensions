@@ -14,6 +14,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { describeCall, type TaskView } from "../src/renderer.js";
+import { plainTheme, TO_FIRST_TASK } from "./support/activity.js";
 import { LARGE, SMALL } from "./support/display.js";
 import {
   interactiveContext,
@@ -25,12 +26,24 @@ import {
   taskView,
 } from "./support/inspection.js";
 
-type Session = Awaited<ReturnType<typeof scoutSession>>;
+type Session = Pick<Awaited<ReturnType<typeof scoutSession>>, "children" | "pi">;
 
 const SIZES = [LARGE, { rows: 18, columns: 64 }, SMALL, { rows: 45, columns: 110 }];
-const HINTS = [/switch\s+task/, /scroll/, /PgUp\/PgDn\s+page/, /Esc\s+back/];
-const COMPACT_HINTS = [/←→ task · ↑↓ PgUp\/PgDn scroll · Esc back/];
+const HINTS = [
+  /←\/→\s+Switch\s+task/,
+  /↑\/↓\s+Select/,
+  /Enter\s+Details/,
+  /H\s+History/,
+  /P\s+Instructions/,
+  /PgUp\/PgDn\s+Scroll/,
+  /L\s+List/,
+  /Esc\s+Back/,
+];
+const COMPACT_HINTS = [/↑↓ Select · Enter Details · Esc Back/];
 const hintsAt = (size: typeof LARGE) => (size === SMALL ? COMPACT_HINTS : HINTS);
+
+/** From a task that was opened from the list. */
+const toParent = [KEYS.escape, KEYS.escape];
 
 const filler = (rows: number) => new Text(Array<string>(rows).fill("filler").join("\n"), 0, 0);
 
@@ -67,7 +80,7 @@ async function finishedReview() {
 }
 
 /** Runs /subagents as Pi does: the view takes the focus, and is disposed of once it calls `done`. */
-async function openInspector({ pi }: Pick<Session, "pi">, tui: TUI): Promise<Component> {
+async function openInspector({ pi }: Session, tui: TUI): Promise<Component> {
   let view: (Component & { dispose?(): void }) | undefined;
   const custom = (
     factory: (...args: unknown[]) => Component,
@@ -76,7 +89,7 @@ async function openInspector({ pi }: Pick<Session, "pi">, tui: TUI): Promise<Com
     new Promise<unknown>((resolve) => {
       let closed = false;
       let overlay: OverlayHandle | undefined;
-      const built = factory(tui, undefined, undefined, (result: unknown) => {
+      const built = factory(tui, plainTheme, undefined, (result: unknown) => {
         closed = true;
         if (overlay) overlay.hide();
         else if (view) tui.setFocus(null);
@@ -93,14 +106,18 @@ async function openInspector({ pi }: Pick<Session, "pi">, tui: TUI): Promise<Com
   await vi.waitFor(() => expect(view).toBeDefined(), patient);
   onTestFinished(async () => {
     tui.stop();
-    view?.handleInput?.(KEYS.escape);
+    for (const key of toParent) view?.handleInput?.(key);
     await handled;
   });
   return view as Component;
 }
 
+function leaveList({ children }: Session, press: (key: string) => void) {
+  if (children.launches().length > 1) for (const key of TO_FIRST_TASK) press(key);
+}
+
 /** Opens /subagents in Pi's fullscreen renderer, laid out like Pi's chat viewport, above a footer of the given height. */
-async function openFullscreen(session: Pick<Session, "pi">, footerRows: number) {
+async function openFullscreen(session: Session, footerRows: number) {
   const { terminal, press, resize } = fakeTerminal();
   const tui = new TuiAltScreen(terminal, false);
   const dock = new VStack([
@@ -117,6 +134,8 @@ async function openFullscreen(session: Pick<Session, "pi">, footerRows: number) 
   tui.start();
 
   const screen = () => plain(tui.getScreenLines());
+  leaveList(session, press);
+  await vi.waitFor(() => expect(screen()).toMatch(HINTS[0]!), patient);
   return {
     transcript,
     screen,
@@ -133,7 +152,7 @@ async function openFullscreen(session: Pick<Session, "pi">, footerRows: number) 
  * Opens /subagents in Pi's regular renderer, over a transcript longer than the screen. The editor has just closed a
  * popup of `popupRows` rows.
  */
-async function openRegular(session: Pick<Session, "pi">, { popupRows = 0 } = {}) {
+async function openRegular(session: Session, { popupRows = 0 } = {}) {
   const { terminal, press } = fakeTerminal();
   const tui = new TuiMainScreen(terminal, false);
   const reply = new Text("", 0, 0);
@@ -154,15 +173,17 @@ async function openRegular(session: Pick<Session, "pi">, { popupRows = 0 } = {})
   const redraws = tui.fullRedraws;
   await openInspector(session, tui);
   tui.renderNow();
+  const pressAndRender = (key: string) => {
+    press(key);
+    tui.renderNow();
+  };
+  leaveList(session, pressAndRender);
   return {
     show,
     prompt,
     scrollbackClears: () => tui.fullRedraws - redraws,
     screen: () => plain(tui.captureRenderState().previousLines.slice(-terminal.rows)),
-    press(key: string) {
-      press(key);
-      tui.renderNow();
-    },
+    press: pressAndRender,
     stream(text: string) {
       reply.setText(text);
       tui.renderNow();
@@ -205,10 +226,10 @@ describe("the inspector in Pi's fullscreen layout", { timeout: 20_000 }, () => {
   it("shows and pages the output at 40x10, and the full layout again once the terminal grows", async () => {
     const { resize, screen, press } = await openFullscreen(await finishedReview(), 3);
 
-    expect((await resize(SMALL)).match(/^row-\d+$/gm)).toEqual(["row-197", "row-198", "row-199", "row-200"]);
+    expect(await resize(SMALL)).toMatch(/^row-200$/m);
     press(KEYS.pageUp);
-    await vi.waitFor(() => expect(screen()).toMatch(/^row-194$/m), patient);
-    expect(screen()).not.toContain("row-200");
+    await vi.waitFor(() => expect(screen()).not.toContain("row-200"), patient);
+    expect(screen()).toMatch(/^row-19\d$/m);
     press(KEYS.pageDown);
     await vi.waitFor(() => expect(screen()).toContain("row-200"), patient);
 
@@ -280,7 +301,7 @@ describe("the inspector in Pi's regular layout", { timeout: 20_000 }, () => {
 
     expect(screen()).toMatch(/Task 1\/2/);
     expect(screen()).not.toContain("reply-");
-    press(KEYS.escape);
+    toParent.forEach(press);
     expect(screen()).toContain("reply-80");
     expect(scrollbackClears()).toBe(0);
   });
@@ -289,8 +310,9 @@ describe("the inspector in Pi's regular layout", { timeout: 20_000 }, () => {
     const { press, screen, scrollbackClears } = await openRegular(await runningReviews(), { popupRows: 6 });
 
     for (const text of [/Task 1\/2/, ...HINTS]) expect(screen()).toMatch(text);
-    press(KEYS.escape);
+    toParent.forEach(press);
 
+    expect(screen()).not.toMatch(/Esc\s+Back/);
     expect(scrollbackClears()).toBe(0);
   });
 

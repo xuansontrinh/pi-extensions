@@ -310,7 +310,8 @@ async function runPrepared(
       ...(hasExtensions && { onStart: markRunning }),
       onProgress(progress) {
         tools = progress.tools;
-        track({ ...progress, output: progress.output.slice(-MAX_VIEW_CHARS) });
+        const { toolCount = tools.length } = progress;
+        track({ ...progress, toolCount, output: progress.output.slice(-MAX_VIEW_CHARS) });
       },
     });
   };
@@ -328,7 +329,7 @@ async function runPrepared(
     endedAt: Date.now(),
     usage,
     // A run can end before its tools do.
-    tools: tools.filter(({ state }) => state !== "running"),
+    tools: tools.flatMap((tool, index) => (tool.state === "running" ? [] : [{ number: index + 1, ...tool }])),
     output: output.slice(-MAX_VIEW_CHARS),
     ...(error && { error }),
   });
@@ -451,7 +452,7 @@ export function createSubagentTool({
         void turn.then(admitted);
       }
       const outputs = await Promise.all(running);
-      const tasks = views.map(({ id, tools: _tools, ...task }, index) => ({
+      const tasks = views.map(({ id, tools: _tools, toolCount: _toolCount, ...task }, index) => ({
         ...task,
         number: Number(id),
         output: outputs[index]!,

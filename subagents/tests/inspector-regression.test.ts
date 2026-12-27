@@ -22,20 +22,34 @@ function reading(output: string, height: number | (() => number) = 14) {
     inspector,
     write,
     screen: (width: number) => plain(inspector.render(width)).split("\n"),
-    shown: (width = 80) => plain(inspector.render(width)).match(/^(line-|word|Error).*$/gm) ?? [],
+    shown: (width = 80): string[] => plain(inspector.render(width)).match(/^(line-|word|Error).*$/gm) ?? [],
     press: (key: string, times = 1) => {
       for (let count = 0; count < times; count++) inspector.handleInput(key);
     },
   };
 }
 
+type Reading = ReturnType<typeof reading>;
+
+/** Everything that can be read by scrolling up, without the line breaks of the terminal's width. */
+function readable({ screen, press }: Reading, width: number) {
+  const frames = Array.from({ length: 40 }, () => {
+    const rows = screen(width);
+    press(KEYS.pageUp);
+    return rows.join(" ");
+  });
+  return frames.join(" ").replace(/\s+/g, " ");
+}
+
+function scrollUpTo(text: string, { shown, press }: Reading, width?: number) {
+  for (let page = 0; page < 100 && !shown(width).includes(text); page++) press(KEYS.pageUp);
+  expect(shown(width)).toContain(text);
+}
+
 describe("reading position while output arrives", () => {
-  it.each([
-    ["Up", KEYS.up, 10],
-    ["Page Up", KEYS.pageUp, 2],
-  ])("keeps the same text on screen after scrolling with %s", (_name, key, times) => {
+  it("keeps the same text on screen after scrolling up", () => {
     const { write, shown, press } = reading(lines(1, 100));
-    press(key, times);
+    press(KEYS.pageUp, 2);
     const before = shown();
     expect(before).not.toContain("line-00100");
 
@@ -53,14 +67,11 @@ describe("reading position while output arrives", () => {
     expect(shown()).toContain("line-00150");
   });
 
-  it.each([
-    ["Down", KEYS.down, 60],
-    ["Page Down", KEYS.pageDown, 10],
-  ])("follows new output again after returning to the bottom with %s", (_name, key, times) => {
+  it("follows new output again after returning to the bottom", () => {
     const { write, shown, press } = reading(lines(1, 100));
-    press(KEYS.up, 10);
+    press(KEYS.pageUp, 2);
     write(lines(1, 120));
-    press(key, times);
+    press(KEYS.pageDown, 60);
 
     write(lines(1, 150));
 
@@ -70,10 +81,10 @@ describe("reading position while output arrives", () => {
   it("keeps a separate position for each task, including while another one is shown", () => {
     const { write, shown, press } = reading(lines(1, 100));
     write(lines(501, 600), "task-2");
-    press(KEYS.up, 10);
+    press(KEYS.pageUp, 2);
     const first = shown();
     press(KEYS.right);
-    press(KEYS.up, 20);
+    press(KEYS.pageUp, 3);
     const second = shown();
 
     write(lines(1, 150));
@@ -86,7 +97,7 @@ describe("reading position while output arrives", () => {
 
   it("keeps the same text on screen while older output is dropped from the front", () => {
     const { write, shown, press } = reading(lines(1, 9_000));
-    press(KEYS.up, 10);
+    press(KEYS.pageUp, 2);
     const before = shown();
 
     for (const last of [9_500, 10_000, 12_000]) {
@@ -101,10 +112,11 @@ describe("reading position while output arrives", () => {
   ])("keeps the same text on screen while equal lines wrapped in %j are dropped from the front", (before, after) => {
     const equal = `${before}line-same${after}`.repeat(4_950);
     const window = (last: number) => `${equal}${lines(1, last)}`.slice(-50_000);
-    const { write, shown, press } = reading(window(50));
-    press(KEYS.up, 42);
+    const view = reading(window(50));
+    const { write, shown } = view;
+    scrollUpTo("line-same", view);
     const visible = shown();
-    expect(visible).toContain("line-00005");
+    expect(visible).toContain("line-00001");
 
     for (let last = 51; last <= 80; last++) {
       write(window(last));
@@ -113,14 +125,14 @@ describe("reading position while output arrives", () => {
   });
 
   it.each<[string, (word: string, index: number) => string, number, number, number]>([
-    ["links", (word, index) => `\x1b]8;;https://example.com/${index}\x1b\\${word}\x1b]8;;\x1b\\ `, 14, 10, 60_100],
-    ["coloured words separated by tabs", (word) => `\x1b[31m${word}\x1b[0m\t\t`, 18, 30, 60_400],
-  ])("keeps the same text on screen while a line of %s is cut from the front", (_name, format, height, ups, last) => {
+    ["links", (word, index) => `\x1b]8;;https://example.com/${index}\x1b\\${word}\x1b]8;;\x1b\\ `, 14, 2, 60_100],
+    ["coloured words separated by tabs", (word) => `\x1b[31m${word}\x1b[0m\t\t`, 18, 3, 60_400],
+  ])("keeps the same text on screen while a line of %s is cut from the front", (_name, format, height, pages, last) => {
     const line = Array.from({ length: 6_000 }, (_, index) => format(`word${10_000 + index}`, index)).join("");
     const window = (end: number) => line.slice(end - 50_000, end);
     const { write, shown, press } = reading(window(60_000), height);
     shown();
-    press(KEYS.up, ups);
+    press(KEYS.pageUp, pages);
     const top = shown()[0]?.match(/word\d{5}/)?.[0];
     expect(top).toBeDefined();
 
@@ -132,7 +144,7 @@ describe("reading position while output arrives", () => {
 
   it("keeps the reading position when only text below it is rewritten", () => {
     const { write, shown, press } = reading(`${lines(1, 100)}draft`);
-    press(KEYS.up, 10);
+    press(KEYS.pageUp, 2);
     const before = shown();
 
     write(`${lines(1, 100)}final`);
@@ -142,7 +154,7 @@ describe("reading position while output arrives", () => {
 
   it("shows the oldest retained output once the text on screen has been dropped", () => {
     const { write, shown, press } = reading(lines(1, 9_000));
-    press(KEYS.up, 10);
+    press(KEYS.pageUp, 2);
     const grown = lines(1, 30_000);
 
     write(grown);
@@ -153,7 +165,7 @@ describe("reading position while output arrives", () => {
 
   it("keeps the reading position when the task fails and its error appears above the output", () => {
     const { write, shown, press } = reading(lines(1, 100));
-    press(KEYS.up, 10);
+    press(KEYS.pageUp, 2);
     const before = shown();
 
     write(lines(1, 100), "task-1", "model exploded");
@@ -163,7 +175,7 @@ describe("reading position while output arrives", () => {
 
   it("keeps the reading position when an escape sequence arrives in two parts", () => {
     const { write, shown, press } = reading(`${lines(1, 100)}\x1b[3`);
-    press(KEYS.up, 10);
+    press(KEYS.pageUp, 2);
     const before = shown();
 
     write(`${lines(1, 100)}\x1b[31mred`);
@@ -175,7 +187,7 @@ describe("reading position while output arrives", () => {
     const words = (count: number) => Array.from({ length: count }, (_, index) => `word${index}`).join("  ");
     const { write, shown, press } = reading(words(400));
     shown(40);
-    press(KEYS.up, 10);
+    press(KEYS.pageUp, 2);
     const before = shown(40);
     const topWord = before[0]?.split(" ")[0];
 
@@ -205,7 +217,7 @@ describe("tasks dropped from the session history", () => {
   it("leave the open view, which moves on to the oldest one that is kept, whose number stays the same", () => {
     const { screen, press } = follow(130);
 
-    press(KEYS.up, 100);
+    press(KEYS.pageUp, 100);
 
     expect(screen(80)[0]).toBe("Task 1/100 · scout · completed #run-31");
     expect(screen(80)).toContain("notes 31");
@@ -213,7 +225,7 @@ describe("tasks dropped from the session history", () => {
 
   it("take their reading position with them", () => {
     const { board, screen, press } = follow(100);
-    press(KEYS.up, 100);
+    press(KEYS.pageUp, 100);
     expect(screen(80)).toContain("notes 1");
 
     board.set(taskView({ id: "run-101", status: "completed" }));
@@ -235,8 +247,8 @@ describe("tasks dropped from the session history", () => {
 describe("full layout in a narrow terminal", () => {
   const usage = { input: 1234, output: 567, cacheRead: 0, cacheWrite: 0, cost: 0.0421, turns: 1 };
 
-  it("shows the running tool after many calls, and the usage next to a long model identifier", () => {
-    const { inspector, screen } = reading("", 15);
+  it("shows the latest tools with their states, and the usage next to a long model identifier", () => {
+    const { inspector, screen } = reading("", 18);
     const reads = Array.from({ length: 7 }, () => ({ name: "read", state: "done" as const }));
 
     inspector.update(
@@ -245,14 +257,14 @@ describe("full layout in a narrow terminal", () => {
         model: `provider/${"long-model-name-".repeat(5)}`,
         thinkingLevel: "high",
         usage,
-        tools: [{ name: "grep", state: "running" }, ...reads, { name: "edit", state: "failed" }],
+        tools: [...reads, { name: "edit", state: "failed" }, { name: "grep", state: "running" }],
       }),
     );
 
     const rows = screen(64);
     const meta = rows.find((row) => row.includes("12s"));
     for (const text of ["↑1.2k ↓567", "$0.0421", "thinking high"]) expect(meta).toContain(text);
-    expect(rows).toContainEqual(expect.stringMatching(/^Tools: grep … · edit ✗ · read ✓/));
+    for (const tool of ["read ✓", "edit ✗", "grep …"]) expect(rows.join("\n")).toContain(tool);
   });
 
   it.each([
@@ -270,7 +282,7 @@ describe("full layout in a narrow terminal", () => {
     const seen: string[] = [];
     for (let count = 0; count < 60; count++) {
       seen.push(...screen(width));
-      press(KEYS.up);
+      press(KEYS.pageUp);
     }
     expect(seen.some((row) => row.endsWith("end"))).toBe(true);
     const top = screen(width);
@@ -279,16 +291,6 @@ describe("full layout in a narrow terminal", () => {
 
     expect(screen(width)).toEqual(top);
   });
-
-  /** Everything that can be read by scrolling up, without the line breaks of the terminal's width. */
-  function readable({ screen, press }: ReturnType<typeof reading>, width: number) {
-    const frames = Array.from({ length: 40 }, () => {
-      const rows = screen(width);
-      press(KEYS.up);
-      return rows.join(" ");
-    });
-    return frames.join(" ").replace(/\s+/g, " ");
-  }
 
   it("scrolls up to the end of the long instructions that P shows, which tell apart two runs of an agent", () => {
     const view = reading("");
@@ -308,18 +310,22 @@ describe("full layout in a narrow terminal", () => {
     expect(second).not.toContain("AUTH");
   });
 
-  it("scrolls up to every running tool, however many run at once, but lists only a few finished ones", () => {
-    const view = reading("", 18);
-    const tools = Array.from({ length: 51 }, (_, index) => ({
-      name: index === 25 ? "grep" : `read-${index}`,
-      state: "running" as const,
-    }));
-    view.inspector.update(taskView({ tools: [{ name: "edit", state: "done" }, ...tools], output: lines(1, 30) }));
+  it("shows every running tool after H, however many run at once, as the arrows go through them", () => {
+    const { inspector, screen, press } = reading("", 18);
+    const tools = Array.from({ length: 51 }, (_, index) => ({ name: `read-${index}`, state: "running" as const }));
+    inspector.update(taskView({ tools, output: lines(1, 30) }));
+    const listed = (frame: string[]) => tools.filter(({ name }) => frame.some((row) => row.includes(`${name} …`)));
+    expect(listed(screen(100))).toEqual(tools.slice(-4));
 
-    const shown = readable(view, 100);
+    press("h");
+    const frames = [KEYS.down, KEYS.up].flatMap((key) =>
+      tools.map(() => {
+        press(key);
+        return screen(100);
+      }),
+    );
 
-    for (const { name } of tools) expect(shown).toContain(`${name} …`);
-    expect(shown).not.toContain("edit");
+    expect(listed(frames.flat())).toEqual(tools);
   });
 
   it("keeps the status in the title next to a long agent name, and scrolls up to the whole name", () => {
@@ -391,15 +397,15 @@ describe("compact layout", () => {
   it.each([
     ["fullscreen", 6],
     ["regular", 10],
-  ])("leaves all but two rows of a 40x10 %s terminal to the output, and pages through it", (_mode, height) => {
+  ])("leaves at least half of a 40x10 %s terminal to the output, and pages through it", (_mode, height) => {
     const { screen, shown, press } = reading(lines(1, 100).trimEnd(), height);
 
     const rows = screen(40);
     expect(rows).toHaveLength(height);
     expect(rows[0]).toMatch(/^Task 1\/1 · scout · running #task-1/);
-    expect(rows.at(-1)).toBe("←→ task · ↑↓ PgUp/PgDn scroll · Esc back");
+    expect(rows.at(-1)).toMatch(/Esc Back$/);
     const end = shown(40);
-    expect(end).toHaveLength(height - 2);
+    expect(end.length).toBeGreaterThanOrEqual(height / 2);
     expect(end).toContain("line-00100");
 
     press(KEYS.pageUp);
@@ -410,17 +416,17 @@ describe("compact layout", () => {
 
   it("gives way to the full layout as the terminal grows, keeping the reading position", () => {
     let height = 6;
-    const { screen, shown, press } = reading(lines(1, 100), () => height);
-    shown(40);
-    press(KEYS.up, 30);
+    const view = reading(lines(1, 100), () => height);
+    const { screen, shown } = view;
+    scrollUpTo("line-00050", view, 40);
     const top = shown(40)[0];
+    expect(screen(40).join(" ")).not.toContain("Switch task");
 
     height = 26;
 
     const rows = screen(100);
     expect(rows[0]).toBe("Task 1/1 · scout · running #task-1");
-    expect(rows).toContain("─".repeat(100));
-    expect(rows.at(-1)).toMatch(/switch task · .* scroll · .* page · /);
+    expect(rows.join(" ")).toContain("Switch task");
     expect(shown(100)[0]).toBe(top);
   });
 
@@ -432,8 +438,9 @@ describe("compact layout", () => {
     expect(screen(40)[0]).toMatch(/^Task 1\/1 · rev\S*\.\.\. · cancelled #task-1/);
   });
 
-  it.each(["Review auth", "Review asia"])("scrolls up to the whole task %s and its running tool", (task) => {
-    const { inspector, screen, press } = reading("", 6);
+  it.each(["Review auth", "Review asia"])("gives access to the whole task %s and its running tool", (task) => {
+    const view = reading("", 6);
+    const { inspector, screen, press } = view;
     const tools = [{ name: "grep", state: "running" as const }];
     inspector.remove("task-1");
     ["Review docs", task, "Review code"].forEach((name, index) =>
@@ -442,12 +449,10 @@ describe("compact layout", () => {
     press(KEYS.right);
     expect(screen(40)[0]).toMatch(/^Task 2\/3 · scout · running #2/);
 
-    press(KEYS.pageUp, 20);
-    expect(screen(40)).toContain("Tools: grep …");
+    expect(readable(view, 40)).toContain("grep …");
 
     press("p");
-    press(KEYS.pageUp, 20);
-    expect(screen(40).join("\n")).toContain(task);
+    expect(readable(view, 40)).toContain(task);
   });
 
   it("shows what its header line cuts above the output", () => {

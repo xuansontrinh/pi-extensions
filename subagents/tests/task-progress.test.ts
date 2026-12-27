@@ -34,6 +34,7 @@ import {
 } from "../src/transcript.js";
 import type { ThinkingLevel } from "../src/types.js";
 import { verifyCall } from "../src/verification.js";
+import { inspectFirstTask } from "./support/activity.js";
 import { completed, failed } from "./support/delegation.js";
 import {
   answerTo,
@@ -686,8 +687,7 @@ describe("a result that another extension", { timeout: 20_000 }, () => {
     expect(conversation).not.toContain("running");
 
     await pi.finish("Review auth", { ...completed("Done"), usage: { ...completed("").usage, cost: 0.0421 } });
-    pi.command("/subagents");
-    await pi.settle();
+    await inspectFirstTask(pi);
     expect(pi.screen()).toContain("$0.0421");
   });
 });

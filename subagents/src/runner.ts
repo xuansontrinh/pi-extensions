@@ -236,6 +236,7 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
       usage: state.usage(),
       output: state.partialText() ?? "",
       tools: state.tools(),
+      toolCount: state.toolCount(),
       ...(reportedThinkingLevel && { reportedThinkingLevel }),
     });
   };
@@ -371,7 +372,7 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
     };
 
     child.stdout.on("data", (chunk: Buffer) => {
-      state.apply(parser.write(chunk));
+      state.apply(parser.write(chunk), Date.now());
       reportProgress();
     });
     child.stderr.setEncoding("utf8").on("data", (chunk: string) => {

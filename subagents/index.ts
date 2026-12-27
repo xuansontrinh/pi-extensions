@@ -101,6 +101,8 @@ export default function subagentExtension(pi: ExtensionAPI): void {
   let shownSession: ExtensionContext["sessionManager"] | undefined;
   /** The calls of the current parent turn, in submission order. Those to other tools count too, but have no tasks. */
   let startedCalls: StartedCall[] = [];
+  /** The calls of the latest turn that ran a task, also once it has ended. */
+  let currentRun: StartedCall[] = [];
   /** By arguments, because Pi passes the same object to the tool_call event of a call and to its execution. */
   const callsByInput = new WeakMap<object, StartedCall>();
   /** What the label of a call shows, by the arguments that Pi draws its row with. */
@@ -198,8 +200,14 @@ export default function subagentExtension(pi: ExtensionAPI): void {
         if (started) {
           if (started.tasks.length === 0) settleNumbers(started.place.position, numbers);
           started.tasks = tasks;
+          currentRun = startedCalls;
         }
-        onUpdate?.(structuredClone(update));
+        // The parent's conversation gets no more of the activity than its row shows.
+        const reported = tasks.map((task) => ({
+          ...task,
+          tools: task.tools.map(({ name, state }) => ({ name, state })),
+        }));
+        onUpdate?.(structuredClone({ ...update, details: { ...update.details, tasks: reported } }));
       };
       const call = tool
         .then((ready) => ready.execute(toolCallId, params, signal, reportProgress, ctx))
@@ -379,7 +387,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
       const { sessionManager } = ctx;
       const open = (overlay: boolean) =>
         ctx.ui.custom<"needs overlay" | void>(
-          (tui, _theme, _keybindings, done) => {
+          (tui, theme, _keybindings, done) => {
             const regular = tui instanceof TuiMainScreen ? tui : undefined;
             if (regular && !overlay) {
               done("needs overlay");
@@ -389,8 +397,12 @@ export default function subagentExtension(pi: ExtensionAPI): void {
               now: Date.now,
               height: () => (regular ? coverableRows(regular) : Math.max(1, tui.terminal.rows - RESERVED_ROWS)),
               onClose: () => done(),
+              theme,
+              currentRun: () => currentRun.flatMap(({ tasks }) => tasks.map(({ id }) => id)),
             });
-            board.list().forEach((view) => inspector.update(view));
+            const views = board.list();
+            views.forEach((view) => inspector.update(view));
+            if (views.length > 1) inspector.openList();
             const unsubscribe = board.subscribe((view, removed) => {
               inspector.update(view);
               removed.forEach((id) => inspector.remove(id));
