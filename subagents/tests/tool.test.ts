@@ -69,6 +69,8 @@ describe("subagent tool registration", () => {
     ["a task without an agent", { task: "Look" }],
     ["an empty batch", { tasks: [] }],
     ["a batch entry without a task", { tasks: [{ agent: "scout" }] }],
+    ["a title that is not text", { agent: "scout", task: "Look", title: 7 }],
+    ["a batch entry whose title shows nothing", { tasks: [{ agent: "scout", task: "Look", title: " \x1b[2J\n" }] }],
   ])("rejects %s without starting anything", async (_name, params) => {
     const home = await homeWithAgents(["scout"]);
     const runs = holdRuns();

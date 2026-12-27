@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { failed, globalAgentsDir, writeAgent } from "./support/delegation.js";
-import { answerTo, openPi, openPiRunning, rowsOf, scout, SMALL, tasks, type Pi } from "./support/display.js";
+import { answerTo, onlyGroup, openPi, openPiRunning, rowsOf, scout, SMALL, tasks, type Pi } from "./support/display.js";
 import { KEYS, scoutHome } from "./support/inspection.js";
+import { statusIn } from "./support/outcomes.js";
 import { writeFileIn } from "./support/temp-dir.js";
 
 vi.mock("../src/runner.js");
@@ -19,10 +20,10 @@ describe("live progress", { timeout: 20_000 }, () => {
     expect(before.conversation).toMatch(/subagent/i);
     expect(before.conversation).not.toMatch(/running|fetch/);
     expect(after.conversation.startsWith(before.conversation)).toBe(true);
-    expect(rowsOf("Review auth", before.live)).toMatch(/running[^]*fetch/);
-    expect(rowsOf("Review auth", after.live)).toMatch(/running[^]*find/);
+    expect(rowsOf("Review auth", before.live)).toMatch(/(running|▶)[^]*fetch/);
+    expect(rowsOf("Review auth", after.live)).toMatch(/(running|▶)[^]*find/);
     expect(after.live).not.toContain("fetch");
-    expect(rowsOf("Review billing", after.live)).toContain("running");
+    expect(statusIn(rowsOf("Review billing", after.live))).toBe("running");
   });
 
   it("follows each call from queued to running to finished", async () => {
@@ -34,11 +35,16 @@ describe("live progress", { timeout: 20_000 }, () => {
     await pi.finish("Review auth");
     const second = await pi.panes();
 
-    expect(rowsOf("Review auth", first.live)).toContain("running");
-    expect(rowsOf("Review billing", first.live)).toContain("queued");
-    expect(rowsOf("Review auth", second.live)).toContain("completed");
-    expect(rowsOf("Review auth", second.live)).not.toMatch(/running|queued/);
-    expect(rowsOf("Review billing", second.live)).toContain("running");
+    await pi.finish("Review billing");
+    await pi.parentReplied();
+    const group = await onlyGroup(pi);
+
+    const statuses = (text: string) => ["Review auth", "Review billing"].map((task) => statusIn(rowsOf(task, text)));
+    expect(statuses(first.live)).toEqual(["running", "queued"]);
+    const [auth, billing] = statuses(second.live);
+    expect(["completed", undefined]).toContain(auth);
+    expect(billing).toBe("running");
+    expect(statuses(group)).toEqual(["completed", "completed"]);
   });
 
   it("keeps each tool with its own task as a batch of four loses activity rows", async () => {
@@ -50,7 +56,7 @@ describe("live progress", { timeout: 20_000 }, () => {
       const { live } = await pi.panes();
       for (const task of tasks) {
         const rows = rowsOf(task, live);
-        expect(rows).toContain("running");
+        expect(statusIn(rows)).toBe("running");
         expect(TOOLS.filter((tool) => rows.includes(tool))).toEqual(active.has(task) ? [active.get(task)] : []);
       }
       active.delete(idle);
@@ -69,7 +75,7 @@ describe("live progress", { timeout: 20_000 }, () => {
     const { live } = await pi.panes();
     for (const [index, task] of tasks.entries()) {
       const rows = rowsOf(task, live);
-      expect(rows).toMatch(/running|▶/);
+      expect(statusIn(rows)).toBe("running");
       expect(TOOLS.filter((tool) => rows.includes(tool))).toEqual([TOOLS[index]]);
     }
     pi.command("/subagents");
@@ -90,7 +96,7 @@ describe("live progress", { timeout: 20_000 }, () => {
     await pi.parentReplied();
     const { conversation, live } = await pi.panes();
 
-    expect(live).not.toContain("Review auth");
+    expect(live).not.toContain("scout");
     expect(conversation).not.toMatch(/running|fetch/);
     expect(conversation).toContain(result);
   });

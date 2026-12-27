@@ -4,7 +4,13 @@ import { overlappingCalls, rowsOf, type openSavedPi, type Pi } from "./display.j
 export type Session = Awaited<ReturnType<typeof openSavedPi>>;
 type Check = (shown: Pi) => Promise<void>;
 
-export const SHOWN_AS = { completed: /completed|✓/, failed: /failed|✗/, cancelled: /cancelled|⊘/ };
+export const SHOWN_AS = {
+  completed: /completed|✓/,
+  failed: /failed|✗/,
+  cancelled: /cancelled|⊘/,
+  running: /running|▶/,
+  queued: /queued|○/,
+};
 export const statusIn = (rows: string) => Object.entries(SHOWN_AS).find(([, shown]) => shown.test(rows))?.[0];
 export const statusesIn = (group: string) => overlappingCalls.map(({ task }) => statusIn(rowsOf(task, group)));
 

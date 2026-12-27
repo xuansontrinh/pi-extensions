@@ -1,7 +1,7 @@
 import { CURSOR_MARKER } from "@earendil-works/pi-tui";
 import { describe, expect, it } from "vitest";
 import { createInspector } from "../src/inspector.js";
-import { renderProgress, renderResult } from "../src/renderer.js";
+import { renderCall, renderProgress, renderResult } from "../src/renderer.js";
 import { createTaskBoard } from "../src/tool.js";
 import { KEYS, NOW, plain, SECRET_THOUGHT, taskView } from "./support/inspection.js";
 import { suiteTimeout } from "./support/ownership.js";
@@ -249,9 +249,10 @@ describe("full layout in a narrow terminal", () => {
       }),
     );
 
-    const [, , meta, ...rest] = screen(64);
-    for (const text of ["12s", "↑1.2k ↓567", "$0.0421", "thinking high"]) expect(meta).toContain(text);
-    expect(rest).toContainEqual(expect.stringMatching(/^Tools: grep … · edit ✗ · read ✓/));
+    const rows = screen(64);
+    const meta = rows.find((row) => row.includes("12s"));
+    for (const text of ["↑1.2k ↓567", "$0.0421", "thinking high"]) expect(meta).toContain(text);
+    expect(rows).toContainEqual(expect.stringMatching(/^Tools: grep … · edit ✗ · read ✓/));
   });
 
   it.each([
@@ -289,15 +290,16 @@ describe("full layout in a narrow terminal", () => {
     return frames.join(" ").replace(/\s+/g, " ");
   }
 
-  it("scrolls up to the end of a long task, which tells apart two runs of an agent", () => {
+  it("scrolls up to the end of the long instructions that P shows, which tell apart two runs of an agent", () => {
     const view = reading("");
     const start = "Review the error handling of every exported function and list the missing checks in the module";
     for (const [id, name] of Object.entries({ "task-1": "AUTH", "task-2": "BILLING" })) {
       view.inspector.update(taskView({ id, task: `${start}\nnamed ${name}`, output: lines(1, 30) }));
     }
 
+    view.press("p");
     const first = readable(view, 80);
-    view.press(KEYS.right);
+    for (const key of ["p", KEYS.right, "p"]) view.press(key);
     const second = readable(view, 80);
 
     expect(first).toContain("module named AUTH");
@@ -355,17 +357,17 @@ describe("text written by the child", () => {
       output: `\tnotes${CLEAR}\nmore${CLEAR}`,
     });
     const before = structuredClone(view);
-    const { inspector } = reading("");
+    const { inspector, press } = reading("");
     inspector.update(view);
+    const inspected = () => inspector.render(100).map((line) => line.replace(CURSOR_MARKER, ""));
 
-    const frames = [
-      renderProgress([view], { now: NOW }),
-      renderResult([view], { expanded: true }),
-      inspector.render(100).map((line) => line.replace(CURSOR_MARKER, "")),
-    ];
+    const frames = [renderProgress([view], { now: NOW }), renderResult([view], { expanded: true }), inspected()];
+    press("p");
+    const instructed = [renderCall({ agent: view.agent, task: view.task }, { expanded: true }), inspected()];
 
-    for (const frame of frames) {
-      expect(frame.join("\n")).toMatch(/scout[\s\S]*Review/);
+    for (const frame of instructed) expect(frame.join("\n")).toContain("Review");
+    for (const frame of [...frames, ...instructed]) {
+      expect(frame.join("\n")).toContain("scout");
       for (const line of frame) expect(line).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
     }
     expect(frames[1]).toEqual(expect.arrayContaining([expect.stringMatching(/^ {3}notes/)]));
@@ -394,7 +396,7 @@ describe("compact layout", () => {
 
     const rows = screen(40);
     expect(rows).toHaveLength(height);
-    expect(rows[0]).toBe("Task 1/1 · scout · running #task-1 · ...");
+    expect(rows[0]).toMatch(/^Task 1\/1 · scout · running #task-1/);
     expect(rows.at(-1)).toBe("←→ task · ↑↓ PgUp/PgDn scroll · Esc back");
     const end = shown(40);
     expect(end).toHaveLength(height - 2);
@@ -416,7 +418,8 @@ describe("compact layout", () => {
     height = 26;
 
     const rows = screen(100);
-    expect(rows.slice(0, 3)).toEqual(["Task 1/1 · scout · running #task-1", "Review the diff", "─".repeat(100)]);
+    expect(rows[0]).toBe("Task 1/1 · scout · running #task-1");
+    expect(rows).toContain("─".repeat(100));
     expect(rows.at(-1)).toMatch(/switch task · .* scroll · .* page · /);
     expect(shown(100)[0]).toBe(top);
   });
@@ -426,7 +429,7 @@ describe("compact layout", () => {
 
     inspector.update(taskView({ agent: "reviewer-".repeat(7), status: "cancelled" }));
 
-    expect(screen(40)[0]).toBe("Task 1/1 · rev... · cancelled #task-1...");
+    expect(screen(40)[0]).toMatch(/^Task 1\/1 · rev\S*\.\.\. · cancelled #task-1/);
   });
 
   it.each(["Review auth", "Review asia"])("scrolls up to the whole task %s and its running tool", (task) => {
@@ -437,11 +440,14 @@ describe("compact layout", () => {
       inspector.update(taskView({ id: `${index + 1}`, task: name, tools, output: lines(1, 20) })),
     );
     press(KEYS.right);
-    expect(screen(40)[0]).toBe("Task 2/3 · scout · running #2 · Revie...");
+    expect(screen(40)[0]).toMatch(/^Task 2\/3 · scout · running #2/);
 
     press(KEYS.pageUp, 20);
+    expect(screen(40)).toContain("Tools: grep …");
 
-    expect(screen(40)).toEqual(expect.arrayContaining([`Task: ${task}`, "Tools: grep …"]));
+    press("p");
+    press(KEYS.pageUp, 20);
+    expect(screen(40).join("\n")).toContain(task);
   });
 
   it("shows what its header line cuts above the output", () => {
@@ -449,11 +455,15 @@ describe("compact layout", () => {
     const agent = "authentication-and-authorization-reviewer";
 
     inspector.update(taskView({ agent, task: "Review billing", model: "acme/fast", output: lines(1, 20) }));
-    screen(40);
-    press(KEYS.pageUp, 20);
+    const top = () => {
+      screen(40);
+      press(KEYS.pageUp, 20);
+      return screen(40).slice(1).join("").replace(/\s+/g, "");
+    };
 
-    const shown = screen(40).slice(1).join("").replace(/\s+/g, "");
-    expect(shown).toContain(`Agent:${agent}Task:Reviewbillingacme/fast`);
+    expect(top()).toMatch(new RegExp(`Agent:${agent}.*acme/fast`));
+    press("p");
+    expect(top()).toContain("Reviewbilling");
   });
 
   it("does not change as metadata and tools appear", () => {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { renderProgress, renderResult, type TaskStatus } from "../src/renderer.js";
-import { NOW, plain, taskView } from "./support/inspection.js";
+import { NOW, plain, taskView, titledView } from "./support/inspection.js";
 
 const progress = (...views: ReturnType<typeof taskView>[]) => plain(renderProgress(views, { now: NOW }));
 
@@ -39,10 +39,10 @@ describe("renderProgress", () => {
     expect(text).toContain("find");
   });
 
-  it("tells two runs of the same agent apart by their task", () => {
+  it("tells two runs of the same agent apart by their title", () => {
     const text = progress(
-      taskView({ id: "a", task: "Review the auth module" }),
-      taskView({ id: "b", task: "Review the billing module" }),
+      titledView({ id: "a", task: "Review the auth module" }),
+      titledView({ id: "b", task: "Review the billing module" }),
     );
 
     expect(text).toContain("Review the auth module");

@@ -22,6 +22,7 @@ describe("control sequences in the arguments of a call", { timeout: 20_000 }, ()
   it.each([
     ["the task", scout(task), 1],
     ["a task of a batch", { tasks: [scout(task), scout("Review billing")] }, 2],
+    ["the title", { ...scout("Review auth"), title: task }, 1],
     ["the agent", { agent: `ghost${HOSTILE}`, task: "Review auth" }, 0],
     ["the model", { ...scout("Review auth"), model: `acme/fast${HOSTILE}` }, 1],
     ["a rejected thinking level", { ...scout("Review auth"), thinkingLevel: HOSTILE }, 0],
@@ -37,6 +38,7 @@ describe("control sequences in the arguments of a call", { timeout: 20_000 }, ()
       expect(pi.contexts[0]).toContainEqual(
         expect.objectContaining({ content: [expect.objectContaining({ type: "toolCall", arguments: call })] }),
       );
+      await pi.toggleExpansion();
       expect(pi.screen()).toContain("Review");
       expect(controlsWritten(pi)).toEqual([]);
     },

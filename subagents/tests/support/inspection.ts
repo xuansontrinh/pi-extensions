@@ -37,6 +37,12 @@ export const taskView = (overrides: Partial<TaskView> = {}): TaskView => ({
   ...overrides,
 });
 
+/** A task whose title repeats its instructions. */
+export const titledView = (overrides: Partial<TaskView> & { task: string }) => ({
+  ...taskView(overrides),
+  title: overrides.task,
+});
+
 export const plain = (lines: readonly string[]) => stripTerminalSequences(lines.join("\n"));
 
 export const reviewTasks = {

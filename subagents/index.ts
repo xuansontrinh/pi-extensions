@@ -1,4 +1,10 @@
-import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+  getAgentDir,
+  type ExtensionAPI,
+  type ExtensionContext,
+  type MessageStartEvent,
+  type MessageUpdateEvent,
+} from "@earendil-works/pi-coding-agent";
 import { Container, Spacer, Text, TuiMainScreen, type Component } from "@earendil-works/pi-tui";
 import { loadConfig } from "./src/config.js";
 import { createInspector } from "./src/inspector.js";
@@ -12,6 +18,7 @@ import {
   renderGroup,
   renderProgress,
   unchangedDetails,
+  type CallLabel,
   type TaskView,
 } from "./src/renderer.js";
 import { createScheduler } from "./src/scheduler.js";
@@ -20,16 +27,18 @@ import {
   describeOutcomes,
   GROUP_ENTRY,
   isSavedRun,
+  lastTaskNumber,
   latestReplyId,
   latestResults,
   OUTCOMES_ENTRY,
+  recordedNumbers,
   savedResults,
   sharesIdWithOtherTool,
   shownTurns,
   ungroupedTurns,
   type CallPlace,
 } from "./src/transcript.js";
-import { valueIn } from "./src/verification.js";
+import { listIn, valueIn } from "./src/verification.js";
 import { reclaimCompilerScratch } from "./src/windows-scratch.js";
 
 type SubagentTool = ReturnType<typeof createSubagentTool>;
@@ -38,6 +47,13 @@ const LIVE_AREA = "subagents";
 
 const SHARED_ID_WARNING =
   "Warning: another tool's call has the same ID, so Pi's own rows above may show wrong, missing or duplicate results.";
+
+interface RepliedCall {
+  args: object;
+  isSubagent: boolean;
+  /** The numbers of its tasks, once it is certain which of them run. */
+  numbers?: number[];
+}
 
 interface StartedCall {
   place: CallPlace;
@@ -87,6 +103,12 @@ export default function subagentExtension(pi: ExtensionAPI): void {
   let startedCalls: StartedCall[] = [];
   /** By arguments, because Pi passes the same object to the tool_call event of a call and to its execution. */
   const callsByInput = new WeakMap<object, StartedCall>();
+  /** What the label of a call shows, by the arguments that Pi draws its row with. */
+  const labelsByArgs = new WeakMap<object, CallLabel>();
+  /** The number of the last task of the session so far. */
+  let lastNumber = 0;
+  /** All tool calls of the parent's latest reply, as Pi draws them. */
+  let repliedCalls: RepliedCall[] = [];
   let hasLiveArea = false;
   /** The IDs of the saved entries in the groups drawn so far. A group draws itself again once this is another set. */
   let drawnEntries = new Set<string>();
@@ -101,12 +123,42 @@ export default function subagentExtension(pi: ExtensionAPI): void {
         config,
         scheduler: createScheduler({ maxConcurrency: config.maxConcurrency }),
         signal: controller.signal,
+        lastTaskNumber: lastNumber,
       }),
     );
     tool.catch(() => {
       if (session?.tool === tool) session = undefined;
     });
     return { tool, controller, calls: new Set<Promise<unknown>>() };
+  }
+
+  /**
+   * Pi clears the scrollback if a row changes that has scrolled off. So the labels of a reply end before the first task
+   * that needs a number but can still turn out not to run. Only the rows of another tool do not wait, so the tasks before
+   * those have the numbers from the start that they get if all of them run.
+   */
+  function labelCalls() {
+    const lastOther = repliedCalls.findLastIndex(({ isSubagent }) => !isSubagent);
+    let number = lastNumber;
+    let isHeld = false;
+    for (const [index, { args, isSubagent, numbers }] of repliedCalls.entries()) {
+      if (!isSubagent) continue;
+      const tasks = listIn(args, "tasks") ?? [args];
+      const canWait = !numbers && index > lastOther;
+      const held = canWait ? tasks.findIndex((task) => !valueIn(task, "title")) : -1;
+      const shown = held < 0 ? tasks.length : held;
+      labelsByArgs.set(args, { numbers: numbers ?? tasks.map(() => ++number), shown: isHeld ? 0 : shown });
+      isHeld ||= held >= 0;
+    }
+  }
+
+  /** Without numbers, the call gets no tasks. */
+  function settleNumbers(position: number, numbers: number[] = []) {
+    const call = repliedCalls[position];
+    // Another extension can add calls to a reply once it has streamed.
+    if (!call) return;
+    call.numbers = numbers;
+    labelCalls();
   }
 
   const currentBoard = () => session?.tool.then(({ board }) => board).catch(() => undefined);
@@ -140,7 +192,13 @@ export default function subagentExtension(pi: ExtensionAPI): void {
       const started = callsByInput.get(params);
       // Other extensions can change what they get in place, so they get copies.
       const reportProgress: ToolUpdate = (update) => {
-        if (started) started.tasks = update.details.tasks;
+        const { tasks } = update.details;
+        const numbers = tasks.map(({ id }) => Number(id));
+        lastNumber = Math.max(lastNumber, ...numbers);
+        if (started) {
+          if (started.tasks.length === 0) settleNumbers(started.place.position, numbers);
+          started.tasks = tasks;
+        }
         onUpdate?.(structuredClone(update));
       };
       const call = tool
@@ -157,13 +215,27 @@ export default function subagentExtension(pi: ExtensionAPI): void {
         return await call;
       } finally {
         calls.delete(call);
+        if (started?.tasks.length === 0) settleNumbers(started.place.position);
       }
     },
     // Pi's own frame changes color when a call finishes, which would redraw a label that has scrolled off.
     renderShell: "self",
     renderCall(args, theme, { expanded }) {
-      const [label = "", ...rest] = renderCall(args as Record<string, unknown>, { expanded });
-      return new Text([theme.fg("toolTitle", theme.bold(label)), ...rest].join("\n"), 0, 0);
+      let row: Component | undefined;
+      let drawnWith: CallLabel | undefined;
+      return {
+        render(width) {
+          const label = labelsByArgs.get(args);
+          if (!row || drawnWith !== label) {
+            drawnWith = label;
+            const [first, ...rest] = renderCall(args as Record<string, unknown>, { expanded, ...label });
+            // Without any text, the row takes no space.
+            row = new Text(first ? [theme.fg("toolTitle", theme.bold(first)), ...rest].join("\n") : "", 0, 0);
+          }
+          return row.render(width);
+        },
+        invalidate() {},
+      };
     },
     renderResult(result, { expanded, isPartial }, _theme, { args, executionStarted, isError }) {
       const { content } = result;
@@ -211,12 +283,24 @@ export default function subagentExtension(pi: ExtensionAPI): void {
     };
   });
 
+  function trackReply({ message }: MessageStartEvent | MessageUpdateEvent) {
+    if (message.role !== "assistant") return;
+    repliedCalls = message.content.flatMap((block) =>
+      block.type === "toolCall" ? [{ args: block.arguments, isSubagent: block.name === SUBAGENT_TOOL.name }] : [],
+    );
+    labelCalls();
+  }
+  // A reply that does not stream has no updates.
+  pi.on("message_start", trackReply);
+  pi.on("message_update", trackReply);
+
   // Calls start in submission order. One made by another tool has no result in the conversation.
   pi.on("tool_execution_start", ({ toolName, parentToolCallId }, ctx) => {
     if (parentToolCallId) return;
     const place = { replyId: latestReplyId(ctx.sessionManager), position: startedCalls.length };
     const isSubagent = toolName === SUBAGENT_TOOL.name;
     startedCalls.push({ place, isSubagent, tasks: [], isRecorded: false, hasResult: false, isFinalized: false });
+    if (isSubagent && !session) lastNumber = lastTaskNumber(ctx.sessionManager);
     if (ctx.mode !== "tui" || !isSubagent || hasLiveArea) return;
     hasLiveArea = true;
     ctx.ui.setWidget(LIVE_AREA, (tui, theme) =>
@@ -228,12 +312,23 @@ export default function subagentExtension(pi: ExtensionAPI): void {
     const started = startedCalls.at(-1);
     if (started && toolName === SUBAGENT_TOOL.name && !parentToolCallId) callsByInput.set(input, started);
   });
+  // Pi ends a call that it does not run, which has no duration, before it starts the next. The results of all calls
+  // follow only once the others have run.
+  pi.on("tool_execution_end", ({ durationMs, parentToolCallId }) => {
+    if (durationMs === undefined && !parentToolCallId) settleNumbers(startedCalls.length - 1);
+  });
   // A call that ran no task is recorded here, so that it does not look like one whose outcomes were lost. If its error
   // flag cannot be read, the record would have to guess it.
   pi.on("message_end", ({ message }) => {
+    if (message.role === "assistant" && (message.stopReason === "error" || message.stopReason === "aborted")) {
+      // Pi runs none of its calls.
+      for (const { args } of repliedCalls) labelsByArgs.delete(args);
+    }
     if (message.role !== "toolResult") return;
     const call = startedCalls.find(({ hasResult }) => !hasResult)!;
     call.hasResult = true;
+    // Also a call that Pi had already prepared when the turn was aborted.
+    if (call.tasks.length === 0) settleNumbers(call.place.position);
     if (!call.isSubagent || call.isRecorded || valueIn(message, "isError") === undefined) return;
     pi.appendEntry(OUTCOMES_ENTRY, describeOutcomes(call.place, describeCall("none", [], message)));
   });
@@ -262,6 +357,8 @@ export default function subagentExtension(pi: ExtensionAPI): void {
   function showSession({ mode, sessionManager }: ExtensionContext) {
     if (mode !== "tui") return;
     shownSession = sessionManager;
+    lastNumber = Math.max(lastNumber, lastTaskNumber(sessionManager));
+    for (const { args, numbers } of recordedNumbers(sessionManager)) labelsByArgs.set(args, { numbers });
     ungroupedTurns(sessionManager).forEach((group) => pi.appendEntry(GROUP_ENTRY, group));
   }
   pi.on("session_start", ({ reason }, ctx) => {

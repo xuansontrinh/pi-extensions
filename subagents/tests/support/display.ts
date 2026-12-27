@@ -351,16 +351,33 @@ export const overlappingCalls = tasks.slice(0, 3).map(scout);
 export const sequence = (text: string, parts: string[]): string[] =>
   text.replace(/[\s│├└─]+/g, " ").match(new RegExp(parts.join("|"), "g")) ?? [];
 
-/** Relies on only the names of tasks containing "Review ". */
-export const rowsOf = (task: string, text: string) =>
-  text.split(/^(?=.*Review )/m).find((rows) => rows.includes(task)) ?? "";
+/** The first row of a task has its number or its instructions, unlike a reply, which can only mention these. */
+const TASK_LABEL = /^(?=.*(?:#\d|— Review ))/m;
+
+export const taskRows = (text: string) => text.split(TASK_LABEL).filter((rows) => TASK_LABEL.test(rows));
+
+/** The instructions count only in a label without a number, because several tasks can have the same. */
+const labelOf = (task: string, number = tasks.indexOf(task) + 1) =>
+  new RegExp(`^(?:.*#${number}\\b|(?!.*#\\d).*— ${task})`);
+
+export const rowsOf = (task: string, text: string, number?: number) =>
+  taskRows(text).find((rows) => labelOf(task, number).test(rows)) ?? "";
+
+export function expectRows(text: string, expected: RegExp[], shownTasks = tasks) {
+  const rows = taskRows(text);
+  expect(rows).toHaveLength(expected.length);
+  expected.forEach((pattern, index) => {
+    expect(rows[index]).toMatch(labelOf(shownTasks[index]!, index + 1));
+    expect(rows[index]).toMatch(pattern);
+  });
+}
 
 /**
- * The wording of a heading is free. It names no task, but neither does the row "subagent scout" in the label of an
- * expanded call, so a heading also needs a count or an outcome.
+ * The wording of a heading is free. It has neither the instructions nor the number of a task. The label of a call that
+ * never ran, "subagent scout", has neither of them too, so a heading also needs a count or an outcome.
  */
 const GROUP_HEADING =
-  /^(?!.*Review )(?:(?=.*(?<![\\/])\bsubagents?\b)(?=.*(?:[\d✓✗⊘]|completed|failed|cancelled|finished))|(?=.*\b\d+ (?:\w+ )?(?:agents?|tasks?|results?)\b)|(?=.*\b(?:agents|tasks|results)\b[^\w\n]*\d))/im;
+  /^(?!.*(?:Review |#\d))(?:(?=.*(?<![\\/])\bsubagents?\b)(?=.*(?:[\d✓✗⊘]|completed|failed|cancelled|finished))|(?=.*\b\d+ (?:\w+ )?(?:agents?|tasks?|results?)\b)|(?=.*\b(?:agents|tasks|results)\b[^\w\n]*\d))/im;
 
 export const shownGroups = async (pi: Pi) =>
   (await pi.panes()).conversation

@@ -213,7 +213,9 @@ describe("the inspector in Pi's fullscreen layout", { timeout: 20_000 }, () => {
     await vi.waitFor(() => expect(screen()).toContain("row-200"), patient);
 
     const grown = await resize(LARGE);
-    for (const text of [/^Review auth$/m, /row-200/, ...HINTS]) expect(grown).toMatch(text);
+    for (const text of [/^Task 1\/1/m, /row-200/, ...HINTS]) expect(grown).toMatch(text);
+    press("p");
+    await vi.waitFor(() => expect(screen()).toContain("Review auth"), patient);
   });
 
   it("gives the page keys to the inspector while it is open and to the transcript once it closes", async () => {
@@ -251,7 +253,7 @@ describe("the result of a call in Pi's transcript", { timeout: 20_000 }, () => {
     const task: Partial<TaskView> = { status: "completed", output: "Final notes" };
     const transcript = plain([await transcriptOf("The result is over the limit.", [task])]);
 
-    expect(transcript).toMatch(/over the limit[\s\S]*Review the diff[\s\S]*Final notes/);
+    expect(transcript).toMatch(/over the limit[\s\S]*✓ scout[\s\S]*Final notes/);
   });
 
   it("shows the error of a failed task once", async () => {

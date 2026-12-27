@@ -1,4 +1,5 @@
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import { isRecord } from "./events.js";
 import { SUBAGENT_TOOL } from "./tool.js";
 import {
   digestOf,
@@ -83,13 +84,32 @@ export const describeOutcomes = (place: CallPlace, outcomes: CallDetails): CallO
 const isPlace = (value: unknown, { replyId, position }: CallPlace) =>
   valueIn(value, "replyId") === replyId && valueIn(value, "position") === position;
 
+const isRecordEntry = (entry: SessionEntry) => entry.type === "custom" && entry.customType === OUTCOMES_ENTRY;
+
 const recordsOf = (entries: SessionEntry[], ownPlace: CallPlace): CallDetails[] =>
-  entries.flatMap((entry) => {
-    if (entry.type !== "custom" || entry.customType !== OUTCOMES_ENTRY) return [];
+  entries.filter(isRecordEntry).flatMap((entry) => {
     const data = valueIn(entry, "data");
     const call = isPlace(valueIn(data, "place"), ownPlace) ? readCall(valueIn(data, "outcomes")) : undefined;
     return call && valueIn(data, "digest") === digestOf([ownPlace, call]) ? [call] : [];
   });
+
+/** The task numbers of each recorded call, with the arguments that tell which row Pi drew for it. */
+export const recordedNumbers = (session: Session) =>
+  turnsOf(session.getBranch()).flatMap(({ replyId, calls, entries }) =>
+    calls.flatMap((call, position) => {
+      const [record] = recordsOf(entries, { replyId, position });
+      const args = valueIn(call, "arguments");
+      return record && isRecord(args) ? [{ args, numbers: record.tasks.map(({ number }) => number) }] : [];
+    }),
+  );
+
+/** Counts the tasks of every branch, so that no two tasks of a session share a number. */
+export const lastTaskNumber = (session: Session): number =>
+  session
+    .getEntries()
+    .filter(isRecordEntry)
+    .flatMap((entry) => readCall(valueIn(valueIn(entry, "data"), "outcomes"))?.tasks ?? [])
+    .reduce((last, { number = 0 }) => Math.max(last, number), 0);
 
 /** How many of the turns the groups among the entries show. */
 function countShown(turns: Turn[], entries: SessionEntry[]): number {

@@ -86,7 +86,10 @@ async function inspectedTasks(pi: Pi, count: number) {
   for (let index = 1; index <= count; index++) {
     expect(pi.screen()).toMatch(new RegExp(`^Task ${index}/${count} · scout · \\w+ #${index}\\b`));
     screens.push(pi.screen());
-    pi.press(KEYS.right);
+    pi.press("p");
+    await pi.settle();
+    expect(pi.screen()).toContain(tasks[index - 1]);
+    for (const key of ["p", KEYS.right]) pi.press(key);
     await pi.settle();
   }
   return screens;
@@ -95,7 +98,7 @@ async function inspectedTasks(pi: Pi, count: number) {
 function expectOwnMetadataOnly(screens: string[]) {
   for (const [index, screen] of screens.entries()) {
     expect(screen).not.toMatch(ORIGINALS);
-    for (const text of [tasks[index]!, statuses[index]!, "$0.0421", "acme/fast"]) expect(screen).toContain(text);
+    for (const text of [statuses[index]!, "$0.0421", "acme/fast"]) expect(screen).toContain(text);
   }
 }
 

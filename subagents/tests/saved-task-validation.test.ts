@@ -10,28 +10,36 @@ const REPLY = "Tokens expire late";
 const request = { agent: "scout", task: "Review auth" };
 const otherRequest = { agent: "scout", task: "Review billing" };
 const result = { content: [{ type: "text" as const, text: REPLY }], isError: false };
-const outcomes = describeCall("single", [taskView({ ...request, status: "completed" })], result);
+const outcomesWith = (saved: object) =>
+  describeCall("single", [{ ...taskView({ ...request, status: "completed" }), ...saved }], result);
+const outcomes = outcomesWith({});
 
 interface Changes {
   requested?: typeof request;
+  recorded?: typeof outcomes;
   changeRecord?: (entry: SessionEntry) => void;
   changeMessage?: (message: any) => any;
 }
 
 /** Leaves the rendering to the caller, so that a limit on its duration does not include the time that saving takes. */
-function savedGroup({ requested = request, changeRecord, changeMessage = (message) => message }: Changes = {}) {
+function savedGroup({
+  requested = request,
+  recorded = outcomes,
+  changeRecord,
+  changeMessage = (message) => message,
+}: Changes = {}) {
   const session = SessionManager.inMemory("/project");
   const call = fauxToolCall("subagent", requested, { id: "call-1" });
   const replyId = session.appendMessage(fauxAssistantMessage([call], { stopReason: "toolUse" }));
   const place = { replyId, position: 0 };
-  const recordId = session.appendCustomEntry(OUTCOMES_ENTRY, describeOutcomes(place, outcomes));
+  const recordId = session.appendCustomEntry(OUTCOMES_ENTRY, describeOutcomes(place, recorded));
   changeRecord?.(session.getEntry(recordId)!);
   const message = {
     ...result,
     role: "toolResult",
     toolCallId: "call-1",
     toolName: "subagent",
-    details: { ...outcomes, place },
+    details: { ...recorded, place },
     timestamp: NOW,
   };
   const resultId = session.appendMessage(changeMessage(message));
@@ -67,6 +75,23 @@ it("a record whose data cannot be read leaves the reply, shown once and without 
   const changeRecord = (entry: SessionEntry) => void Object.defineProperty(entry, "data", unreadable);
 
   expect(savedGroup({ changeRecord })()).toEqual(groupWithoutStatuses(REPLY));
+});
+
+it("a recorded title that the call did not ask for is not shown unless the details of the result confirm it", () => {
+  const recorded = outcomesWith({ title: "Token expiry" });
+  const changeMessage = (message: unknown) => withUnreadable(message, "details");
+
+  for (const changes of [{}, { changeMessage, requested: { ...request, title: "Token expiry" } }]) {
+    const rows = savedGroup({ recorded, ...changes })();
+    expect(rows[0]).toBe("Subagents: 1 completed");
+    expect(rows.join("\n")).toContain("Token expiry");
+  }
+  expect(savedGroup({ recorded, changeMessage })()).toEqual(groupWithoutStatuses(REPLY));
+});
+
+it.each([{ title: 7 }, { number: "3" }, { number: -1 }])("details with the malformed %j prove nothing", (saved) => {
+  expect(unchangedDetails({ ...result, details: outcomesWith({ title: "Token expiry", number: 3 }) })).toBeDefined();
+  expect(unchangedDetails({ ...result, details: outcomesWith(saved) })).toBeUndefined();
 });
 
 it("a model that cannot be read does not pass for the missing one of a task without a model", () => {

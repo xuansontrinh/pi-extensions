@@ -41,6 +41,10 @@ const REPLY_WITHHELD =
 
 const taskProperties = {
   agent: { type: "string", description: "Name of the agent to delegate to." },
+  title: {
+    type: "string",
+    description: "Recommended: a short title by which the user recognizes this task. The agent does not see it.",
+  },
   task: { type: "string", description: "The task for the agent. It starts with a fresh conversation." },
   model: { type: "string", description: "Optional model for this task, instead of the agent's own." },
   thinkingLevel: {
@@ -55,7 +59,7 @@ export const SUBAGENT_TOOL = {
   label: "Subagent",
   description:
     "Delegate work to agents that each run in a separate Pi process with a fresh conversation. " +
-    "Give either agent and task for one task, or tasks for a parallel batch. " +
+    "Give either agent and task for one task, or tasks for a parallel batch. Preferably give each task a title. " +
     "A batch returns a JSON array in input order, one object per task with agent and status, and output or error.",
   parameters: {
     type: "object",
@@ -148,9 +152,12 @@ function parseTask(value: unknown, where: string): SubagentTask {
       throw new Error(`${where} has unknown field "${key}".${hint}`);
     }
   }
-  const { agent, task, model, thinkingLevel } = fields;
+  const { agent, title, task, model, thinkingLevel } = fields;
   if (typeof agent !== "string" || !agent) throw new Error(`${where} needs an agent name.`);
   if (typeof task !== "string" || !task) throw new Error(`${where} needs a task.`);
+  if (title !== undefined && (typeof title !== "string" || !printable(title).trim())) {
+    throw new Error(`${where}: title must be a non-empty string.`);
+  }
   if (model !== undefined && (typeof model !== "string" || !model.trim())) {
     throw new Error(`${where}: model must be a non-empty string.`);
   }
@@ -159,6 +166,7 @@ function parseTask(value: unknown, where: string): SubagentTask {
   }
   return {
     agent,
+    ...(title !== undefined && { title }),
     task,
     ...(model !== undefined && { model }),
     ...(thinkingLevel !== undefined && { thinkingLevel: thinkingLevel as ThinkingLevel }),
@@ -263,9 +271,9 @@ async function prepare(
 const emptyUsage: Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 };
 
 function newView(id: string, item: Prepared): TaskView {
-  const { agent, task, model, thinkingLevel } = { ...item.request, ...("resolved" in item && item.resolved) };
-  const settings = { ...(model && { model }), ...(thinkingLevel && { thinkingLevel }) };
-  const view = { id, agent, task, ...settings, usage: emptyUsage, tools: [], output: "" };
+  const { agent, title, task, model, thinkingLevel } = { ...item.request, ...("resolved" in item && item.resolved) };
+  const optional = { ...(title && { title }), ...(model && { model }), ...(thinkingLevel && { thinkingLevel }) };
+  const view = { id, agent, task, ...optional, usage: emptyUsage, tools: [], output: "" };
   if ("unknownAgent" in item) return { ...view, status: "failed", error: item.unknownAgent };
   return { ...view, status: "queued" };
 }
@@ -377,13 +385,20 @@ export interface SubagentToolOptions {
   config: SubagentConfig;
   scheduler: Scheduler;
   signal?: AbortSignal;
+  /** The number of the last task that the session already has. */
+  lastTaskNumber?: number;
 }
 
-export function createSubagentTool({ agentDir, config, scheduler, signal: sessionSignal }: SubagentToolOptions) {
+export function createSubagentTool({
+  agentDir,
+  config,
+  scheduler,
+  signal: sessionSignal,
+  lastTaskNumber = 0,
+}: SubagentToolOptions) {
   /** Settles once the previous call has queued its tasks or given up, because discovery and approval finish in any order. */
   let admission: Promise<void> = Promise.resolve();
   const board = createTaskBoard();
-  let taskCount = 0;
 
   return {
     ...SUBAGENT_TOOL,
@@ -414,7 +429,7 @@ export function createSubagentTool({ agentDir, config, scheduler, signal: sessio
           await turn;
           return tasks;
         }, signal);
-        views.push(...prepared.map((item) => newView(String(++taskCount), item)));
+        views.push(...prepared.map((item) => newView(String(++lastTaskNumber), item)));
         views.forEach((view) => board.set(view));
         reportProgress();
         running = prepared.map((item, index) =>
@@ -436,7 +451,11 @@ export function createSubagentTool({ agentDir, config, scheduler, signal: sessio
         void turn.then(admitted);
       }
       const outputs = await Promise.all(running);
-      const tasks = views.map(({ id: _id, tools: _tools, ...task }, index) => ({ ...task, output: outputs[index]! }));
+      const tasks = views.map(({ id, tools: _tools, ...task }, index) => ({
+        ...task,
+        number: Number(id),
+        output: outputs[index]!,
+      }));
       return request.mode === "single" ? singleResult(tasks[0]!) : batchResult(tasks);
     },
   };

@@ -126,7 +126,7 @@ A parallel batch, in which each task may override `model` and `thinkingLevel` on
 ```
 
 `model` and `thinkingLevel` resolve independently: the task, then the agent definition, then the parent session. Do not
-combine `agent`/`task` with `tasks`.
+combine `agent`/`task` with `tasks`. A task can also have a short `title` for the display, which its agent does not get.
 
 **Results.** A single task returns the agent's final reply exactly as written. A batch returns a JSON array in input
 order, one object per task with `agent` and `status` (`completed`, `failed` or `cancelled`), plus `output` (the reply)
@@ -194,9 +194,11 @@ live tool activity, elapsed time, token usage, cost, thinking level and model. O
 tasks first, counts the rest and shortens long agent names. The thinking level shows what the child Pi process reports.
 Until it reports a level, the display shows the requested level.
 
-The conversation keeps a label for each call. Once all calls of a parent turn have finished, one group shows their
-results in the order the calls were made, with the outcome, usage and cost of each task and the start of its reply.
-Ctrl+O expands it to the full replies. A resumed session shows the same groups, including the results that an
+The conversation keeps a label for each call, with the agent and the title of each task, or its number if it has no
+title. A task that needs a number gets its label, and the calls after it theirs, once it is certain to run, for example
+after an approval. Once all calls of a parent turn have finished, one group shows their results in the order the calls were made,
+with the outcome, usage and cost of each task and the start of its reply. Ctrl+O expands the labels to the original
+instructions and the group to the full replies. A resumed session shows the same groups, including the results that an
 interrupted turn had saved. This only concerns the display: replies to the parent model are neither held back nor
 changed.
 
@@ -205,8 +207,8 @@ next to the status of each task, because it no longer tells reliably which reply
 usage and cost stay those of the task itself, even if the extension copies details between identical calls.
 
 For this, the session holds a record of how each call ended, without the reply. The group uses it only if the reply, the
-call's own details and, without those, the agent, task, model and thinking level that the parent asked for agree with
-it. Otherwise it shows the reply once, says that the individual task statuses are unavailable and counts the call as
+call's own details and, without those, the agent, title, task, model and thinking level that the parent asked for agree
+with it. Otherwise it shows the reply once, says that the individual task statuses are unavailable and counts the call as
 neither completed nor failed.
 
 A saved value that cannot be read, because another extension replaced it with a property that throws, does not stop the
@@ -231,7 +233,9 @@ correct them, but the group, the area above the editor and `/subagents` stay cor
 
 In Pi's regular mode, expanding a group, redrawing the groups because a new one takes over replies, resizing, changing
 the theme and Pi's own command suggestions on a very small screen can clear the terminal's scrollback. Running and
-inspecting tasks does not.
+inspecting tasks does not, with one exception: if the parent calls another tool after an untitled task in the same reply,
+the label cannot wait and shows the expected number. If that task then does not run, correcting a label that has scrolled
+off clears the scrollback.
 
 Run `/subagents` in the interactive terminal to open a read-only view of one task:
 
@@ -240,12 +244,13 @@ Run `/subagents` in the interactive terminal to open a read-only view of one tas
 | Left / Right | Switch to the previous or next task |
 | Up / Down    | Scroll the output by a line         |
 | PgUp / PgDn  | Scroll the output by a page         |
+| P            | Show or hide the instructions       |
 | Escape       | Return to the parent                |
 
-The title, such as `Task 2/100 · scout · completed #7`, starts with the task's position among the tasks that are still kept
+The heading, such as `Task 2/100 · scout · completed #7`, starts with the task's position among the tasks that are still kept
 and ends with its number. The view keeps the latest 100 tasks and drops the oldest finished ones first, so the position
-can change. The number stays the same until the session is reloaded or replaced. The area above the editor adds it to
-tasks that would otherwise look alike.
+can change. The number does not, and later tasks continue the numbering, also in a resumed session. The area above the
+editor adds it to tasks that have no title or would otherwise look alike.
 
 The view shows only the user-visible output, never private reasoning, and tasks keep running while it is open. It
 cannot steer, message, cancel or take over a task. It has no keyboard shortcut of its own. Without an interactive

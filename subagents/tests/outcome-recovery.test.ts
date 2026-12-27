@@ -181,7 +181,8 @@ describe("the outcome record of a call", { timeout: 30_000 }, () => {
       expect(noticesIn(lost)).toHaveLength(1);
       expect(noticesIn(others)).toEqual([]);
       expect(others).toContain("nobody");
-      expect(statusIn(rowsOf("Review docs", group))).toBe("completed");
+      // Calls that never ran get no number.
+      expect(statusIn(rowsOf("Review docs", group, 2))).toBe("completed");
     });
   });
 });
@@ -207,7 +208,7 @@ it("a blocked call keeps its text and the next outcome if its error flag cannot 
   expect(pi.history()).not.toContain("The value is gone");
   const group = await expectOneGroup(pi, ["Blocked by policy", REPLIES[1]!], [...KNOWN, "Blocked by policy"]);
   expect(group).toMatch(/^Subagents: 1 completed · 1 call without statuses/);
-  expect(statusIn(rowsOf(tasks[1]!, group))).toBe("completed");
+  expect(statusIn(rowsOf(tasks[1]!, group, 1))).toBe("completed");
 }, 30_000);
 
 describe("a saved outcome record with matching checksums", { timeout: 30_000 }, () => {

@@ -33,7 +33,7 @@ const rows = (count: number) =>
 
 describe("inspector contents", () => {
   it("shows the task, status, tool activity, output, elapsed time, model, thinking level and usage of the selected task", () => {
-    const { screen } = inspect([
+    const { screen, press } = inspect([
       taskView({
         task: "Review the auth module",
         status: "running",
@@ -52,7 +52,6 @@ describe("inspector contents", () => {
     const text = screen();
 
     expect(text).toContain("scout");
-    expect(text).toContain("Review the auth module");
     expect(text).toContain("running");
     expect(text).toContain("read");
     expect(text).toContain("grep");
@@ -63,6 +62,8 @@ describe("inspector contents", () => {
     expect(text).toMatch(/1\.2k|1,234|1234/);
     expect(text).toContain("567");
     expect(text).toMatch(/\$0\.04/);
+    press("p");
+    expect(screen()).toContain("Review the auth module");
   });
 
   it("shows why a failed task failed", () => {
@@ -84,16 +85,18 @@ describe("inspector contents", () => {
 
 describe("selecting and switching tasks", () => {
   it("selects one of two runs of the same agent without showing the other", () => {
-    const { inspector, screen } = inspect([authRun, billingRun]);
+    const { inspector, screen, press } = inspect([authRun, billingRun]);
 
     inspector.select("run-2");
 
     const text = screen();
-    expect(text).toContain("Review the billing module");
+    expect(text).toContain("#run-2");
     expect(text).toContain("BILLING-NOTES");
     expect(text).toContain("find");
     expect(text).not.toContain("AUTH-NOTES");
     expect(text).not.toContain("grep");
+    press("p");
+    expect(screen()).toContain("Review the billing module");
   });
 
   it("switches to the next and previous task with the arrow keys", () => {

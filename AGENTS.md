@@ -11,7 +11,7 @@
 - When testing child processes, register cleanup immediately after spawning and await exit before removing temporary directories. Do not rely solely on PID files written by the child: startup can fail before they are created. Use test-owned process handles or independent ownership records, and verify that unrelated processes remain unaffected.
 - When testing environment variables on Windows, avoid stubbing multiple spellings of the same key unless they are distinct. Windows treats names case-insensitively, but Vitest restores each spelling separately. Check that subsequent tests still receive the original environment.
 - Keep local Loopwright task files out of commits.
-- Track every item in the Follow-ups section in a GitHub issue. Link an existing issue or create one if none exists. Include reproduction steps for bugs.
+- Track all deferred work in GitHub Issues, not in local task files or personal backlogs. Link an existing issue if one covers the work. Otherwise, create an issue that explains the problem, its impact and the expected outcome, and apply the relevant labels.
 - Include reproducible steps in every issue: give prerequisites, exact commands or actions, expected and actual results, and how often the problem occurs. Distinguish observed failures from simulations.
 - In GitHub issue and pull request descriptions, reference issues as `#123` in the same repository or `owner/repo#123` across repositories. Leave references outside code spans so GitHub links them automatically.
 - When filing a GitHub issue about an extension, apply its existing label. If none exists, create and apply `extension:<name>` using the extension’s directory name (for example, `extension:subagents`).

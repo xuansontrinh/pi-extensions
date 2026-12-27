@@ -10,7 +10,8 @@ import {
   writeAgent,
   type ToolResult,
 } from "./support/delegation.js";
-import { liveChildren, loadFromPi, patient, runningReviews, scoutSession } from "./support/inspection.js";
+import { rowsOf } from "./support/display.js";
+import { liveChildren, loadFromPi, patient, reviewTasks, runningReviews, scoutSession } from "./support/inspection.js";
 import { withUnreadable } from "./support/outcomes.js";
 
 const extensionRoot = join(import.meta.dirname, "..");
@@ -93,10 +94,7 @@ describe("what the terminal shows for a delegation", { timeout: 20_000 }, () => 
 
     await vi.waitFor(() => {
       const shown = pi.renderResult(updates.at(-1)!, { isPartial: true });
-      expect(shown).toContain("Review auth");
-      expect(shown).toContain("Review billing");
-      expect(shown).toContain("running");
-      expect(shown).toContain("grep");
+      for (const { task } of reviewTasks.tasks) expect(rowsOf(task, shown)).toMatch(/running[^]*grep/);
     }, patient);
 
     cancel.abort();

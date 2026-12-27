@@ -23,6 +23,8 @@ export interface AgentDefinition {
 
 export interface SubagentTask {
   agent: string;
+  /** For display only: the agent does not get it. */
+  title?: string;
   task: string;
   model?: string;
   thinkingLevel?: ThinkingLevel;

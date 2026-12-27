@@ -14,13 +14,14 @@ import { metaLine, printable, toolLabel, type TaskView } from "./renderer.js";
 const MAX_OUTPUT_CHARS = 100_000;
 /** Finished tools fill the list up to this number. Every running one is listed. */
 const SHOWN_TOOLS = 8;
-const FOOTER = "←/→ switch task · ↑/↓ scroll · PgUp/PgDn page · Esc back";
+const FOOTER = "←/→ switch task · ↑/↓ scroll · PgUp/PgDn page · P instructions · Esc back";
 /** Fits on one line of a 40-column terminal. */
 const COMPACT_FOOTER = "←→ task · ↑↓ PgUp/PgDn scroll · Esc back";
-/** The title, task, metadata, tools and separator. */
+/** The heading, title, metadata, tools and separator. */
 const FULL_HEADER_ROWS = 5;
 /** The layout is compact when the full one could leave the output fewer rows than this. */
 const MIN_OUTPUT_ROWS = 5;
+const INSTRUCTIONS_LEAD = "Instructions:\n";
 
 export interface InspectorOptions {
   now(): number;
@@ -55,6 +56,8 @@ export function createInspector({ now, height, onClose }: InspectorOptions): Ins
   const views = new Map<string, TaskView & { raw: string }>();
   /** Where in its output each scrolled-up task's top row starts. A task without an entry follows new output. */
   const anchors = new Map<string, number>();
+  /** The same for the instructions of each task that shows these in the place of its output. */
+  const instructionAnchors = new Map<string, number>();
   let selected: string | undefined;
   let lastWidth = 80;
 
@@ -70,10 +73,10 @@ export function createInspector({ now, height, onClose }: InspectorOptions): Ins
     else if (!output.startsWith(previous.output.slice(0, anchor))) anchors.set(id, 0);
   }
 
-  function wrapBody({ error, output }: TaskView, width: number) {
-    const lead = error ? stripTerminalSequences(`Error: ${error}`) + (output ? "\n\n" : "") : "";
+  /** The positions of the rows count from the end of the lead. */
+  function wrapBody(lead: string, content: string, width: number) {
     let lineStart = -lead.length;
-    return (lead + output).split("\n").flatMap((line) => {
+    return (lead + content).split("\n").flatMap((line) => {
       // One space for each control character, because an anchor is a position in the output.
       const text = line.replace(/\p{Cc}/gu, " ");
       let end = 0;
@@ -115,24 +118,30 @@ export function createInspector({ now, height, onClose }: InspectorOptions): Ins
     const metaLines = meta ? wrapTextWithAnsi(meta, width) : [];
     // A long model identifier takes further rows, as long as some output stays in sight. The rest scrolls with it.
     const metaRows = compact ? 0 : Math.max(1, rows - hints.length - FULL_HEADER_ROWS - 1);
-    const position = `Task ${[...views.keys()].indexOf(view.id) + 1}/${views.size} · `;
+    const { id, agent, title, task, error, output } = view;
+    const position = `Task ${[...views.keys()].indexOf(id) + 1}/${views.size} · `;
     // The position changes as older tasks are dropped, unlike the number, which the live area shows in the same way.
-    const status = ` · ${view.status} #${view.id}`;
+    const status = ` · ${view.status} #${id}`;
     // Only the name is cut, so that the status stays in sight. The compact line goes on after it, and is cut itself.
     const rest = compact ? "..." : "";
     const agentWidth = Math.max(0, width - position.length - status.length - rest.length);
-    const title = position + truncateToWidth(printable(view.agent), agentWidth) + status;
+    const heading = position + truncateToWidth(printable(agent), agentWidth) + status;
     const tools = toolLabels ? [`Tools: ${toolLabels}`] : [];
-    const headerLines = [title, view.task, ...(compact && meta ? [meta] : metaLines.slice(0, metaRows)), ...tools];
+    const headerLines = [
+      heading,
+      ...(title ? [title] : []),
+      ...(compact && meta ? [meta] : metaLines.slice(0, metaRows)),
+      ...tools,
+    ];
     const header = fitHeader(headerLines);
 
     const isCut = (text: string, room: number) => visibleWidth(printable(text)) > room;
     const wrap = (lines: string[]) => lines.flatMap((line) => wrapTextWithAnsi(printable(line), width));
     const isLineCut = compact && isCut(headerLines.join(" · "), width);
-    const taskWidth = compact ? width - visibleWidth(`${title} · `) - (isLineCut ? "...".length : 0) : width;
+    const titleWidth = compact ? width - visibleWidth(`${heading} · `) - (isLineCut ? "...".length : 0) : width;
     const cut = wrap([
-      ...(isCut(view.agent, agentWidth) ? [`Agent: ${view.agent}`] : []),
-      ...(isCut(view.task, taskWidth) ? `Task: ${view.task}`.split("\n") : []),
+      ...(isCut(agent, agentWidth) ? [`Agent: ${agent}`] : []),
+      ...(title && isCut(title, titleWidth) ? [`Title: ${title}`] : []),
     ]);
     // Last, because they come and go, which would move the rows below them.
     const cutTools = wrap(tools.filter((line) => isLineCut || isCut(line, width)));
@@ -141,10 +150,14 @@ export function createInspector({ now, height, onClose }: InspectorOptions): Ins
       row,
       start: Number.MIN_SAFE_INTEGER + index,
     }));
-    const body = [...details, ...wrapBody(view, width)];
+    const lead = error ? stripTerminalSequences(`Error: ${error}`) + (output ? "\n\n" : "") : "";
+    const content = instructionAnchors.has(id)
+      ? wrapBody(INSTRUCTIONS_LEAD, stripTerminalSequences(task), width)
+      : wrapBody(lead, output, width);
+    const body = [...details, ...content];
     const visible = outputRows(header);
     const bottom = Math.max(0, body.length - visible);
-    const anchor = anchors.get(view.id);
+    const anchor = instructionAnchors.get(id) ?? anchors.get(id);
     const anchored = anchor === undefined ? bottom : body.findLastIndex(({ start }) => start <= anchor);
     return { rows, hints, header, body, visible, top: Math.min(bottom, Math.max(0, anchored)), bottom, view };
   }
@@ -168,6 +181,7 @@ export function createInspector({ now, height, onClose }: InspectorOptions): Ins
       const index = [...views.keys()].indexOf(id);
       views.delete(id);
       anchors.delete(id);
+      instructionAnchors.delete(id);
       if (selected === id) selected = [...views.keys()][Math.min(index, views.size - 1)];
     },
 
@@ -179,7 +193,7 @@ export function createInspector({ now, height, onClose }: InspectorOptions): Ins
       lastWidth = width;
       const { rows, hints, header, body, visible, top, bottom, view } = layout(width);
       // A resize can bring the end into view without a key press.
-      if (view && top === bottom) anchors.delete(view.id);
+      if (view && top === bottom && !instructionAnchors.has(view.id)) anchors.delete(view.id);
       const shown = body.slice(top, top + visible).map(({ row }) => row);
       const padding = Array<string>(visible - shown.length).fill("");
       // A very short view loses header lines rather than the key hints.
@@ -196,6 +210,10 @@ export function createInspector({ now, height, onClose }: InspectorOptions): Ins
       if (matchesKey(data, Key.right)) return switchTask(1);
 
       const { body, visible, top, bottom, view } = layout(lastWidth);
+      if (view && (matchesKey(data, "p") || matchesKey(data, "shift+p"))) {
+        if (!instructionAnchors.delete(view.id)) instructionAnchors.set(view.id, -INSTRUCTIONS_LEAD.length);
+        return;
+      }
       const page = Math.max(1, visible - 1);
       const step = matchesKey(data, Key.up)
         ? -1
@@ -207,8 +225,10 @@ export function createInspector({ now, height, onClose }: InspectorOptions): Ins
               ? page
               : 0;
       if (!view || step === 0) return;
-      const row = top + step < bottom ? body[Math.max(0, top + step)] : undefined;
-      if (row) anchors.set(view.id, row.start);
+      const next = Math.min(bottom, Math.max(0, top + step));
+      const { start } = body[next]!;
+      if (instructionAnchors.has(view.id)) instructionAnchors.set(view.id, start);
+      else if (next < bottom) anchors.set(view.id, start);
       else anchors.delete(view.id);
     },
 

@@ -4,13 +4,15 @@ import type { RunResult } from "../src/runner.js";
 import { completed, failed } from "./support/delegation.js";
 import {
   expectOneGroup,
+  expectRows,
   onlyGroup,
   openPiRunning,
   openSavedPi,
-  overlappingCalls,
+  rowsOf,
   scout,
   sequence,
   sharingId,
+  taskRows,
   tasks,
   type Pi,
 } from "./support/display.js";
@@ -29,20 +31,12 @@ function numberedResult(index: number): RunResult {
 
 const [auth, billing, cache, docs] = tasks.map(scout) as [Call, Call, Call, Call];
 type Call = ReturnType<typeof scout>;
-const identicalCalls = [auth, auth, auth].map(sharingId);
+const identicalTasks = Array<string>(3).fill(auth.task);
+const identicalCalls = identicalTasks.map(scout).map(sharingId);
 const otherTool = { path: "notes.md" };
 const mixedCalls = [auth, otherTool, { tasks: [billing, cache] }, otherTool, docs].map(sharingId);
 
-/** `rowsOf` finds only the first of the tasks that have the same name. */
-const taskRows = (text: string) => text.split(/^(?=.*Review )/m).slice(1);
-
 const costsIn = (text: string) => text.match(/\$\d+\.\d\d/g) ?? [];
-
-function expectRows(text: string, expected: RegExp[]) {
-  const rows = taskRows(text);
-  expect(rows).toHaveLength(expected.length);
-  expected.forEach((pattern, index) => expect(rows[index]).toMatch(pattern));
-}
 
 async function finishInReverse(pi: Pi) {
   for (const [index, run] of [...pi.runs.entries()].toReversed()) {
@@ -52,9 +46,10 @@ async function finishInReverse(pi: Pi) {
   await pi.parentReplied();
 }
 
-async function expectOwnResults(pi: Pi, count: number) {
+async function expectOwnResults(pi: Pi, shownTasks: string[]) {
+  const count = shownTasks.length;
   const group = await expectOneGroup(pi, FINDINGS.slice(0, count), FINDINGS);
-  expectRows(group, SHOWN_STATUSES.slice(0, count));
+  expectRows(group, SHOWN_STATUSES.slice(0, count), shownTasks);
   taskRows(group).forEach((rows, index) => {
     expect(rows).toContain(FINDINGS[index]);
     expect(costsIn(rows)).toEqual([`$${index}.25`]);
@@ -63,10 +58,14 @@ async function expectOwnResults(pi: Pi, count: number) {
 
 describe("calls that share an ID in one turn", { timeout: 30_000 }, () => {
   it.each([
-    ["different", overlappingCalls.map(sharingId)],
-    ["identical", identicalCalls],
-  ])("each show their own live progress when they are %s", async (_name, calls) => {
-    const pi = await openPiRunning(calls);
+    ["different", tasks.slice(0, 3)],
+    ["identical", identicalTasks],
+  ])("each show their own live progress when they are %s", async (_name, shownTasks) => {
+    const pi = await openPiRunning(shownTasks.map(scout).map(sharingId));
+    const expectLive = async (expected: RegExp[]) => {
+      const { live } = await pi.panes();
+      expected.forEach((pattern, index) => expect(rowsOf(shownTasks[index]!, live, index + 1)).toMatch(pattern));
+    };
     for (const [index, name] of ["grep", "find", "fetch"].entries()) {
       pi.runs[index]!.options.onProgress?.({
         usage: numberedResult(index).usage,
@@ -75,25 +74,25 @@ describe("calls that share an ID in one turn", { timeout: 30_000 }, () => {
       });
     }
     await pi.settle();
-    expectRows((await pi.panes()).live, [/running[^]*grep/, /running[^]*find/, /running[^]*fetch/]);
+    await expectLive([/(running|▶)[^]*grep/, /(running|▶)[^]*find/, /(running|▶)[^]*fetch/]);
 
     pi.runs[1]!.finish(numberedResult(1));
     await pi.settle();
-    expectRows((await pi.panes()).live, [/running[^]*grep/, FAILED, /running[^]*fetch/]);
+    await expectLive([/(running|▶)[^]*grep/, FAILED, /(running|▶)[^]*fetch/]);
   });
 
   it.each([
-    ["identical calls", identicalCalls, 3],
-    ["single calls, a batch and calls of another tool", mixedCalls, 4],
-  ])("run together and give their own results in submission order: %s", async (_name, calls, started) => {
-    const pi = await openPiRunning(calls, { started });
+    ["identical calls", identicalCalls, identicalTasks],
+    ["single calls, a batch and calls of another tool", mixedCalls, tasks],
+  ])("run together and give their own results in submission order: %s", async (_name, calls, shownTasks) => {
+    const pi = await openPiRunning(calls, { started: shownTasks.length });
     await finishInReverse(pi);
     await pi.toggleExpansion();
 
-    await expectOwnResults(pi, started);
+    await expectOwnResults(pi, shownTasks);
     const replies = pi.contexts[0]!.filter((message) => message.role === "toolResult" && message.toolName !== "read");
     const contents = JSON.stringify(replies.map(({ content }) => content));
-    expect(sequence(contents, FINDINGS)).toEqual(FINDINGS.slice(0, started));
+    expect(sequence(contents, FINDINGS)).toEqual(FINDINGS.slice(0, shownTasks.length));
   });
 
   it("do not lend their outcome to an identical call that was blocked", async () => {
@@ -143,7 +142,7 @@ describe("a saved turn whose calls share an ID", { timeout: 30_000 }, () => {
 
     const resumed = await resume();
     await resumed.toggleExpansion();
-    await expectOwnResults(resumed, 4);
+    await expectOwnResults(resumed, tasks);
     await resumed.ask("Carry on.");
 
     expect(resumed.runs).toEqual([]);
@@ -186,7 +185,7 @@ describe("a saved turn whose calls share an ID", { timeout: 30_000 }, () => {
 
     const resumed = await resume();
 
-    expectRows(await onlyGroup(resumed), [CANCELLED, COMPLETED, CANCELLED]);
+    expectRows(await onlyGroup(resumed), [CANCELLED, COMPLETED, CANCELLED], identicalTasks);
     expect(resumed.runs).toEqual([]);
   });
 });

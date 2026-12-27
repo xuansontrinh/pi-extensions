@@ -46,7 +46,19 @@ const textsOf = (content: CallResult["content"]) =>
 const textOf = (content: CallResult["content"]) => textsOf(content).join("\n");
 
 const withoutReply = (
-  { agent, task, model, thinkingLevel, reportedThinkingLevel, usage, status, startedAt, endedAt }: TaskResult,
+  {
+    agent,
+    task,
+    model,
+    thinkingLevel,
+    reportedThinkingLevel,
+    usage,
+    status,
+    startedAt,
+    endedAt,
+    title,
+    number,
+  }: TaskResult,
   position: number,
 ) =>
   ({
@@ -61,6 +73,9 @@ const withoutReply = (
     startedAt,
     endedAt,
     position,
+    // Older sessions have neither, and keep their digests, because a digest leaves out what is undefined.
+    title,
+    number,
   }) as unknown as CallDetails["tasks"][number];
 
 export const digestOf = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -96,9 +111,9 @@ const isDigest = (value: unknown): value is string => typeof value === "string" 
 const isTask = (task: unknown): task is TaskResult =>
   isRecord(task) &&
   [task.agent, task.task].every((text) => typeof text === "string") &&
-  isOptionalString(task.model) &&
+  [task.title, task.model].every(isOptionalString) &&
   [task.thinkingLevel, task.reportedThinkingLevel].every((level) => [undefined, ...THINKING_LEVELS].includes(level)) &&
-  [task.startedAt, task.endedAt].every(isCount) &&
+  [task.number, task.startedAt, task.endedAt].every(isCount) &&
   FINAL_STATUSES.includes(task.status) &&
   isRecord(task.usage) &&
   USAGE_FIELDS.every((field) => task.usage[field] !== undefined && isCount(task.usage[field]));
@@ -200,9 +215,10 @@ function fitsContent(call: CallDetails, returned: Returned): boolean {
 }
 
 /** A model or thinking level that the parent did not choose can be any. */
-const isRequestOf = ({ agent, task, model, thinkingLevel }: TaskResult, request: unknown) =>
+const isRequestOf = ({ agent, title, task, model, thinkingLevel }: TaskResult, request: unknown) =>
   isRecord(request) &&
   request.agent === agent &&
+  request.title === title &&
   request.task === task &&
   (request.model ?? model) === model &&
   (request.thinkingLevel ?? thinkingLevel) === thinkingLevel;

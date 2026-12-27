@@ -24,8 +24,10 @@ export {
 export type TaskStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
 
 export interface TaskView {
+  /** The number of the task in its session. */
   id: string;
   agent: string;
+  title?: string;
   task: string;
   status: TaskStatus;
   model?: string;
@@ -40,8 +42,8 @@ export interface TaskView {
   error?: string;
 }
 
-/** What is saved of a finished task: neither its place on the task board nor its progress. */
-export type TaskResult = Omit<TaskView, "id" | "tools">;
+/** What is saved of a finished task, without its progress. Sessions saved by older versions have no numbers. */
+export type TaskResult = Omit<TaskView, "id" | "tools"> & { number?: number };
 
 const ICONS: Record<TaskStatus, string> = { queued: "○", running: "▶", completed: "✓", failed: "✗", cancelled: "⊘" };
 const TOOL_MARKS: Record<ToolActivity["state"], string> = { running: "…", done: "✓", failed: "✗" };
@@ -95,9 +97,12 @@ export function metaLine(view: TaskResult, now: number): string {
     .join(" · ");
 }
 
-function taskLabel({ agent, task, status }: TaskResult, { activity = "", width = Infinity } = {}): string {
+const titlePart = (title: unknown) => (title ? ` — ${oneLine(String(title), 80)}` : "");
+const numberPart = (number: string | number | undefined) => (number === undefined ? "" : ` #${number}`);
+
+function taskLabel({ agent, title, status }: TaskResult, { activity = "", width = Infinity } = {}): string {
   const icon = ICONS[status];
-  const rest = printable(` ${status}${activity} — ${oneLine(task, 80)}`);
+  const rest = printable(` ${status}${activity}${titlePart(title)}`);
   const agentWidth = Math.max(MIN_AGENT_WIDTH, width - visibleWidth(`${icon} ${rest}`));
   return `${icon} ${truncateToWidth(printable(agent), agentWidth, "…")}${rest}`;
 }
@@ -114,7 +119,7 @@ export function renderProgress(
 ): string[] {
   return views.map((view) => {
     const tools = view.tools.flatMap(({ name, state }) => (state === "running" ? [name] : []));
-    const number = numbered.includes(view) ? ` #${view.id}` : "";
+    const number = !view.title || numbered.includes(view) ? numberPart(view.id) : "";
     const activity =
       view.status === "running" && tools.length > 0 ? ` (${oneLine(tools.join(", "), maxActivity(width))})` : "";
     return statusLine(view, now, { activity: number + activity, width });
@@ -167,22 +172,35 @@ const renderReply = (
 
 export function renderResult(views: readonly TaskResult[], { expanded = false, marksPartial = false } = {}): string[] {
   const now = Date.now();
-  return views.flatMap((view, index) => [
-    ...(expanded && index > 0 ? [""] : []),
-    expanded ? statusLine(view, now) : oneLine(statusLine(view, now), 200),
-    ...renderReply(view, expanded, marksPartial && view.status !== "completed" ? [COMPLETENESS_LABELS.partial] : []),
-  ]);
+  return views.flatMap((view, index) => {
+    const line = statusLine(view, now, { activity: view.title ? "" : numberPart(view.number) });
+    return [
+      ...(expanded && index > 0 ? [""] : []),
+      expanded ? line : oneLine(line, 200),
+      ...renderReply(view, expanded, marksPartial && view.status !== "completed" ? [COMPLETENESS_LABELS.partial] : []),
+    ];
+  });
+}
+
+export interface CallLabel {
+  numbers?: readonly (number | undefined)[];
+  /** How many of the tasks are shown, unless all are. */
+  shown?: number;
 }
 
 /** The label of a call. Its arguments can still be streaming, or be ones that the tool will reject. */
-export function renderCall(args: Record<string, unknown>, { expanded }: { expanded: boolean }): string[] {
+export function renderCall(
+  args: Record<string, unknown>,
+  { expanded, numbers = [], shown }: CallLabel & { expanded: boolean },
+): string[] {
   const requests: unknown[] = Array.isArray(args.tasks) ? args.tasks : [args];
-  const lines = requests.flatMap((request) => {
-    const { agent = "…", task = "…", model, thinkingLevel } = (request ?? {}) as Record<string, unknown>;
-    if (!expanded) return [`subagent ${agent} — ${oneLine(String(task), 80)}`];
+  const lines = requests.slice(0, shown).flatMap((request, index) => {
+    const { agent = "…", title, task = "…", model, thinkingLevel } = (request ?? {}) as Record<string, unknown>;
+    const label = `subagent ${agent}${titlePart(title) || numberPart(numbers[index])}`;
+    if (!expanded) return [label];
     const settings = [model, thinkingLevel && `thinking ${thinkingLevel}`].filter(Boolean).map((text) => ` · ${text}`);
     return [
-      `subagent ${agent}${settings.join("")}`,
+      `${label}${settings.join("")}`,
       ...String(task)
         .split("\n")
         .map((line) => `  ${line}`),
