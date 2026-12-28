@@ -6,10 +6,12 @@ import { createInspector } from "../src/inspector.js";
 import { renderLive } from "../src/renderer.js";
 import { SUBAGENT_TOOL } from "../src/tool.js";
 import { inspectFirstTask, TO_FIRST_TASK } from "./support/activity.js";
-import { completed, failed, holdRuns, sessionTool, startedTasks, toolContext } from "./support/delegation.js";
+import { callTool, completed, failed, holdRuns, sessionTool, startedTasks, toolContext } from "./support/delegation.js";
 import { onlyGroup, openPi, openPiRunning, openSavedPi, scout, sequence, tasks } from "./support/display.js";
 import { KEYS, NOW, plain, scoutHome, taskView } from "./support/inspection.js";
 import { liveAndResumed } from "./support/outcomes.js";
+import { patient } from "./support/readiness.js";
+import { withPendingWork } from "./support/temp-dir.js";
 
 vi.mock("../src/runner.js");
 
@@ -40,13 +42,22 @@ describe("the title of a task", { timeout: 20_000 }, () => {
     const home = await scoutHome();
     const runs = holdRuns();
     const cancel = new AbortController();
-    const call = sessionTool(home).execute("call", params, cancel.signal, undefined, toolContext(home.cwd));
-    await Promise.race([call, vi.waitFor(() => expect(runs).toHaveLength(expected.length))]);
+    await withPendingWork(async (track) => {
+      let settled = false;
+      const call = track(
+        callTool(sessionTool(home), params, toolContext(home.cwd), cancel.signal).finally(() => {
+          settled = true;
+        }),
+        () => cancel.abort(),
+      );
+      await vi.waitFor(() => {
+        if (!settled) expect(runs).toHaveLength(expected.length);
+      }, patient);
+      if (settled) await call;
 
-    expect(startedTasks(runs)).toEqual(expected.map(({ task }) => task));
-    expect(sequence(JSON.stringify(runs.map(({ options }) => options)), titles)).toEqual([]);
-    cancel.abort();
-    await call;
+      expect(startedTasks(runs)).toEqual(expected.map(({ task }) => task));
+      expect(sequence(JSON.stringify(runs.map(({ options }) => options)), titles)).toEqual([]);
+    });
   });
 
   it("replaces the instructions in the calls, on the board and in the inspector", async () => {

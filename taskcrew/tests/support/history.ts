@@ -1,18 +1,19 @@
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { chmod, readdir, stat } from "node:fs/promises";
+import { readdirSync, readFileSync } from "node:fs";
+import { chmod, readdir, rename, stat, writeFile } from "node:fs/promises";
 import { createServer, type AddressInfo, type Socket } from "node:net";
 import { join, sep } from "node:path";
 import { createInterface } from "node:readline";
+import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { expect, onTestFinished, vi } from "vitest";
 import { cleanupHistory } from "../../src/history-cleanup.js";
 import { createHistoryStore } from "../../src/history.js";
-import { powershellPath } from "../../src/process-ownership.js";
+import { errorCode, powershellPath } from "../../src/process-ownership.js";
 import { textOf, writeAgent, type ToolResult } from "./delegation.js";
 import { patient } from "./inspection.js";
 import { localPi, localReply, messageText, type ModelRequest } from "./local-pi.js";
@@ -325,10 +326,20 @@ export async function historyHome(settings?: Record<string, unknown>) {
       }, patient);
     },
 
-    setDay(day: number) {
+    async setDay(day: number) {
       // A process that reads the clock must never see a half-written offset.
-      writeFileSync(`${clockFile}.next`, String(day * DAY_MS));
-      renameSync(`${clockFile}.next`, clockFile);
+      const next = `${clockFile}.next`;
+      await writeFile(next, String(day * DAY_MS));
+      for (let retries = 50; ; retries--) {
+        try {
+          await rename(next, clockFile);
+          return;
+        } catch (error) {
+          const code = errorCode(error);
+          if (retries === 0 || (code !== "EPERM" && code !== "EBUSY")) throw error;
+          await sleep(20);
+        }
+      }
     },
   };
 }

@@ -1,13 +1,14 @@
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { createEventBus } from "@earendil-works/pi-coding-agent";
-import { onTestFinished, vi } from "vitest";
+import { expect, onTestFinished, vi } from "vitest";
 import extension from "../../index.js";
 import { DEFAULT_CONFIG } from "../../src/config.js";
 import { createScheduler } from "../../src/scheduler.js";
 import { runAgent, type RunOptions, type RunResult } from "../../src/runner.js";
 import { createSubagentTool } from "../../src/tool.js";
 import type { SubagentConfig, Usage } from "../../src/types.js";
+import { patient } from "./readiness.js";
 import { makeTempDir, writeFileIn } from "./temp-dir.js";
 
 export interface ToolResult {
@@ -36,7 +37,7 @@ export interface RegisteredTool {
     toolCallId: string,
     params: unknown,
     signal: AbortSignal | undefined,
-    onUpdate: undefined,
+    onUpdate: ((update: ToolResult) => void) | undefined,
     ctx: ToolContext,
   ): Promise<ToolResult>;
 }
@@ -85,6 +86,9 @@ export function holdRuns(): HeldRun[] {
 
 export const startedTasks = (runs: HeldRun[]) => runs.map((run) => run.options.task);
 
+export const waitForStartedTasks = (runs: HeldRun[], count: number) =>
+  vi.waitFor(() => expect(startedTasks(runs), "started tasks").toHaveLength(count), patient);
+
 export async function delegationHome(config?: Partial<SubagentConfig>) {
   const agentDir = await makeTempDir();
   const cwd = await realpath(await makeTempDir());
@@ -128,8 +132,13 @@ export const toolContext = (cwd: string, overrides: Partial<ToolContext> = {}): 
   ...overrides,
 });
 
-export const callTool = (tool: RegisteredTool, params: unknown, ctx: ToolContext, signal?: AbortSignal) =>
-  tool.execute("call", params, signal, undefined, ctx);
+export const callTool = (
+  tool: RegisteredTool,
+  params: unknown,
+  ctx: ToolContext,
+  signal?: AbortSignal,
+  onUpdate?: (update: ToolResult) => void,
+) => tool.execute("call", params, signal, onUpdate, ctx);
 
 export const textOf = (result: ToolResult) => result.content.map((block) => block.text).join("");
 

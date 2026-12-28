@@ -35,7 +35,7 @@ import {
 import type { ThinkingLevel } from "../src/types.js";
 import { verifyCall } from "../src/verification.js";
 import { inspectFirstTask } from "./support/activity.js";
-import { completed, failed } from "./support/delegation.js";
+import { completed, failed, waitForStartedTasks } from "./support/delegation.js";
 import {
   answerTo,
   blockTask,
@@ -64,6 +64,7 @@ import {
   unreadable,
   withUnreadable,
 } from "./support/outcomes.js";
+import { withPendingWork } from "./support/temp-dir.js";
 
 vi.mock("../src/runner.js");
 
@@ -1798,18 +1799,22 @@ describe("the groups of several saved turns", { timeout: 20_000 }, () => {
   it.each<[string, (first: string[]) => string[][]]>([
     ["is missing", () => []],
     ["was saved in parts after that of the second", (first) => first.map((id) => [id])],
-  ])("keep the order of the turns when that of the first %s", async (_name, entriesFor) => {
+  ])("keep the order of the turns when that of the first %s", { timeout: 30_000 }, async (_name, entriesFor) => {
     const session = await openSavedPi();
     const { pi } = session;
     const turns = [
       ["Review auth", "Review billing"],
       ["Review cache", "Review docs"],
     ];
-    await pi.delegate(turns[0]!.map(scout), 2, turns[1]!.map(scout));
-    for (const task of turns[0]!) await pi.finish(task);
-    await vi.waitFor(() => expect(pi.runs).toHaveLength(4));
-    for (const task of turns[1]!) await pi.finish(task);
-    await pi.parentReplied();
+    await withPendingWork(async (track) => {
+      const ready = pi.delegate(turns[0]!.map(scout), 2, turns[1]!.map(scout));
+      const replied = track(pi.parentReplied(), () => pi.runtime.session.abort());
+      await ready;
+      for (const task of turns[0]!) await pi.finish(task);
+      await waitForStartedTasks(pi.runs, 4);
+      for (const task of turns[1]!) await pi.finish(task);
+      await replied;
+    });
 
     const resumed = await resumeEdited(session, (entries) => {
       const group = entries.find(({ customType }) => customType === GROUP_ENTRY);

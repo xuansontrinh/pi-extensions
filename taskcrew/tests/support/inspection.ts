@@ -11,10 +11,11 @@ import {
 import { expect, onTestFinished, vi } from "vitest";
 import type { TaskView } from "../../src/renderer.js";
 import { delegationHome, globalAgentsDir, toolContext, writeAgent, type Home, type ToolResult } from "./delegation.js";
+import { patient } from "./readiness.js";
 import { makeTempDir } from "./temp-dir.js";
 
+export { patient } from "./readiness.js";
 export const NOW = 1_000_000;
-export const patient = { timeout: 10_000 };
 export const SECRET_THOUGHT = "PRIVATE-THOUGHT";
 
 export const KEYS = {

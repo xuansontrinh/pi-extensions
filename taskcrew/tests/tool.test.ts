@@ -15,12 +15,16 @@ import {
   startedTasks,
   textOf,
   toolContext,
+  waitForStartedTasks,
   writeAgent,
   writeProjectAgent,
   type Home,
   type RegisteredTool,
   type ToolContext,
 } from "./support/delegation.js";
+import { scout } from "./support/display.js";
+import { patient } from "./support/readiness.js";
+import { withPendingWork } from "./support/temp-dir.js";
 
 vi.mock("../src/runner.js");
 
@@ -231,50 +235,73 @@ describe("batch size limit", () => {
 });
 
 describe("session-wide concurrency", () => {
-  it("keeps overlapping calls to one limit and starts their tasks in submission order", async () => {
-    const home = await homeWithAgents(["scout"]);
-    const runs = holdRuns();
-    const tool = sessionTool(home, { maxConcurrency: 2, maxBatchSize: 8 });
-    const ctx = toolContext(home.cwd);
-    const tasks = (names: string[]) => ({ tasks: names.map((task) => ({ agent: "scout", task })) });
+  it(
+    "keeps overlapping calls to one limit and starts their tasks in submission order",
+    { timeout: 60_000 },
+    async () => {
+      const home = await homeWithAgents(["scout"]);
+      const runs = holdRuns();
+      const tool = sessionTool(home, { maxConcurrency: 2, maxBatchSize: 8 });
+      const ctx = toolContext(home.cwd);
+      const tasks = (names: string[]) => ({ tasks: names.map(scout) });
+      const cancel = new AbortController();
+      const abort = () => cancel.abort();
 
-    const firstCall = callTool(tool, tasks(["a0", "a1", "a2"]), ctx);
-    await vi.waitFor(() => expect(runs).toHaveLength(2));
-    const secondCall = callTool(tool, tasks(["b0", "b1"]), ctx);
-    await sleep(20);
-    expect(startedTasks(runs)).toEqual(["a0", "a1"]);
+      await withPendingWork(async (track) => {
+        const firstCall = track(callTool(tool, tasks(["a0", "a1", "a2"]), ctx, cancel.signal), abort);
+        await waitForStartedTasks(runs, 2);
+        const onUpdate = vi.fn();
+        const secondCall = track(callTool(tool, tasks(["b0", "b1"]), ctx, cancel.signal, onUpdate), abort);
+        await vi.waitFor(() => expect(onUpdate).toHaveBeenCalled(), patient);
+        expect(startedTasks(runs)).toEqual(["a0", "a1"]);
 
-    for (let index = 0; index < 5; index++) {
-      await vi.waitFor(() => expect(runs.length).toBeGreaterThan(index));
-      await sleep(20);
-      expect(runs.filter((run) => !run.finished).length).toBeLessThanOrEqual(2);
-      runs[index]?.finish(completed(`reply ${index}`));
-    }
-    await Promise.all([firstCall, secondCall]);
+        const order = ["a0", "a1", "a2", "b0", "b1"];
+        for (let index = 0; index < order.length; index++) {
+          runs[index]?.finish(completed(`reply ${index}`));
+          const refilledCount = index + 3;
+          if (refilledCount <= order.length) {
+            await waitForStartedTasks(runs, refilledCount);
+            expect(runs.filter((run) => !run.finished)).toHaveLength(2);
+          }
+        }
+        await Promise.all([firstCall, secondCall]);
 
-    expect(startedTasks(runs)).toEqual(["a0", "a1", "a2", "b0", "b1"]);
-  });
+        expect(startedTasks(runs)).toEqual(order);
+      });
+    },
+  );
 
-  it("applies the concurrency limit from the user's settings to every call in the session", async () => {
-    const home = await homeWithAgents(["scout"], { maxConcurrency: 2 });
-    const runs = holdRuns();
-    const { tool, ctx } = await startedExtension(home);
+  it(
+    "applies the concurrency limit from the user's settings to every call in the session",
+    { timeout: 40_000 },
+    async () => {
+      const home = await homeWithAgents(["scout"], { maxConcurrency: 2 });
+      const runs = holdRuns();
+      const { tool, ctx } = await startedExtension(home);
+      const cancel = new AbortController();
+      const abort = () => cancel.abort();
 
-    const batch = callTool(tool, { tasks: ["p0", "p1", "p2"].map((task) => ({ agent: "scout", task })) }, ctx);
-    await vi.waitFor(() => expect(runs).toHaveLength(2));
-    const single = callTool(tool, { agent: "scout", task: "s0" }, ctx);
-    await sleep(100);
+      await withPendingWork(async (track) => {
+        const tasks = ["p0", "p1", "p2"].map(scout);
+        const batch = track(callTool(tool, { tasks }, ctx, cancel.signal), abort);
+        await waitForStartedTasks(runs, 2);
+        const onUpdate = vi.fn();
+        const single = track(callTool(tool, { agent: "scout", task: "s0" }, ctx, cancel.signal, onUpdate), abort);
+        await vi.waitFor(() => expect(onUpdate).toHaveBeenCalled(), patient);
 
-    expect(startedTasks(runs)).toEqual(["p0", "p1"]);
-    for (const run of runs) run.finish(completed("done"));
-    await vi.waitFor(() => expect(runs).toHaveLength(4));
-    for (const run of runs) run.finish(completed("done"));
-    await Promise.all([batch, single]);
-  });
+        expect(startedTasks(runs)).toEqual(["p0", "p1"]);
+        for (const run of runs) run.finish(completed("done"));
+        await waitForStartedTasks(runs, 4);
+        expect(startedTasks(runs)).toEqual(["p0", "p1", "p2", "s0"]);
+        for (const run of runs.slice(2)) run.finish(completed("done"));
+        await Promise.all([batch, single]);
+      });
+    },
+  );
 });
 
 describe("parallel batch results", () => {
-  async function callThreeAgentBatch(agentsOnDisk = ["alpha", "beta", "gamma"]) {
+  async function callThreeAgentBatch(agentsOnDisk = ["alpha", "beta", "gamma"], signal?: AbortSignal) {
     const home = await homeWithAgents(agentsOnDisk);
     return callTool(
       sessionTool(home),
@@ -286,24 +313,32 @@ describe("parallel batch results", () => {
         ],
       },
       toolContext(home.cwd),
+      signal,
     );
   }
 
-  it("returns a JSON array in input order with each reply verbatim when tasks finish out of order", async () => {
-    const runs = holdRuns();
+  it(
+    "returns a JSON array in input order with each reply verbatim when tasks finish out of order",
+    { timeout: 20_000 },
+    async () => {
+      const runs = holdRuns();
+      const cancel = new AbortController();
 
-    const result = callThreeAgentBatch();
-    await vi.waitFor(() => expect(runs).toHaveLength(3));
-    runs[2]?.finish(completed('{"verdict":"clean"}\n'));
-    runs[0]?.finish(completed("  alpha reply\n"));
-    runs[1]?.finish(completed("beta reply"));
+      await withPendingWork(async (track) => {
+        const result = track(callThreeAgentBatch(undefined, cancel.signal), () => cancel.abort());
+        await waitForStartedTasks(runs, 3);
+        runs[2]?.finish(completed('{"verdict":"clean"}\n'));
+        runs[0]?.finish(completed("  alpha reply\n"));
+        runs[1]?.finish(completed("beta reply"));
 
-    expect(JSON.parse(textOf(await result))).toEqual([
-      { agent: "alpha", status: "completed", output: "  alpha reply\n" },
-      { agent: "beta", status: "completed", output: "beta reply" },
-      { agent: "gamma", status: "completed", output: '{"verdict":"clean"}\n' },
-    ]);
-  });
+        expect(JSON.parse(textOf(await result))).toEqual([
+          { agent: "alpha", status: "completed", output: "  alpha reply\n" },
+          { agent: "beta", status: "completed", output: "beta reply" },
+          { agent: "gamma", status: "completed", output: '{"verdict":"clean"}\n' },
+        ]);
+      });
+    },
+  );
 
   it("reports a failed task by its error while the other results survive in order", async () => {
     answerRuns(({ task }) => (task === "second" ? failed("model exploded") : completed(`${task} reply`)));
@@ -419,46 +454,53 @@ describe("cancellation of outstanding work", () => {
 
   it.each(["quit", "reload", "new", "resume", "fork"] as const)(
     "session %s cancels running work and never starts the queued tasks",
+    { timeout: 30_000 },
     async (reason) => {
       const home = await homeWithAgents(["scout"], { maxConcurrency: 1 });
       const runs = holdRuns();
       const { tool, ctx, shutdown } = await startedExtension(home);
+      const cancel = new AbortController();
 
-      const call = callTool(tool, { tasks: ["t0", "t1", "t2"].map((task) => ({ agent: "scout", task })) }, ctx);
-      await vi.waitFor(() => expect(runs).toHaveLength(1));
-      await shutdown(reason, ctx);
+      await withPendingWork(async (track) => {
+        const tasks = ["t0", "t1", "t2"].map(scout);
+        const call = track(callTool(tool, { tasks }, ctx, cancel.signal), () => cancel.abort());
+        await waitForStartedTasks(runs, 1);
+        await shutdown(reason, ctx);
 
-      expect(runs[0]?.options.signal?.aborted).toBe(true);
-      await settled(call);
-      await sleep(50);
-      expect(startedTasks(runs)).toEqual(["t0"]);
+        expect(runs[0]?.options.signal?.aborted).toBe(true);
+        await call;
+        expect(startedTasks(runs)).toEqual(["t0"]);
+      });
     },
   );
 
-  it("cancelling one call prevents only its own queued tasks from starting", async () => {
+  it("cancelling one call prevents only its own queued tasks from starting", { timeout: 40_000 }, async () => {
     const home = await homeWithAgents(["scout"]);
     const runs = holdRuns();
     const tool = sessionTool(home, { maxConcurrency: 1, maxBatchSize: 8 });
     const ctx = toolContext(home.cwd);
     const cancelFirst = new AbortController();
+    const cancelSecond = new AbortController();
 
-    const first = callTool(
-      tool,
-      { tasks: ["a0", "a1"].map((task) => ({ agent: "scout", task })) },
-      ctx,
-      cancelFirst.signal,
-    );
-    await vi.waitFor(() => expect(runs).toHaveLength(1));
-    const second = callTool(tool, { agent: "scout", task: "b0" }, ctx);
-    await sleep(20);
-    cancelFirst.abort();
+    await withPendingWork(async (track) => {
+      const tasks = ["a0", "a1"].map(scout);
+      const first = track(callTool(tool, { tasks }, ctx, cancelFirst.signal), () => cancelFirst.abort());
+      await waitForStartedTasks(runs, 1);
+      const onUpdate = vi.fn();
+      const second = track(callTool(tool, { agent: "scout", task: "b0" }, ctx, cancelSecond.signal, onUpdate), () =>
+        cancelSecond.abort(),
+      );
+      await vi.waitFor(() => expect(onUpdate).toHaveBeenCalled(), patient);
+      cancelFirst.abort();
 
-    await vi.waitFor(() => expect(startedTasks(runs)).toEqual(["a0", "b0"]));
-    runs[1]?.finish(completed("b reply"));
-    expect(textOf(await second)).toBe("b reply");
-    await settled(first);
-    expect(startedTasks(runs)).toEqual(["a0", "b0"]);
-    expect(runs[0]?.options.signal?.aborted).toBe(true);
+      await waitForStartedTasks(runs, 2);
+      expect(startedTasks(runs)).toEqual(["a0", "b0"]);
+      runs[1]?.finish(completed("b reply"));
+      expect(textOf(await second)).toBe("b reply");
+      await first;
+      expect(startedTasks(runs)).toEqual(["a0", "b0"]);
+      expect(runs[0]?.options.signal?.aborted).toBe(true);
+    });
   });
 
   it("starts nothing for a call whose signal is already aborted", async () => {

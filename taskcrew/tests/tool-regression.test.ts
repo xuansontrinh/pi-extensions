@@ -1,5 +1,6 @@
+import { once } from "node:events";
 import { dirname, join } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { DEFAULT_MAX_LINES } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
@@ -18,11 +19,12 @@ import {
   startedTasks,
   textOf,
   toolContext,
+  waitForStartedTasks,
   writeAgent,
   writeProjectAgent,
-  type Home,
 } from "./support/delegation.js";
-import { writeFileIn } from "./support/temp-dir.js";
+import { patient } from "./support/readiness.js";
+import { withPendingWork, writeFileIn } from "./support/temp-dir.js";
 
 vi.mock("../src/runner.js");
 
@@ -43,15 +45,6 @@ function deferred<T = void>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((done) => (resolve = done));
   return { promise, resolve };
-}
-
-function unansweredApproval({ cwd }: Home) {
-  const signals: (AbortSignal | undefined)[] = [];
-  const confirm = (_title: string, _message: string, options?: { signal?: AbortSignal }) => {
-    signals.push(options?.signal);
-    return new Promise<boolean>(() => {});
-  };
-  return { ctx: toolContext(cwd, { hasUI: true, ui: { confirm } }), signals };
 }
 
 describe("saved project trust", () => {
@@ -292,66 +285,118 @@ describe("overlapping calls", () => {
     const { home, call } = await session({ maxConcurrency: 1 });
     const runs = holdRuns();
     const approval = deferred<boolean>();
-    const approving = toolContext(home.cwd, { hasUI: true, ui: { confirm: () => approval.promise } });
-    return { call, runs, approval, approving };
+    const confirm = vi.fn(() => approval.promise);
+    const approving = toolContext(home.cwd, { hasUI: true, ui: { confirm } });
+    const cancel = new AbortController();
+    const stop = () => {
+      cancel.abort();
+      approval.resolve(false);
+    };
+    return { call, runs, approval, approving, confirm, signal: cancel.signal, stop };
   }
 
-  it("queue in the order they arrive even when an earlier call is still being approved", async () => {
-    const { call, runs, approval, approving } = await sessionWithPendingApproval();
+  it(
+    "queue in the order they arrive even when an earlier call is still being approved",
+    { timeout: 60_000 },
+    async () => {
+      const { call, runs, approval, approving, confirm, signal, stop } = await sessionWithPendingApproval();
 
-    const calls = [call({ agent: "scout", task: "first" })];
-    await vi.waitFor(() => expect(runs).toHaveLength(1));
-    calls.push(call({ agent: "local", task: "second" }, approving), call({ agent: "scout", task: "third" }));
-    await sleep(50);
-    approval.resolve(true);
-    runs[0]?.finish(completed("1"));
+      await withPendingWork(async (track) => {
+        const first = track(call({ agent: "scout", task: "first" }, undefined, signal), stop);
+        await waitForStartedTasks(runs, 1);
+        const second = track(call({ agent: "local", task: "second" }, approving, signal), stop);
+        const third = track(call({ agent: "scout", task: "third" }, undefined, signal), stop);
+        await vi.waitFor(() => expect(confirm).toHaveBeenCalledOnce(), patient);
+        expect(startedTasks(runs)).toEqual(["first"]);
+        approval.resolve(true);
+        runs[0]?.finish(completed("1"));
 
-    await vi.waitFor(() => expect(startedTasks(runs)).toEqual(["first", "second"]));
-    runs[1]?.finish(completed("2"));
-    await vi.waitFor(() => expect(startedTasks(runs)).toEqual(["first", "second", "third"]));
-    runs[2]?.finish(completed("3"));
-    await Promise.all(calls);
-  });
+        await waitForStartedTasks(runs, 2);
+        expect(startedTasks(runs)).toEqual(["first", "second"]);
+        runs[1]?.finish(completed("2"));
+        await waitForStartedTasks(runs, 3);
+        expect(startedTasks(runs)).toEqual(["first", "second", "third"]);
+        runs[2]?.finish(completed("3"));
+        await Promise.all([first, second, third]);
+      });
+    },
+  );
 
-  it("return a cancelled call promptly without waiting for an earlier call's approval or letting later calls overtake it", async () => {
-    const { call, runs, approval, approving } = await sessionWithPendingApproval();
-    const cancel = new AbortController();
+  it(
+    "return a cancelled call promptly without waiting for an earlier call's approval or letting later calls overtake it",
+    { timeout: 50_000 },
+    async () => {
+      const { call, runs, approval, approving, confirm, signal, stop } = await sessionWithPendingApproval();
+      const cancelMiddle = new AbortController();
 
-    const first = call({ agent: "local", task: "first" }, approving);
-    await sleep(20);
-    const cancelled = call({ agent: "scout", task: "cancelled" }, undefined, cancel.signal);
-    const third = call({ agent: "scout", task: "third" });
-    await sleep(50);
-    cancel.abort();
+      await withPendingWork(async (track) => {
+        const first = track(call({ agent: "local", task: "first" }, approving, signal), stop);
+        const rejected = track(
+          expect(call({ agent: "scout", task: "cancelled" }, undefined, cancelMiddle.signal)).rejects.toThrow(),
+          () => cancelMiddle.abort(),
+        );
+        const third = track(call({ agent: "scout", task: "third" }, undefined, signal), stop);
+        await vi.waitFor(() => expect(confirm).toHaveBeenCalledOnce(), patient);
+        cancelMiddle.abort();
 
-    await expect(cancelled).rejects.toThrow();
-    expect(runs).toHaveLength(0);
+        await vi.waitFor(() => rejected, patient);
+        expect(runs).toHaveLength(0);
 
-    approval.resolve(true);
-    await vi.waitFor(() => expect(startedTasks(runs)).toEqual(["first"]));
-    runs[0]?.finish(completed("1"));
-    await vi.waitFor(() => expect(startedTasks(runs)).toEqual(["first", "third"]));
-    runs[1]?.finish(completed("3"));
-    await Promise.all([first, third]);
-    expect(startedTasks(runs)).not.toContain("cancelled");
-  });
+        approval.resolve(true);
+        await waitForStartedTasks(runs, 1);
+        expect(startedTasks(runs)).toEqual(["first"]);
+        runs[0]?.finish(completed("1"));
+        await waitForStartedTasks(runs, 2);
+        expect(startedTasks(runs)).toEqual(["first", "third"]);
+        runs[1]?.finish(completed("3"));
+        await Promise.all([first, third]);
+        expect(startedTasks(runs)).not.toContain("cancelled");
+      });
+    },
+  );
 });
 
 describe("a call waiting for project agent approval", () => {
   const local = { agent: "local", task: "Look" };
 
-  it("dismisses the dialog and rejects when the call is cancelled, even if the dialog ignores its signal", async () => {
-    const { home, call } = await session();
-    const { ctx, signals } = unansweredApproval(home);
-    const cancel = new AbortController();
+  function unansweredApproval({ home, call }: Awaited<ReturnType<typeof session>>) {
+    const answer = deferred<boolean>();
+    const signals: (AbortSignal | undefined)[] = [];
+    const confirm = (_title: string, _message: string, options?: { signal?: AbortSignal }) => {
+      signals.push(options?.signal);
+      return answer.promise;
+    };
+    const ctx = toolContext(home.cwd, { hasUI: true, ui: { confirm } });
+    const dismiss = () => answer.resolve(false);
 
-    const pending = call(local, ctx, cancel.signal);
-    await vi.waitFor(() => expect(signals).toHaveLength(1));
-    cancel.abort();
+    async function startCall(track: (work: Promise<void>, release: () => void) => Promise<void>) {
+      const cancel = new AbortController();
+      const rejected = track(expect(call(local, ctx, cancel.signal)).rejects.toThrow(), () => {
+        cancel.abort();
+        dismiss();
+      });
+      await vi.waitFor(() => expect(signals).toHaveLength(1), patient);
+      return { cancel, rejected };
+    }
 
-    await expect(pending).rejects.toThrow();
-    expect(signals[0]?.aborted).toBe(true);
-  });
+    return { ctx, signals, dismiss, startCall };
+  }
+
+  it(
+    "dismisses the dialog and rejects when the call is cancelled, even if the dialog ignores its signal",
+    { timeout: 30_000 },
+    async () => {
+      const { signals, startCall } = unansweredApproval(await session());
+
+      await withPendingWork(async (track) => {
+        const { cancel, rejected } = await startCall(track);
+        cancel.abort();
+
+        await vi.waitFor(() => rejected, patient);
+        expect(signals[0]?.aborted).toBe(true);
+      });
+    },
+  );
 
   it("shows no control sequence of the agent's name or path in the dialog, and runs the agent as named", async () => {
     const { home, call } = await session();
@@ -370,49 +415,59 @@ describe("a call waiting for project agent approval", () => {
     expect(runAgent).toHaveBeenCalledWith(expect.objectContaining({ agent }));
   });
 
-  it("does not hold up session shutdown", async () => {
-    const { home, extension, call } = await session();
-    const { ctx, signals } = unansweredApproval(home);
+  it("does not hold up session shutdown", { timeout: 30_000 }, async () => {
+    const current = await session();
+    const { ctx, dismiss, startCall } = unansweredApproval(current);
 
-    const pending = call(local, ctx);
-    await vi.waitFor(() => expect(signals).toHaveLength(1));
-    await extension.shutdown("quit", ctx);
-
-    await expect(pending).rejects.toThrow();
+    await withPendingWork(async (track) => {
+      const { rejected } = await startCall(track);
+      const shutdown = track(current.extension.shutdown("quit", ctx), dismiss);
+      await vi.waitFor(() => Promise.all([shutdown, rejected]), patient);
+    });
   });
 
   it("opens no dialog for a call that is already cancelled", async () => {
-    const { home, call } = await session();
-    const { ctx, signals } = unansweredApproval(home);
+    const current = await session();
+    const { ctx, signals } = unansweredApproval(current);
 
-    await expect(call(local, ctx, AbortSignal.abort())).rejects.toThrow();
+    await expect(current.call(local, ctx, AbortSignal.abort())).rejects.toThrow();
 
     expect(signals).toHaveLength(0);
   });
 });
 
 describe("session shutdown", () => {
-  it("waits for a run whose cancellation cleanup is still finishing", async () => {
+  it("waits for a run whose cancellation cleanup is still finishing", { timeout: 30_000 }, async () => {
     const { extension, call } = await session();
     const cleanup = deferred();
+    const cancel = new AbortController();
     vi.mocked(runAgent)
       .mockReset()
-      .mockImplementation(async (options) => {
-        await new Promise((aborted) => options.signal?.addEventListener("abort", aborted, { once: true }));
+      .mockImplementation(async ({ signal }) => {
+        if (signal && !signal.aborted) await once(signal, "abort");
         await cleanup.promise;
         return failed("stopped");
       });
 
-    const running = call();
-    await vi.waitFor(() => expect(runAgent).toHaveBeenCalled());
-    let shutDown = false;
-    const shutdown = extension.shutdown("quit").then(() => (shutDown = true));
-    await sleep(30);
+    await withPendingWork(async (track) => {
+      const running = track(call(undefined, undefined, cancel.signal), () => {
+        cancel.abort();
+        cleanup.resolve();
+      });
+      await vi.waitFor(() => expect(runAgent).toHaveBeenCalled(), patient);
+      let shutDown = false;
+      const shutdown = track(
+        extension.shutdown("quit").then(() => (shutDown = true)),
+        cleanup.resolve,
+      );
+      await vi.waitFor(() => expect(vi.mocked(runAgent).mock.calls[0]?.[0].signal?.aborted).toBe(true), patient);
+      await nextTurn();
 
-    expect(shutDown).toBe(false);
-    cleanup.resolve();
-    await shutdown;
-    expect(shutDown).toBe(true);
-    expect((await running).isError).toBe(true);
+      expect(shutDown).toBe(false);
+      cleanup.resolve();
+      await shutdown;
+      expect(shutDown).toBe(true);
+      expect((await running).isError).toBe(true);
+    });
   });
 });

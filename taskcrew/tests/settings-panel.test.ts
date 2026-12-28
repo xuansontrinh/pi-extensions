@@ -13,8 +13,15 @@ import type { SubagentConfig } from "../src/types.js";
 import { ENTER } from "./support/activity.js";
 import { closeSettings, openToEveryone, ownDirOf, settingsOf } from "./support/history.js";
 import { KEYS, patient, plain } from "./support/inspection.js";
-import { canDenyAccess, denyAccess, linkSettings, settingsHome, writeSettings } from "./support/settings.js";
-import { makeTempDir, writeFileIn } from "./support/temp-dir.js";
+import {
+  canDenyAccess,
+  denyAccess,
+  linkSettings,
+  settingsHome,
+  settingsLockPath,
+  writeSettings,
+} from "./support/settings.js";
+import { makeTempDir, withPendingWork, writeFileIn } from "./support/temp-dir.js";
 
 /** Files that seem to belong to another user, because only root can give one away. */
 const foreign = vi.hoisted(() => new Set<unknown>());
@@ -176,10 +183,10 @@ describe("saveConfig", () => {
     expect(await readdir(ownDirOf(agentDir))).toEqual(["settings.json"]);
   });
 
-  describe("while another Pi has the lock", () => {
+  describe("while another Pi has the lock", { timeout: 30_000 }, () => {
     async function lockedHome() {
       const home = await settingsHome({ history: { enabled: true } });
-      const lock = `${home.file}.lock`;
+      const lock = await settingsLockPath(home.file);
       writeFileSync(lock, "");
       return { ...home, lock };
     }
@@ -187,14 +194,16 @@ describe("saveConfig", () => {
     it("waits for it, and keeps what that one saves", async () => {
       const { agentDir, file, lock } = await lockedHome();
       vi.mocked(writeFileSync).mockClear();
-      const saving = saveConfig({ agentDir, change: full });
-      const attempts = () => vi.mocked(writeFileSync).mock.calls.filter(([path]) => path === lock);
-      await vi.waitFor(() => expect(attempts()).not.toEqual([]), patient);
+      await withPendingWork(async (track) => {
+        const saving = saveConfig({ agentDir, change: full }).then((config) => {
+          expect(config.history.enabled).toBe(false);
+        });
+        track(saving, () => rm(lock));
+        const attempts = () => vi.mocked(writeFileSync).mock.calls.filter(([path]) => path === lock);
+        await vi.waitFor(() => expect(attempts()).not.toEqual([]), patient);
 
-      writeFileSync(file, '{"history":{"enabled":false}}');
-      await rm(lock);
-
-      expect((await saving).history.enabled).toBe(false);
+        writeFileSync(file, '{"history":{"enabled":false}}');
+      });
       expect(savedIn(agentDir)).toEqual({ history: { enabled: false }, ...full });
       expect(await readdir(ownDirOf(agentDir))).toEqual(["settings.json"]);
     });

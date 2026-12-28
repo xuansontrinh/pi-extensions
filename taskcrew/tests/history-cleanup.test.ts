@@ -55,18 +55,18 @@ describe("expired child sessions at startup", slow, () => {
     const parent = await home.openParent();
     const delegated = parent.delegate({ agent: RPC_AGENT, task: "Review auth" });
     const file = await home.childSessionOf("Review auth");
-    home.setDay(completionDay);
+    await home.setDay(completionDay);
     release();
     expect(await delegated).toEqual({ text: replyTo("Review auth"), isError: false });
     await parent.close();
 
     await setTimes(file, 0);
-    home.setDay(completionDay + days - 1);
+    await home.setDay(completionDay + days - 1);
     await home.restart();
     expect(existsSync(file)).toBe(true);
 
     await setTimes(file, completionDay + days);
-    home.setDay(completionDay + days + 1);
+    await home.setDay(completionDay + days + 1);
     await home.restart();
     expect(existsSync(file)).toBe(false);
   });
@@ -88,7 +88,7 @@ describe("expired child sessions at startup", slow, () => {
     ];
     const contents = unrelated.map((file) => readFileSync(file, "utf8"));
 
-    home.setDay(40);
+    await home.setDay(40);
     await home.restart();
 
     expect(existsSync(expired)).toBe(false);
@@ -110,11 +110,11 @@ describe("expired child sessions at startup", slow, () => {
     vi.useRealTimers();
     await utimes(file, lastActiveAt, lastActiveAt);
 
-    home.setDay(lastActiveDay + 2);
+    await home.setDay(lastActiveDay + 2);
     await home.restart();
     expect(existsSync(file)).toBe(true);
 
-    home.setDay(lastActiveDay + 4);
+    await home.setDay(lastActiveDay + 4);
     await home.restart();
     expect(existsSync(file)).toBe(false);
   });
@@ -125,7 +125,7 @@ describe("expired child sessions at startup", slow, () => {
     const home = await historyHome({ history: { enabled: true } });
     const { file, children } = await interruptTask(home);
 
-    home.setDay(40);
+    await home.setDay(40);
     await home.restart();
     const survivors = children.running();
     // Windows may end a child with its parent, which leaves no running task to protect.
@@ -146,11 +146,11 @@ describe("expired child sessions at startup", slow, () => {
     const file = await home.childSessionOf("Review auth");
     await home.configure({ history: { enabled: false, retentionDays: 3 } });
 
-    home.setDay(2);
+    await home.setDay(2);
     await home.delegateOnce({ agent: JSON_AGENT, task: "Review billing" });
     expect(home.childSessions().map((saved) => saved.file)).toEqual([file]);
 
-    home.setDay(4);
+    await home.setDay(4);
     await home.restart();
     expect(existsSync(file)).toBe(false);
   });

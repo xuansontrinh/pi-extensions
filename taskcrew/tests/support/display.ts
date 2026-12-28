@@ -18,8 +18,9 @@ import { Text, type Terminal } from "@earendil-works/pi-tui";
 import { expect, onTestFinished, vi } from "vitest";
 import taskcrew from "../../index.js";
 import type { RunResult } from "../../src/runner.js";
-import { completed, holdRuns, startedTasks, type Home } from "./delegation.js";
-import { KEYS, patient, scoutHome } from "./inspection.js";
+import { completed, holdRuns, waitForStartedTasks, type Home } from "./delegation.js";
+import { KEYS, scoutHome } from "./inspection.js";
+import { patient } from "./readiness.js";
 
 export const LARGE = { columns: 100, rows: 30 };
 /** Can cut previews short, so results are read there while expanded. */
@@ -239,7 +240,7 @@ export async function openPi(
       });
       parent.setResponses([...turns, reply]);
       turn = runtime.session.prompt("Delegate the work.");
-      await vi.waitFor(() => expect(startedTasks(runs)).toHaveLength(started), patient);
+      await waitForStartedTasks(runs, started);
       await settle();
     },
 
@@ -298,6 +299,36 @@ export async function openPi(
 }
 
 export type Pi = Awaited<ReturnType<typeof openPi>>;
+
+/** The marker of the selected setting, its label and its value. */
+export const SETTINGS_ROW =
+  /^([❯ ]) +(Board mode|Visible tasks|Show first|Max \w+(?: size)?|Save child sessions|Retention \(days\)) +(\S.*)$/;
+
+export const rowsIn = (pi: Pick<Pi, "screen">) =>
+  pi
+    .screen()
+    .split("\n")
+    .flatMap((line) => {
+      const [, marker, label, value] = SETTINGS_ROW.exec(line) ?? [];
+      if (!label || !value) return [];
+      const columns = [line.indexOf(label), line.length - value.length];
+      return [{ label, value, columns, isSelected: marker === "❯" }];
+    });
+
+export const selectedIn = (pi: Pick<Pi, "screen">) =>
+  rowsIn(pi).flatMap(({ label, isSelected }) => (isSelected ? [label] : []));
+
+export const waitForSettingsSelection = (pi: Pick<Pi, "screen">) =>
+  vi.waitFor(() => expect(selectedIn(pi), "the selected setting").toHaveLength(1), patient);
+
+export const waitForSettingsFeedback = (
+  pi: Pick<Pi, "screen">,
+  ...feedback: [string | RegExp, ...(string | RegExp)[]]
+) =>
+  vi.waitFor(() => {
+    const screen = pi.screen();
+    for (const required of feedback) expect(screen).toMatch(required);
+  }, patient);
 
 export async function openPiRunning(calls: Call[], { started, ...options }: PiOptions & { started?: number } = {}) {
   const pi = await openPi(await scoutHome(), options);

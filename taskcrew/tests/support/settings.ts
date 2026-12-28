@@ -1,4 +1,4 @@
-import { chmod, rename, symlink } from "node:fs/promises";
+import { chmod, realpath, rename, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { onTestFinished } from "vitest";
 import { makeTempDir, writeFileIn } from "./temp-dir.js";
@@ -12,6 +12,8 @@ export async function settingsHome(settings: object | string) {
   const agentDir = await makeTempDir();
   return { agentDir, file: await writeSettings(agentDir, settings) };
 }
+
+export const settingsLockPath = async (file: string): Promise<string> => `${await realpath(file)}.lock`;
 
 /** Moves the settings to a directory that others may read, as in a dotfiles repository, and links to them. */
 export async function linkSettings(file: string): Promise<string> {

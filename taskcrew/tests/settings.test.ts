@@ -5,8 +5,21 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { ENTER } from "./support/activity.js";
-import { delegationHome, failed, startedTasks } from "./support/delegation.js";
-import { LARGE, openPi, openSavedPi, scout, SMALL, tasks, type Pi } from "./support/display.js";
+import { delegationHome, failed, startedTasks, waitForStartedTasks } from "./support/delegation.js";
+import {
+  LARGE,
+  openPi,
+  openSavedPi,
+  rowsIn,
+  scout,
+  selectedIn,
+  SETTINGS_ROW,
+  SMALL,
+  tasks,
+  waitForSettingsFeedback,
+  waitForSettingsSelection,
+  type Pi,
+} from "./support/display.js";
 import { numbersIn, openList, press } from "./support/history-view.js";
 import { DAY_MS, ownDirOf, recordOf, settingsOf, writtenSession } from "./support/history.js";
 import { KEYS, patient, scoutHome } from "./support/inspection.js";
@@ -33,26 +46,11 @@ const DEFAULTS = {
 type Label = keyof typeof DEFAULTS;
 const LABELS = Object.keys(DEFAULTS) as Label[];
 
-/** The marker of the selected setting, its label and its value. */
-const ROW =
-  /^([❯ ]) +(Board mode|Visible tasks|Show first|Max \w+(?: size)?|Save child sessions|Retention \(days\)) +(\S.*)$/;
-
-const rowsIn = (pi: Pi) =>
-  pi
-    .screen()
-    .split("\n")
-    .flatMap((line) => {
-      const [, marker, label, value] = ROW.exec(line) ?? [];
-      if (!label || !value) return [];
-      const columns = [line.indexOf(label), line.length - value.length];
-      return [{ label, value, columns, isSelected: marker === "❯" }];
-    });
 const valuesIn = (pi: Pi) => Object.fromEntries(rowsIn(pi).map(({ label, value }) => [label, value]));
-const selectedIn = (pi: Pi) => rowsIn(pi).flatMap(({ label, isSelected }) => (isSelected ? [label] : []));
 
 async function openSettings(pi: Pi) {
   pi.command("/taskcrew settings");
-  await vi.waitFor(() => expect(selectedIn(pi), "the selected setting").toHaveLength(1));
+  await waitForSettingsSelection(pi);
 }
 
 async function select(pi: Pi, label: Label) {
@@ -74,7 +72,7 @@ const expectShown = (pi: Pi, values: Partial<Record<Label, string>>) =>
   vi.waitFor(() => expect(valuesIn(pi)).toMatchObject(values), patient);
 
 /** A change is confirmed only once it applies, and the next change starts without the confirmation. */
-const expectApplied = (pi: Pi) => vi.waitFor(() => expect(pi.screen()).toContain("✓ Saved"), patient);
+const expectApplied = (pi: Pi) => waitForSettingsFeedback(pi, "✓ Saved");
 
 async function setNumber(pi: Pi, label: Label, value: number) {
   await enter(pi, label);
@@ -259,7 +257,7 @@ describe("the layout of the settings", slow, () => {
   /** The text between the last setting and the key hints, which can wrap. */
   function helpIn(pi: Pi) {
     const rows = panelIn(pi);
-    const help = rows.slice(rows.findLastIndex((row) => ROW.test(row)) + 1, rows.findLastIndex(isRule));
+    const help = rows.slice(rows.findLastIndex((row) => SETTINGS_ROW.test(row)) + 1, rows.findLastIndex(isRule));
     return help.join(" ").replace(/ +/g, " ").trim();
   }
 
@@ -357,7 +355,7 @@ describe("the layout of the settings", slow, () => {
     const pi = await openAtHome();
 
     await enter(pi, "Board mode");
-    await vi.waitFor(() => expect(panelIn(pi)[0]).toMatch(SAVED_HEADER));
+    await waitForSettingsFeedback({ screen: () => panelIn(pi)[0] ?? "" }, SAVED_HEADER);
     expect(JSON.parse(settingsText())).toMatchObject({ board: { mode: "full" } });
     expect(panelIn(pi)[0]).toHaveLength(LARGE.columns);
     const colors = ["✓ Saved", "settings.json", "Settings"].map((text) => styleIn(pi, text)?.color);
@@ -402,7 +400,7 @@ describe("the layout of the settings", slow, () => {
 
     await type(pi, "12");
     await press(pi, ENTER);
-    await vi.waitFor(() => expect(panelIn(pi)[0]).toMatch(SAVED_HEADER));
+    await waitForSettingsFeedback({ screen: () => panelIn(pi)[0] ?? "" }, SAVED_HEADER);
     expect(valuesIn(pi)).toEqual({ ...DEFAULTS, "Max batch size": "12" });
     expect(helpIn(pi)).toBe(HELP["Max batch size"]);
   });
@@ -412,7 +410,7 @@ describe("the layout of the settings", slow, () => {
 
     await enter(pi, "Save child sessions");
 
-    await vi.waitFor(() => expect(panelIn(pi).join("\n")).toContain("✓ Saved"));
+    await waitForSettingsFeedback({ screen: () => panelIn(pi).join("\n") }, "✓ Saved");
     expect(valuesIn(pi)).toEqual({ ...DEFAULTS, "Save child sessions": "On" });
     const headings = panelIn(pi).filter((row) => /^[A-Z ]+ ─+$/.test(row));
     expect(headings.map((row) => row.replace(/ ─+$/, ""))).toEqual(SECTIONS);
@@ -492,9 +490,8 @@ describe("the settings file", slow, () => {
 
     pi.command("/taskcrew settings");
     // A long path can wrap.
-    const shown = () => pi.screen().replace(/\s+/g, "");
-    await vi.waitFor(() => expect(shown()).toMatch(/taskcrew[\\/]settings\.json/));
-    expect(shown()).toContain(named);
+    const screen = () => pi.screen().replace(/\s+/g, "");
+    await waitForSettingsFeedback({ screen }, /taskcrew[\\/]settings\.json/, named);
     await press(pi, ENTER, KEYS.down, ENTER);
     expect(settingsText()).toBe(content);
 
@@ -573,7 +570,8 @@ describe("changed settings", slow, () => {
     await openSettings(pi);
 
     await setNumber(pi, "Max concurrency", 3);
-    await vi.waitFor(() => expect(startedTasks(pi.runs)).toEqual(tasks.slice(0, 3)));
+    await waitForStartedTasks(pi.runs, 3);
+    expect(startedTasks(pi.runs)).toEqual(tasks.slice(0, 3));
     await setNumber(pi, "Max concurrency", 1);
     expect(finished()).toEqual([false, false, false]);
 
@@ -582,6 +580,7 @@ describe("changed settings", slow, () => {
     expect(startedTasks(pi.runs)).toEqual(tasks.slice(0, 3));
     expect(finished()).toEqual([true, true, false]);
     await pi.finish("Review cache");
+    await waitForStartedTasks(pi.runs, 4);
     expect(startedTasks(pi.runs)).toEqual(tasks);
     expect(finished()).toEqual([true, true, true, false]);
   });
