@@ -9,8 +9,8 @@ The extension coordinates execution and draws terminal UI. The calling skill (fo
 else: it supplies the agent definitions, writes the prompts, sequences the work, makes decisions, keeps state and reads
 the replies. The extension returns a reply untouched, never interprets it and never chooses the next task.
 
-Out of this version: bundled roles or templates, workflow policy, background agents, persistent child sessions,
-messaging between agents, steering or taking over a task, and Loopwright hook integration.
+Out of this version: bundled roles or templates, workflow policy, background agents, messaging between agents, steering
+or taking over a task, and Loopwright hook integration.
 
 ## Modules
 
@@ -18,10 +18,17 @@ messaging between agents, steering or taking over a task, and Loopwright hook in
 flowchart TD
   pi["Pi (host)"] --> index["index.ts: tool, /taskcrew command, shutdown"]
   index --> tool["src/tool.ts: validate, resolve, admit, report"]
-  index --> inspector["src/inspector.ts: read-only task view"]
+  index --> inspector["src/inspector.ts: read-only task list and inspector"]
+  index --> settings["src/settings.ts: settings view"]
   index --> renderer["src/renderer.ts: labels, live area and result lines"]
   index --> transcript["src/transcript.ts: saved results of each turn"]
   index --> config["src/config.ts: taskcrew/settings.json"]
+  settings --> config
+  index --> cleanup["src/history-cleanup.ts: expired sessions, when Pi starts"]
+  inspector --> reader["src/history-reader.ts: saved activity of a task"]
+  tool --> history["src/history.ts: private storage for child sessions"]
+  cleanup --> history
+  reader --> history
   tool --> agents["src/agents.ts: discovery and project trust"]
   tool --> resolve["src/resolve.ts: model, thinking level, tools"]
   tool --> scheduler["src/scheduler.ts: concurrency and FIFO queue"]
@@ -30,6 +37,8 @@ flowchart TD
   runner --> extensions["src/extensions.ts: declared extension sources"]
   runner --> events["src/events.ts: JSON event parser"]
   runner --> state["src/execution-state.ts: attempts and final reply"]
+  state --> activity["src/activity.ts: what a tool call does"]
+  reader --> state
   runner --> ownership["src/process-ownership.ts: which processes belong to the run"]
   runner --> tree["src/process-tree.ts: stop the child and its commands"]
   ownership --> lease["src/windows-scratch-lease.ts: a run's scratch directory"]
@@ -62,7 +71,13 @@ flowchart TD
 | `src/renderer.ts`              | Turns calls and task state into safe terminal lines; draws the live area above the editor.                            |
 | `src/transcript.ts`            | Finds the saved subagent results of each parent turn, their records, and the turns not yet grouped.                   |
 | `src/verification.ts`          | Defines what a call saves; verifies outcomes, replies and their labels, each on its own evidence.                     |
-| `src/inspector.ts`             | Read-only view of one task at a time with switching and scrolling.                                                    |
+| `src/inspector.ts`             | Read-only task list, and the view of one task with its activity, instructions and output.                             |
+| `src/activity.ts`              | Describes recognized tool calls and commands from what is observed, without running or guessing anything.             |
+| `src/config.ts`                | Defines, loads, checks and saves the settings.                                                                        |
+| `src/settings.ts`              | Shows the settings and turns each key press into one saved change.                                                    |
+| `src/history.ts`               | Closes TaskCrew's directory to other users and hands out session files with their records.                            |
+| `src/history-cleanup.ts`       | Removes expired sessions that are certain to be over.                                                                 |
+| `src/history-reader.ts`        | Reads a saved session for display, without system instructions and private reasoning.                                 |
 
 ## A delegation
 
@@ -106,6 +121,15 @@ sequenceDiagram
   advertises support via the [capability query](README.md#require-pi-extensions).
 - **Scheduling.** The limits come from `taskcrew/settings.json`, never from the parent model. `execute` in
   [src/tool.ts](src/tool.ts) admits calls in submission order, including after one that leaves early.
+- **Settings.** [Settings](README.md#settings) has the contract. A session loads the file once, when it is first needed.
+  After a change in the settings view, `index.ts` hands the saved configuration to the same tool, scheduler and board, so
+  that no queue is replaced. `saveConfig` checks and changes the file as it is by then, and replaces it only once the new
+  one is complete. Links lead to the same place as before, and the access rights stay.
+- **History.** [History and privacy](README.md#history-and-privacy) has the contract. The child Pi writes its own native
+  session, and the parent only notes in a `.record` file next to it which processes use it and when the task ended. Cleanup
+  needs this record, and keeps the session if anything is uncertain. The parent's session holds an entry with the file of
+  each task, so its branches decide which history is shown. The files are outside the directories in which Pi looks for
+  sessions. A failed write in the child is Pi's to handle, and TaskCrew does not wrap its session writer.
 - **Results.** [Call the tool](README.md#call-the-tool) has the contract for replies and size limits. `src/tool.ts`
   builds what the parent receives and the task details; the display reads both and changes neither.
 - **Child events.** `src/events.ts` checks messages of known roles against Pi's message types, also those in the summaries
@@ -125,10 +149,13 @@ sequenceDiagram
   `src/verification.ts` turns into missing evidence, also for `src/transcript.ts` and `index.ts`. A group entry whose
   list is missing this way shows nothing, and `ungroupedTurns` finds its turn again. Pi keeps the component of a group,
   which keeps what it drew. So if `turn_end` adds a group for results that are already on screen, `index.ts` makes every
-  group draw itself again.
-  [Watch and inspect](README.md#watch-and-inspect) has the guarantee and its limit.
-- **Native rows.** Pi alone draws the rows of other tools. [Watch and inspect](README.md#watch-and-inspect) has the limit
-  that follows, of which the group only warns.
+  group draw itself again. A status needs a record that agrees with the reply and the call's own details or, without
+  those, with what the parent asked for. Replies are checked apart from the statuses, so one over the size limit can be
+  shown without a status. [Results in the conversation](README.md#results-in-the-conversation) has the guarantee and its
+  limit.
+- **Native rows.** Pi alone draws the rows of other tools.
+  [Results in the conversation](README.md#results-in-the-conversation) has the limit that follows, of which the group only
+  warns.
 - **Cancellation.** [Call the tool](README.md#call-the-tool) has the contract. Ownership of the child's processes is
   recorded from launch, so only those are stopped, under one shared deadline. Linux, macOS and Windows use different
   mechanisms behind `process-ownership.ts` and `process-tree.ts`. The runner finalizes the event parser once when
@@ -145,19 +172,77 @@ sequenceDiagram
   [src/windows-scratch-steps.ts](src/windows-scratch-steps.ts) retires a run only while it holds that lease alone, and a
   retired lease is refused by whoever opens it later. So age, process IDs and the parent's exit play
   no part. A listing or removal keeps a file open in every directory it goes through, the area included, so that no link
-  can take the place of one. [Call the tool](README.md#call-the-tool) has the contract.
-- **Inspector.** `tool.ts` keeps the latest bounded view of each task, keyed by task. `/taskcrew` renders those views.
-  Rendering also refreshes the replies in them, in memory only, from the verified replies that Pi saved. It never touches
-  execution, so opening, switching and closing cannot start, change or interrupt a task.
+  can take the place of one. [Temporary files on Windows](README.md#temporary-files-on-windows) has the contract.
+- **Inspector.** `tool.ts` keeps the latest bounded view of each task, keyed by task. `/taskcrew` renders those views, and
+  those of tasks with saved history on the current branch. Rendering also refreshes the replies in them, in memory only,
+  from the verified replies that Pi saved. It never touches execution, so opening, switching and closing cannot start,
+  change or interrupt a task. What is inspected stays in the terminal: nothing of it enters the parent's conversation or a
+  model request.
 
 ## Where to look
 
 - Add a tool field: `src/tool.ts` (schema and `parseTask`), then `src/resolve.ts` and `src/runner.ts` for the child's
   arguments.
 - Change what the terminal shows: `src/renderer.ts` for labels, progress and results, `src/transcript.ts` for which
-  results form a group, `src/verification.ts` for what counts as certain, `src/inspector.ts` for the task view.
+  results form a group, `src/verification.ts` for what counts as certain, `src/inspector.ts` for the list and inspector.
+- Add a setting: `src/types.ts` and `src/config.ts` for its values and default, then `src/settings.ts` to show it.
 - Change how a child's events count: `src/events.ts`, then `src/execution-state.ts`.
 - Change cleanup: `src/process-ownership.ts` and `src/process-tree.ts`, with `src/runner.ts` for the shared deadline.
   For what a killed Pi leaves on Windows: `src/windows-scratch.ts`.
 - Tests mirror the modules in `tests/`; `tests/support/` holds the stand-in Pi process and shared setup.
-- Hosted CI tests on Ubuntu and Windows and checks formatting on Ubuntu. See `.github/workflows/taskcrew.yml`.
+- `assets/` holds the README's recording and screenshots of the real Pi. Take them again when the views change, with a
+  demo project and nothing personal in them.
+
+## Develop
+
+From the repository root:
+
+```sh
+npm --prefix taskcrew ci
+npm --prefix taskcrew run typecheck
+npm --prefix taskcrew run format:check
+npm --prefix taskcrew test
+```
+
+Tests use a stand-in Pi process and need no credentials or model calls. Hosted CI tests on Ubuntu and Windows and checks
+formatting on Ubuntu; see `.github/workflows/taskcrew.yml`. Verify macOS changes locally.
+
+### Manual smoke tests
+
+These checks use a real model, so run them by hand with your own agents, on Linux at minimum:
+
+1. A scout agent returns a reply for one task.
+2. A batch of two scouts runs in parallel; `/taskcrew` shows both, switches between them, and Escape returns without
+   stopping them.
+3. A review agent whose reply is a JSON verdict returns that JSON unchanged.
+4. Cancelling a running batch stops the children and any command they started.
+5. A task-level `model` and `thinkingLevel` take effect, in a single task and in a batch.
+6. A project agent is refused without trust and runs once trusted or approved.
+
+### Investigate Windows cancellation cleanup
+
+In GitHub **Actions → taskcrew → Run workflow**, select the branch to investigate and enable **Run Windows diagnostics
+instead of the normal checks**. Choose `powershell` to compare a normal process listing with one interrupted during
+startup, `cancellation` to run the [reported cancellation case](https://github.com/xuansontrinh/pi-extensions/issues/23),
+or `both` (the default). Set 1–30 repetitions (default 10). With diagnostics disabled, a manual run performs the normal
+CI checks. The investigation uses a stand-in Pi and needs no credentials.
+
+Read the JSON in **Observe PowerShell and cancellation cleanup**. Each attempt reports elapsed milliseconds from
+process start to interruption (if any), exit, close, and return of the listing or agent run. For cancellation, the
+process timings describe the Windows launcher; the test checks that the termination tool failed after the launcher
+exited and that the stand-in Pi is gone. The report counts temporary directory entries observed during the run, at
+return, and after a further observation window of at least 500 ms. `policyFiles` counts only PowerShell policy-test
+files at those same phases. `transient` counts attempts where at least one entry present at return was gone at the
+final observation; `persistent` counts attempts with any entries still present then. One attempt can count toward
+both. The report contains no filenames, file contents, instruction text, or environment values.
+
+Compare the PowerShell controls first. The watcher can miss short-lived files, and an entry still present at the final
+observation may disappear later. An incomplete observation fails the job rather than counting as clean. Zero observed
+leftovers on Windows does not rule out an intermittent failure, and simulated observations on Linux verify the
+reporting logic, not the Windows behavior.
+
+The separate **Run the bounded cancellation attribution experiment** option is for the pre-fix reproduction in #23.
+In the [calibrated run](https://github.com/xuansontrinh/pi-extensions/actions/runs/51783083874/job/160086838512), guided
+interruptions reproduced the policy-file pair five times, only in the listing's temporary directory. On fixed revisions
+this experiment can report `incomplete` because the listing no longer uses the temporary directory it expects. Use
+normal CI and the `cancellation` diagnostic to check cleanup on fixed revisions.

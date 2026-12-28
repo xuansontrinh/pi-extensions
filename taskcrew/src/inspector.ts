@@ -21,6 +21,7 @@ import {
   fitColumns,
   formatThinkingLevel,
   formatUsage,
+  nameKey,
   NO_COLORS,
   padText,
   printable,
@@ -46,7 +47,7 @@ const SELECT_ACTIONS = [
   "tui.select.cancel",
 ] as const;
 type SelectAction = (typeof SELECT_ACTIONS)[number];
-type OwnKey = "left" | "right" | "tab" | "f" | "h" | "l" | "p";
+type OwnKey = "left" | "right" | "tab" | "f" | "h" | "l" | "p" | "s";
 type Hint = [use: string, ...shortcuts: (SelectAction | OwnKey)[]];
 const SELECT_HINT: Hint = ["Select", "tui.select.up", "tui.select.down"];
 const SCROLL_HINT: Hint = ["Scroll", "tui.select.pageUp", "tui.select.pageDown"];
@@ -67,20 +68,11 @@ const LIST_HINTS: Hint[] = [
   ["Run/Session", "tab"],
   ["Filter", "f"],
   SCROLL_HINT,
+  ["Settings", "s"],
   BACK_HINT,
 ];
 /** With Pi's default keys, these fit on one line of a 40-column terminal. */
 const NARROW_USES = ["Select", "Details", "Inspect", "Back"];
-const KEY_NAMES: Record<string, string> = {
-  up: "↑",
-  down: "↓",
-  left: "←",
-  right: "→",
-  escape: "Esc",
-  return: "Enter",
-  pageup: "PgUp",
-  pagedown: "PgDn",
-};
 /** A narrower view names only the most important keys. */
 const MIN_HINTS_WIDTH = 60;
 /** The title, the metadata, the headings of both sections, and the line above the hints. */
@@ -128,6 +120,8 @@ export interface InspectorOptions {
   keybindings?: KeybindingsManager;
   /** The IDs of the tasks of the current run. */
   currentRun?(): string[];
+  /** Called when the user asks for the settings in the list. */
+  onSettings?(): void;
   /** Called when there is more to draw, because the saved history of a task has been read. */
   onChange?(): void;
 }
@@ -318,13 +312,6 @@ function flow(items: string[], width: number, separator: string): string[] {
   return lines;
 }
 
-/** A letter stays lowercase unless it has a modifier, because an uppercase one would need Shift. */
-const nameKey = (key: string) =>
-  key
-    .split(/\+(?=.)/)
-    .map((part) => KEY_NAMES[part.toLowerCase()] ?? (key.length === 1 ? part : capitalize(part)))
-    .join("+");
-
 export function createInspector({
   now,
   height,
@@ -332,6 +319,7 @@ export function createInspector({
   theme = NO_COLORS,
   keybindings = new KeybindingsManager(TUI_KEYBINDINGS),
   currentRun = () => [],
+  onSettings,
   onChange,
 }: InspectorOptions): Inspector {
   const tasks = new Map<string, InspectedTask>();
@@ -584,7 +572,8 @@ export function createInspector({
   }
 
   function layoutList(width: number) {
-    const { rows, compact, gap, footer } = chooseLayout(width, LIST_HINTS);
+    const hints = LIST_HINTS.filter(([use]) => onSettings || use !== "Settings");
+    const { rows, compact, gap, footer } = chooseLayout(width, hints);
     const listed = listedTasks();
     const index = Math.max(
       0,
@@ -719,7 +708,7 @@ export function createInspector({
       const filters = FILTERS.filter((status) => status !== "unknown" || hasUnknown);
       filter = filters[(filters.indexOf(filter) + 1) % filters.length]!;
       listFollowsSelection = true;
-    }
+    } else if (matchesOwn(data, "s")) onSettings?.();
   }
 
   function handleTaskInput(data: string) {

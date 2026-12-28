@@ -8,7 +8,7 @@ import {
   type Component,
   type TUI,
 } from "@earendil-works/pi-tui";
-import type { ThinkingLevel, ToolActivity, Usage } from "./types.js";
+import type { BoardSettings, ThinkingLevel, ToolActivity, Usage } from "./types.js";
 import { FINAL_STATUSES, finalizedCall, type CallResult, type VerifiedReply } from "./verification.js";
 
 export {
@@ -104,6 +104,24 @@ export const cutText = (text: string, width: number) => stripTerminalSequences(t
 export const padText = (text: string, width: number) => text + " ".repeat(Math.max(0, width - visibleWidth(text)));
 
 export const capitalize = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
+
+const KEY_NAMES: Record<string, string> = {
+  up: "↑",
+  down: "↓",
+  left: "←",
+  right: "→",
+  escape: "Esc",
+  return: "Enter",
+  pageup: "PgUp",
+  pagedown: "PgDn",
+};
+
+/** A letter stays lowercase unless it has a modifier, because an uppercase one would need Shift. */
+export const nameKey = (key: string) =>
+  key
+    .split(/\+(?=.)/)
+    .map((part) => KEY_NAMES[part.toLowerCase()] ?? (key.length === 1 ? part : capitalize(part)))
+    .join("+");
 
 export const brand = (theme: Colors) => theme.fg("accent", theme.bold("TASKCREW"));
 export const rule = (width: number, theme: Colors) => theme.fg("borderMuted", "─".repeat(width));
@@ -421,12 +439,7 @@ export function renderGroup(results: readonly CallResult[], { expanded }: { expa
   ];
 }
 
-interface BoardOptions {
-  /** Compact only counts the tasks that were completed or cancelled. */
-  mode?: "compact" | "full";
-  /** Which tasks come first: the active and failed ones, or the newest. */
-  order?: "active" | "newest";
-  /** The most tasks to list, however much room there is. */
+interface BoardOptions extends Partial<Pick<BoardSettings, "mode" | "order">> {
   maxRows?: number;
 }
 
@@ -509,7 +522,12 @@ export function refreshElapsedTimes(tui: TUI): () => void {
   return () => clearInterval(clock);
 }
 
-export function createLiveArea(tui: TUI, theme: Theme, tasks: () => TaskView[]): Component & { dispose(): void } {
+export function createLiveArea(
+  tui: TUI,
+  theme: Theme,
+  tasks: () => TaskView[],
+  settings: () => Partial<BoardSettings> = () => ({}),
+): Component & { dispose(): void } {
   /** Stands for the live area while the rows around it are measured. */
   const PLACE = "\0";
   let measuring = false;
@@ -542,8 +560,9 @@ export function createLiveArea(tui: TUI, theme: Theme, tasks: () => TaskView[]):
       if (tasks().length === 0) return [];
       const { rows, scrolledOff } = measure(width);
       if (rows === 0) return [];
-      const maxRows = automaticRows(tui.terminal.rows);
-      const lines = renderLive(tasks(), { now: Date.now(), rows, width, maxRows, theme });
+      const { maxTasks = "auto", ...options } = settings();
+      const maxRows = maxTasks === "auto" ? automaticRows(tui.terminal.rows) : maxTasks;
+      const lines = renderLive(tasks(), { now: Date.now(), rows, width, maxRows, theme, ...options });
       return [...scrolledOff, ...lines.map((line) => truncateToWidth(line, width, ""))];
     },
     invalidate() {},

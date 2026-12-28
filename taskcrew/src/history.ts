@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { closeSync, constants, openSync, writeFileSync } from "node:fs";
-import { chmod, lstat, mkdir, realpath } from "node:fs/promises";
+import { chmod, lstat, mkdir, realpath, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { powershellPath, TOOL_TIMEOUT } from "./process-ownership.js";
@@ -46,6 +46,7 @@ export interface HistoryStoreOptions {
 }
 
 const PATH_VARIABLE = "TASKCREW_PATH";
+const REPLACEMENT_VARIABLE = "TASKCREW_REPLACEMENT";
 
 const TRUSTED_IDENTITIES = `
 $ErrorActionPreference = 'Stop'
@@ -75,12 +76,21 @@ foreach ($rule in $access.GetAccessRules($true, $true, [Security.Principal.Secur
   if (([int]$rule.FileSystemRights -band (-bnot $reading)) -ne 0) { throw 'another user can change it' }
 }`;
 
+const CREATE_REPLACEMENT = `
+$ErrorActionPreference = 'Stop'
+$original = [IO.FileInfo]::new($env:${PATH_VARIABLE}).GetAccessControl('Access')
+$access = [Security.AccessControl.FileSecurity]::new()
+$access.SetSecurityDescriptorSddlForm($original.GetSecurityDescriptorSddlForm('Access'), 'Access')
+$replacement = [IO.FileInfo]::new($env:${REPLACEMENT_VARIABLE})
+$replacement.Create().Dispose()
+$replacement.SetAccessControl($access)`;
+
 const run = promisify(execFile);
 
-async function runPowershell(script: string, path: string, failure: string): Promise<void> {
+async function runPowershell(script: string, path: string, failure: string, replacement?: string): Promise<void> {
   try {
     await run(powershellPath(), ["-NoProfile", "-NonInteractive", "-Command", script], {
-      env: { ...process.env, [PATH_VARIABLE]: path },
+      env: { ...process.env, [PATH_VARIABLE]: path, [REPLACEMENT_VARIABLE]: replacement },
       windowsHide: true,
       ...TOOL_TIMEOUT,
     });
@@ -107,7 +117,7 @@ function refuseOtherOwner(path: string, uid: number) {
 }
 
 /** Returns what tells the directory from one that replaces it. */
-async function secureDirectory(directory: string): Promise<string> {
+export async function secureDirectory(directory: string): Promise<string> {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const stats = await lstat(directory, { bigint: true });
   if (!stats.isDirectory()) throw new Error(`a link takes the place of ${directory}`);
@@ -157,6 +167,16 @@ export async function verifySettings(file: string): Promise<void> {
   if (process.platform === "win32") await refuseSharedSettings(file);
   await secureDirectory(dirname(file));
   await refuseSharedSettings(file);
+}
+
+/** Creates the file that is to replace another one in the same directory, with the same access rights. */
+export async function stageReplacement(file: string, replacement: string): Promise<void> {
+  const failure = `the access rights of ${file} cannot be kept`;
+  if (process.platform === "win32") return runPowershell(CREATE_REPLACEMENT, file, failure, replacement);
+  // Unlike Node, it also copies the group and an access control list.
+  await run(process.platform === "darwin" ? "/bin/cp" : "cp", ["-p", file, replacement], TOOL_TIMEOUT);
+  // It does not fail if the user may not give the copy the same group.
+  if ((await stat(replacement)).gid !== (await stat(file)).gid) throw new Error(failure);
 }
 
 /**

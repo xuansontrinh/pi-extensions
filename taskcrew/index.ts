@@ -2,11 +2,12 @@ import {
   getAgentDir,
   type ExtensionAPI,
   type ExtensionContext,
+  type ExtensionUIContext,
   type MessageStartEvent,
   type MessageUpdateEvent,
 } from "@earendil-works/pi-coding-agent";
 import { Container, Spacer, Text, TuiMainScreen, type Component } from "@earendil-works/pi-tui";
-import { loadConfig } from "./src/config.js";
+import { DEFAULT_CONFIG, loadConfig } from "./src/config.js";
 import { cleanupHistory } from "./src/history-cleanup.js";
 import { createInspector } from "./src/inspector.js";
 import {
@@ -23,11 +24,12 @@ import {
   type TaskView,
 } from "./src/renderer.js";
 import { createScheduler } from "./src/scheduler.js";
+import { openSettings } from "./src/settings.js";
 import {
   createSubagentTool,
-  REPLY_WITHHELD,
   SUBAGENT_TOOL,
   warnUser,
+  withholdReply,
   type ToolContext,
   type ToolProgress,
   type ToolUpdate,
@@ -50,6 +52,7 @@ import {
   ungroupedTurns,
   type CallPlace,
 } from "./src/transcript.js";
+import type { SubagentConfig } from "./src/types.js";
 import { listIn, valueIn } from "./src/verification.js";
 import { reclaimCompilerScratch } from "./src/windows-scratch.js";
 
@@ -76,6 +79,22 @@ interface StartedCall {
   hasResult: boolean;
   /** Whether the inspector has the result that Pi saved. */
   isFinalized: boolean;
+}
+
+interface View extends Pick<Component, "render"> {
+  handleInput(data: string): void;
+  dispose?(): void;
+}
+
+type CustomArguments = Parameters<Parameters<ExtensionUIContext["custom"]>[0]>;
+
+/** What a view gets from Pi. */
+interface ViewHost {
+  tui: CustomArguments[0];
+  theme: CustomArguments[1];
+  keybindings: CustomArguments[2];
+  height(): number;
+  close(): void;
 }
 
 /** Fullscreen keeps one row for the transcript and up to three for Pi's footer: the third holds extension statuses. */
@@ -112,7 +131,8 @@ async function removeExpiredHistory(ctx: ExtensionContext): Promise<void> {
 
 export default function subagentExtension(pi: ExtensionAPI): void {
   let session: { tool: Promise<SubagentTool>; controller: AbortController; calls: Set<Promise<unknown>> } | undefined;
-  let closeInspector: (() => void) | undefined;
+  let closeView: (() => void) | undefined;
+  let boardSettings = DEFAULT_CONFIG.board;
   /**
    * The saved session, while the terminal interface shows it. Pi draws a session that it switches to before it emits
    * session_start, so what depends on this is decided when a component renders.
@@ -145,19 +165,27 @@ export default function subagentExtension(pi: ExtensionAPI): void {
   function openSession() {
     const controller = new AbortController();
     const agentDir = getAgentDir();
-    const tool = loadConfig({ agentDir }).then((config) =>
-      createSubagentTool({
+    const tool = loadConfig({ agentDir }).then((config) => {
+      boardSettings = config.board;
+      return createSubagentTool({
         agentDir,
         config,
         scheduler: createScheduler({ maxConcurrency: config.maxConcurrency }),
         signal: controller.signal,
         lastTaskNumber: lastNumber,
-      }),
-    );
+      });
+    });
     tool.catch(() => {
       if (session?.tool === tool) session = undefined;
     });
     return { tool, controller, calls: new Set<Promise<unknown>>() };
+  }
+
+  async function applySettings(config: SubagentConfig) {
+    // The session can still be reading what the file had before.
+    const tool = await session?.tool.catch(() => undefined);
+    tool?.configure(config);
+    boardSettings = config.board;
   }
 
   /**
@@ -200,16 +228,11 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 
   /**
    * The tasks of the current branch that saved their history. Until Pi has saved the result of a call, the call itself
-   * tells more of its tasks than the session does. What the tasks of another tool replied is never saved.
+   * tells more of its tasks than the session does.
    */
   function sessionTasks(): TaskView[] {
     const unsaved = startedCalls.flatMap(({ isFinalized, tasks }) => (isFinalized ? [] : tasks));
-    const nested = [...nestedCalls]
-      .flatMap(({ tasks }) => tasks)
-      .map(({ error: _error, ...task }) => ({
-        ...task,
-        output: task.status === "cancelled" ? "" : REPLY_WITHHELD,
-      }));
+    const nested = [...nestedCalls].flatMap(({ tasks }) => tasks.map(withholdReply));
     const saved = shownSession ? savedTasks(shownSession) : [];
     return saved.map((task) => [...unsaved, ...nested].find(({ id }) => id === task.id) ?? task);
   }
@@ -271,7 +294,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
         onUpdate?.(structuredClone({ ...update, details: { ...update.details, tasks: reported } }));
       };
       const call = tool
-        .then((ready) => ready.execute(toolCallId, params, signal, reportProgress, ctx))
+        .then((ready) => ready.execute(toolCallId, params, signal, reportProgress, ctx, isAnnounced && !started))
         .then((result) => {
           if (started) started.isRecorded = true;
           // The conversation has no result of a call by another tool, but its tasks can have a saved history.
@@ -377,7 +400,12 @@ export default function subagentExtension(pi: ExtensionAPI): void {
     if (ctx.mode !== "tui" || !isSubagent || hasLiveArea) return;
     hasLiveArea = true;
     ctx.ui.setWidget(LIVE_AREA, (tui, theme) =>
-      createLiveArea(tui, theme, () => startedCalls.flatMap(({ tasks }) => tasks)),
+      createLiveArea(
+        tui,
+        theme,
+        () => startedCalls.flatMap(({ tasks }) => tasks),
+        () => boardSettings,
+      ),
     );
   });
   // Pi emits this for one call before it starts the next.
@@ -441,10 +469,64 @@ export default function subagentExtension(pi: ExtensionAPI): void {
   });
   pi.on("session_tree", (_event, ctx) => showSession(ctx));
 
+  /** Shows a view over the whole width until it closes. */
+  async function showView(ui: ExtensionUIContext, createView: (host: ViewHost) => View): Promise<void> {
+    const open = (overlay: boolean) =>
+      ui.custom<"needs overlay" | void>(
+        (tui, theme, keybindings, done) => {
+          const regular = tui instanceof TuiMainScreen ? tui : undefined;
+          if (regular && !overlay) {
+            done("needs overlay");
+            return new Container();
+          }
+          closeView = () => done();
+          const view = createView({
+            tui,
+            theme,
+            keybindings,
+            height: () => (regular ? coverableRows(regular) : Math.max(1, tui.terminal.rows - RESERVED_ROWS)),
+            close: closeView,
+          });
+          const component: Component & { dispose(): void } = {
+            // Without this, the page keys scroll the fullscreen transcript instead.
+            capturesViewportInput: true,
+            // A dialog that takes the focus is drawn below the overlay, so the overlay makes way for it.
+            render: (width) => (regular && regular.getFocusedComponent() !== component ? [] : view.render(width)),
+            handleInput(data) {
+              view.handleInput(data);
+              tui.requestRender();
+            },
+            invalidate() {},
+            dispose() {
+              view.dispose?.();
+              closeView = undefined;
+            },
+          };
+          return component;
+        },
+        { overlay, overlayOptions: { width: "100%", anchor: "bottom-left" } },
+      );
+    // A docked view would push the transcript above the regular screen, unlike an overlay, but only the factory learns
+    // which mode Pi is in.
+    if ((await open(false)) === "needs overlay") await open(true);
+  }
+
+  const settingsIn = ({ tui, theme, keybindings, height }: ViewHost, onClose: () => void): View =>
+    openSettings({
+      agentDir: getAgentDir(),
+      height,
+      theme,
+      keybindings,
+      onSaved: applySettings,
+      onChange: () => tui.requestRender(),
+      onClose,
+    });
+
   pi.registerCommand("taskcrew", {
-    description: "Inspect the tasks of the subagent tool, read-only. Escape returns.",
-    async handler(_args, ctx) {
+    description: "Inspect the tasks of the subagent tool, read-only. With the argument settings, change the settings.",
+    async handler(args, ctx) {
       if (ctx.mode !== "tui") return;
+      if (args.trim() === "settings") return showView(ctx.ui, (host) => settingsIn(host, host.close));
       const { sessionManager } = ctx;
       const boardTasks = (await currentBoard())?.list() ?? [];
       const abandoned = abandonedTasks(boardTasks);
@@ -458,68 +540,51 @@ export default function subagentExtension(pi: ExtensionAPI): void {
       // After a resume, the inspector also has to follow the first task that starts while it is open.
       session ??= openSession();
       const board = await currentBoard();
-      const open = (overlay: boolean) =>
-        ctx.ui.custom<"needs overlay" | void>(
-          (tui, theme, keybindings, done) => {
-            const regular = tui instanceof TuiMainScreen ? tui : undefined;
-            if (regular && !overlay) {
-              done("needs overlay");
-              return new Container();
-            }
-            const inspector = createInspector({
-              now: Date.now,
-              height: () => (regular ? coverableRows(regular) : Math.max(1, tui.terminal.rows - RESERVED_ROWS)),
-              onClose: () => done(),
-              theme,
-              keybindings,
-              currentRun: () =>
-                currentRun.flatMap(({ tasks }) => tasks.map(({ id }) => id)).filter((id) => !abandoned.has(id)),
-              onChange: () => tui.requestRender(),
-            });
-            const shown = board?.list().filter(({ id }) => !abandoned.has(id)) ?? [];
-            const views = [...restored, ...shown].toSorted((a, b) => Number(a.id) - Number(b.id));
-            views.forEach((view) => inspector.update(view));
-            if (views.length > 1) inspector.openList();
-            const unsubscribe = board?.subscribe((view, removed) => {
-              inspector.update(view);
-              const saved = removed.length > 0 ? sessionTasks() : [];
-              for (const id of removed.filter((id) => !abandoned.has(id))) {
-                const task = saved.find((view) => view.id === id);
-                if (!task) inspector.remove(id);
-                // Until the outcome and the result are saved, the inspector already shows all that is known.
-                else if (task.isRestored && task.status !== "unknown") inspector.restore(task);
-              }
-              tui.requestRender();
-            });
-            const stopRefresh = refreshElapsedTimes(tui);
-            closeInspector = () => done();
-            const component: Component & { dispose(): void } = {
-              // Without this, the page keys scroll the fullscreen transcript instead.
-              capturesViewportInput: true,
-              // A dialog that takes the focus is drawn below the overlay, so the overlay makes way for it.
-              render(width) {
-                if (regular && regular.getFocusedComponent() !== component) return [];
-                if (board) finalizeSavedCalls(board, sessionManager);
-                return inspector.render(width);
-              },
-              handleInput(data) {
-                inspector.handleInput(data);
-                tui.requestRender();
-              },
-              invalidate() {},
-              dispose() {
-                stopRefresh();
-                unsubscribe?.();
-                closeInspector = undefined;
-              },
-            };
-            return component;
+      await showView(ctx.ui, (host) => {
+        const { tui, theme, keybindings, height, close } = host;
+        /** In place of the list that they were opened from. */
+        let settings: View | undefined;
+        const inspector = createInspector({
+          now: Date.now,
+          height,
+          onClose: close,
+          theme,
+          keybindings,
+          currentRun: () =>
+            currentRun.flatMap(({ tasks }) => tasks.map(({ id }) => id)).filter((id) => !abandoned.has(id)),
+          onSettings() {
+            settings = settingsIn(host, () => (settings = undefined));
           },
-          { overlay, overlayOptions: { width: "100%", anchor: "bottom-left" } },
-        );
-      // A docked view would push the transcript above the regular screen, unlike an overlay, but only the factory learns
-      // which mode Pi is in.
-      if ((await open(false)) === "needs overlay") await open(true);
+          onChange: () => tui.requestRender(),
+        });
+        const shown = board?.list().filter(({ id }) => !abandoned.has(id)) ?? [];
+        const views = [...restored, ...shown].toSorted((a, b) => Number(a.id) - Number(b.id));
+        views.forEach((view) => inspector.update(view));
+        if (views.length > 1) inspector.openList();
+        const unsubscribe = board?.subscribe((view, removed) => {
+          inspector.update(view);
+          const saved = removed.length > 0 ? sessionTasks() : [];
+          for (const id of removed.filter((id) => !abandoned.has(id))) {
+            const task = saved.find((view) => view.id === id);
+            if (!task) inspector.remove(id);
+            // Until the outcome and the result are saved, the inspector already shows all that is known.
+            else if (task.isRestored && task.status !== "unknown") inspector.restore(task);
+          }
+          tui.requestRender();
+        });
+        const stopRefresh = refreshElapsedTimes(tui);
+        return {
+          render(width) {
+            if (board) finalizeSavedCalls(board, sessionManager);
+            return (settings ?? inspector).render(width);
+          },
+          handleInput: (data) => (settings ?? inspector).handleInput(data),
+          dispose() {
+            stopRefresh();
+            unsubscribe?.();
+          },
+        };
+      });
     },
   });
 
@@ -533,7 +598,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
   pi.on("session_shutdown", async () => {
     const closing = session;
     session = undefined;
-    closeInspector?.();
+    closeView?.();
     closing?.controller.abort();
     await Promise.allSettled(closing?.calls ?? []);
   });

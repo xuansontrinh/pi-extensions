@@ -4,6 +4,19 @@ export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 export const BUILTIN_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls", "powershell"] as const;
 export type BuiltinTool = (typeof BUILTIN_TOOLS)[number];
 
+/** Compact only counts the tasks that were completed or cancelled. */
+export const BOARD_MODES = ["compact", "full"] as const;
+/** The most tasks to list, however much room there is. */
+export const BOARD_LIMITS = ["auto", 3, 5, 8, 10] as const;
+/** Which tasks come first: the active and failed ones, or the newest. */
+export const BOARD_ORDERS = ["active", "newest"] as const;
+
+export interface BoardSettings {
+  mode: (typeof BOARD_MODES)[number];
+  maxTasks: (typeof BOARD_LIMITS)[number];
+  order: (typeof BOARD_ORDERS)[number];
+}
+
 export interface SubagentConfig {
   maxConcurrency: number;
   maxBatchSize: number;
@@ -15,6 +28,7 @@ export interface SubagentConfig {
     /** Why these settings cannot be trusted, so that no history is saved or removed. */
     problem?: string;
   };
+  board: BoardSettings;
 }
 
 export interface AgentDefinition {

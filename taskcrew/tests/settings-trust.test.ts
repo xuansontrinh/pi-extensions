@@ -25,6 +25,11 @@ const slow = { timeout: 60_000 };
 const run = promisify(execFile);
 const windows = process.platform === "win32";
 const settings = { maxConcurrency: 2, history: { enabled: true, retentionDays: 1 } };
+const settingsWithDefaults = {
+  ...settings,
+  maxBatchSize: 8,
+  board: { mode: "compact", maxTasks: "auto", order: "active" },
+};
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -53,7 +58,7 @@ describe("the history settings", () => {
     await closeSettings(agentDir);
     await openToEveryone(ownDirOf(agentDir));
 
-    expect(await loadConfig({ agentDir })).toEqual({ maxBatchSize: 8, ...settings });
+    expect(await loadConfig({ agentDir })).toEqual(settingsWithDefaults);
 
     expect(await exposedIn(ownDirOf(agentDir))).toEqual([]);
   });
@@ -67,7 +72,7 @@ describe("the history settings", () => {
       const modes = () => Promise.all([target, dirname(target)].map(async (path) => (await stat(path)).mode));
       const before = await modes();
 
-      expect(await loadConfig({ agentDir })).toEqual({ maxBatchSize: 8, ...settings });
+      expect(await loadConfig({ agentDir })).toEqual(settingsWithDefaults);
 
       expect(await modes()).toEqual(before);
       expect(await exposedIn(ownDirOf(agentDir))).toEqual([]);

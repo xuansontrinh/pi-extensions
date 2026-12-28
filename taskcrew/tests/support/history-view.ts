@@ -1,6 +1,6 @@
-import { expect } from "vitest";
+import { expect, vi } from "vitest";
 import type { Pi } from "./display.js";
-import { KEYS } from "./inspection.js";
+import { KEYS, patient } from "./inspection.js";
 
 const INSPECTED = /\bTask \d+ of \d+\b/;
 /** The first row of the list and the inspector says where Escape leads. */
@@ -18,9 +18,9 @@ export async function press(pi: Pi, ...keys: string[]): Promise<string> {
 /** Opens the list also if there is only one task, which /taskcrew inspects at once. */
 export async function openList(pi: Pi): Promise<string> {
   pi.command("/taskcrew");
-  await pi.settle();
   // Keys would otherwise go to the parent's editor.
-  expect(pi.screen(), "the view of /taskcrew").toMatch(OPEN);
+  await vi.waitFor(() => expect(pi.screen(), "the view of /taskcrew").toMatch(OPEN), patient);
+  await pi.settle();
   return INSPECTED.test(viewIn(pi)) ? press(pi, "l") : viewIn(pi);
 }
 

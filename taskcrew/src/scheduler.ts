@@ -1,5 +1,7 @@
 export interface Scheduler {
   schedule<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T>;
+  /** Work that already runs goes on, also if it is more than the new limit allows. */
+  setMaxConcurrency(limit: number): void;
 }
 
 interface Waiting {
@@ -21,6 +23,11 @@ export function createScheduler({ maxConcurrency }: { maxConcurrency: number }):
   }
 
   return {
+    setMaxConcurrency(limit) {
+      maxConcurrency = limit;
+      startWaiting();
+    },
+
     schedule<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
       return new Promise<T>((resolve, reject) => {
         if (signal?.aborted) {

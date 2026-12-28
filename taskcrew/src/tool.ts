@@ -31,7 +31,7 @@ import {
   type ToolActivity,
   type Usage,
 } from "./types.js";
-import { finalizedCall, type CallResult } from "./verification.js";
+import { FINAL_STATUSES, finalizedCall, type CallResult } from "./verification.js";
 
 /** While a task runs and in the inspector, only the end of a long reply is kept. */
 export const MAX_VIEW_CHARS = 50_000;
@@ -97,6 +97,12 @@ export type ToolUpdate = (update: ToolProgress) => void;
 
 /** `removed` lists the tasks that the board does not keep, which can include the updated one. */
 type BoardListener = (view: TaskView, removed: string[]) => void;
+
+/** For an ended task of a call by another tool: that tool can have changed the reply, and no session tells what it was. */
+export const withholdReply = ({ error: _error, ...task }: TaskView): TaskView => ({
+  ...task,
+  output: task.status === "cancelled" ? "" : REPLY_WITHHELD,
+});
 
 /** The latest state of each task of a parent session, keyed by task identity. */
 export function createTaskBoard() {
@@ -423,12 +429,24 @@ export function createSubagentTool({
   return {
     ...SUBAGENT_TOOL,
     board,
+
+    /**
+     * For the calls from now on. The limit on concurrency applies to tasks that already wait, too. History settings that
+     * the session could not trust stay untrusted, because a later change does not prove who wrote them.
+     */
+    configure(next: SubagentConfig): void {
+      const { problem = next.history.problem } = config.history;
+      config = { ...next, history: { ...next.history, ...(problem && { problem }) } };
+      scheduler.setMaxConcurrency(next.maxConcurrency);
+    },
+
     async execute(
       _toolCallId: string,
       params: unknown,
       callSignal: AbortSignal | undefined,
       onUpdate: ToolUpdate | undefined,
       ctx: ToolContext,
+      isByOtherTool = false,
     ): Promise<ToolResult> {
       const request = parseRequest(params, config.maxBatchSize);
       const signal = AbortSignal.any([callSignal, sessionSignal].filter((s) => s !== undefined));
@@ -436,6 +454,8 @@ export function createSubagentTool({
       let admitted!: () => void;
       admission = new Promise<void>((resolve) => (admitted = resolve));
       const views: TaskView[] = [];
+      const showOnBoard = (view: TaskView) =>
+        board.set(isByOtherTool && FINAL_STATUSES.includes(view.status) ? withholdReply(view) : view);
       const reportProgress = () =>
         onUpdate?.({
           content: [{ type: "text", text: renderProgress(views, { now: Date.now() }).join("\n") }],
@@ -450,7 +470,7 @@ export function createSubagentTool({
           return tasks;
         }, signal);
         views.push(...prepared.map((item) => newView(String(++lastTaskNumber), item)));
-        views.forEach((view) => board.set(view));
+        views.forEach(showOnBoard);
         reportProgress();
         // A temporary parent can have a session file that it never writes to, but it has no session directory.
         const history =
@@ -471,7 +491,7 @@ export function createSubagentTool({
             history,
             track(change) {
               views[index] = { ...views[index]!, ...change };
-              board.set(views[index]!);
+              showOnBoard(views[index]!);
               reportProgress();
             },
           }),
