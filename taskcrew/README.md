@@ -1,17 +1,21 @@
 # TaskCrew
 
-**Hand work to several agents at once, and always see what each one is doing.** TaskCrew is an extension for
-[Pi](https://github.com/earendil-works/pi). Your session delegates tasks to a crew of agents. Each one works in its own
-Pi process with a fresh conversation, so long searches, reviews and test runs do not fill up yours.
+**One conversation. A whole crew.**
 
-![TaskCrew in Pi: four agents work in parallel with live progress, one of their tasks is opened down to the result of a command, and the conversation returns with more work done](assets/demo.gif)
+Ask [Pi](https://github.com/earendil-works/pi) to trace a bug, find the relevant tests and check the docs, all at once.
+TaskCrew lets you follow the work without filling your chat with every search and command.
+
+Each **crew member** is a Pi subagent. It starts a fresh **child session** in a separate Pi process. The crew shares
+your project files, but not your chat history. Each member reports back to your conversation.
+
+![TaskCrew in Pi: four crew members work in parallel while you open one task, check a command result and return to the conversation](assets/demo.gif)
 
 _Recorded in Pi with a demo project and a scripted model._
 
-- **Follow the work.** A live board shows the status, current activity, tool calls and time of each task.
-- **Look closer without interrupting.** Open any task to read its tool calls, messages and instructions.
-- **Stay in control.** You define the agents and their tools, limit how many run at once, and decide whether their
-  sessions are saved on your computer.
+- **Follow the crew.** The crew board shows who's working, who's waiting and how long each task has taken.
+- **Take a closer look.** Enter `/taskcrew` to inspect tool calls, messages and task instructions without interrupting anyone.
+- **Set the ground rules.** Choose tools for each role, limit how many tasks can run at once and decide whether to save
+  child sessions on your computer.
 
 [Install](#install) · [Quick start](#quick-start) · [Everyday use](#watch-and-inspect) · [Settings](#settings) ·
 [Privacy](#history-and-privacy) · [Troubleshooting](#troubleshooting) · [Reference](#reference)
@@ -42,9 +46,11 @@ To update, run `git pull` and the `npm` command again in the clone, then restart
 
 ## Quick start
 
-TaskCrew comes without agents, so that you decide what they may do.
+**1. Give your first crew member a role.** TaskCrew doesn't ship with any **agent profiles**. You define each role in a
+Markdown file with a name, tools and instructions.
 
-**1.** Save this agent as `~/.pi/agent/agents/scout.md`. It can only read and search, and uses the model of your session:
+Save this profile as `~/.pi/agent/agents/scout.md`. Create the directory if needed. Your scout can read and search, but
+can't edit files. By default, it uses your session's model.
 
 ```markdown
 ---
@@ -56,51 +62,59 @@ tools: read, grep, find
 You are a scout. Answer the question with the files and functions involved, and their line numbers. Do not guess.
 ```
 
-**2.** Start Pi in one of your projects and ask for it:
+**2. Send your scout out.** Start Pi in a project with TaskCrew loaded and ask:
 
 > Use the scout agent to explain how this project starts. Name the files involved.
 
-The board appears above the editor while the scout works, and its answer goes back to your session.
+Look for `Crew member scout` in the chat. The crew board appears above the editor while the scout works. Its answer
+comes back to the same conversation.
 
-**3.** Now let several work side by side:
+**3. Put the crew to work.** One profile is enough for all three tasks:
 
 > Use three scout agents in parallel: one maps the tests, one finds where settings are loaded, and one lists the external
 > services this project calls.
 
-While they run, enter `/taskcrew` to look closer. There, Escape only takes you back. In the conversation it interrupts Pi
-as usual, which also cancels the tasks.
+Enter `/taskcrew`, pick a task and press Enter to see what the scout has found. Inside TaskCrew, Escape takes you back.
+In the conversation, Escape interrupts Pi and cancels the tasks.
 
-To give an agent another model, more tools or a guard, see [Define agents](#define-agents).
+Want a reviewer with a different model, more tools or a guard? See [Agent profiles](#define-agents).
 
 ## Watch and inspect
 
-### The live board
+<a id="the-live-board"></a>
 
-![The live board above the editor, with four running tasks and a queued one](assets/board.png)
+### The crew board
 
-The board counts the tasks of the current run by status. It lists the running, failed and queued ones, with their
-activity, number of tool calls and elapsed time. The activity says what a tool call does if TaskCrew recognizes it, such
-as "Run tests", and otherwise names the tool. In a small terminal the board uses fewer columns, and counts the tasks that
-do not fit. You can change what it lists in the [settings](#settings).
+![The crew board above the editor, with four running tasks and one queued](assets/board.png)
+
+The crew board counts tasks by status for the current run. By default, it lists running, failed and queued tasks with
+activity, tool call counts and elapsed time. Look for an action like "Run tests" or, if TaskCrew doesn't recognize the
+action, the tool name. On a small screen, the board drops columns and counts tasks that don't fit.
+
+Want to keep finished tasks in view? In [Settings](#settings), under **Live board**, set **Board mode** to **Full**.
 
 ### The task list
 
-![The task list with six tasks, their statuses, agents, activity, tool calls and times](assets/task-list.png)
+![The task list with six tasks, their statuses, crew members, activity, tool calls and times](assets/task-list.png)
 
-Enter `/taskcrew` to open the list, or the task itself if there is only one. The newest task comes first. Switch between
-the current run and the whole session, or filter by status.
+Enter `/taskcrew` to see tasks newest first. Press Tab to switch between the current run and the whole session, or F to
+filter by status. If there's only one task, `/taskcrew` opens it directly.
 
-### The inspector
+<a id="the-inspector"></a>
 
-![The inspector with the recent activity of a running task, the arguments and result of one tool call, and the latest message](assets/inspector.png)
+### The task inspector
 
-The inspector shows one task: its model, thinking level, token usage and cost, its latest tool calls, and what the agent
-said. Tasks keep running while you look. The list and the inspector are read-only, so they cannot steer, message or cancel
-a task. They never show the system instructions or private reasoning.
+![The task inspector showing a running task, the arguments and result of one tool call, and the latest message](assets/inspector.png)
+
+Curious about a command? Select its tool call and press Enter to see the arguments and result. The task inspector also
+shows the crew member's latest message, model, thinking level, token usage and cost. Press P to see the task instructions.
+
+The crew keeps working while you look. The list and task inspector are read-only: you can't steer, message or cancel a
+task from either view. Neither shows system instructions or private reasoning.
 
 ### Keyboard controls
 
-| Key             | In the task list                               | In the inspector                                             |
+| Key             | In the task list                               | In the task inspector                                        |
 | --------------- | ---------------------------------------------- | ------------------------------------------------------------ |
 | Up / Down       | Select a task                                  | Select a tool call                                           |
 | Enter           | Inspect the task                               | Show or hide the arguments and result of the tool call       |
@@ -120,14 +134,14 @@ The keys to select, confirm, scroll and go back are Pi's own and [can be changed
 
 ![The settings with the sections Live board, Execution and History](assets/settings.png)
 
-Enter `/taskcrew settings`, or press S in the task list. Up and Down select a setting. Enter goes on to the next choice,
-or opens a field for a number, in which Enter saves and Escape cancels. Each change is saved at once, and needs no reload:
+Enter `/taskcrew settings` or press S in the task list. Use Up and Down to select a setting. Press Enter to cycle through
+choices or edit a number. For numbers, Enter saves and Escape cancels. You don't need to reload.
 
-- **Live board** settings change the current board immediately.
-- **Max concurrency** applies immediately. Raising it starts waiting tasks in order. Lowering it stops none, but starts no
-  other until fewer are running.
+- **Live board**: **Board mode**, **Visible tasks** and **Show first** update the crew board immediately.
+- **Max concurrency**: raise it to start queued tasks in order. Lowering it never stops running tasks. New tasks wait
+  until the number running drops below the new limit.
 - **Max batch size** and **Save child sessions** apply to the next delegation.
-- **Retention** applies when Pi starts, which is when expired history is removed.
+- **Retention (days)** takes effect when Pi starts and removes expired history.
 
 The settings are in `taskcrew/settings.json` in the Pi agent directory, `~/.pi/agent/` by default. No tool call or
 project file overrides them. This file has all the defaults, and each entry is optional:
@@ -157,15 +171,17 @@ error and changes nothing until you have corrected it.
 
 ## History and privacy
 
-By default, TaskCrew saves no child sessions. The conversation keeps the instructions and final result of each task, and
-the detailed activity is gone when Pi exits.
+By default, **Save child sessions** is off. Your conversation keeps each task's instructions and final result, but you
+lose the detailed activity when Pi exits.
 
-With **Save child sessions** on, each new task saves a native Pi session in `taskcrew/history/` in the Pi agent directory.
-You can then inspect its tool calls and messages after a restart, on every branch of the conversation that has the task.
-Forks share the same files. Before you turn it on, note:
+Want to check a crew member's tool calls and messages after a restart? Turn on **Save child sessions** under **History**
+in `/taskcrew settings`. Each new task saves a native Pi session in `taskcrew/history/` in the Pi agent directory. You
+can inspect it on any branch of the conversation that includes the task. Forks share the same files.
+
+Before you turn it on:
 
 - **The files can hold private data**: the inputs and results of tools, including file contents and command output, and
-  reasoning that the inspector never shows. They are not encrypted.
+  reasoning that the task inspector never shows. They are not encrypted.
 - **They stay on this computer.** TaskCrew uploads nothing. Browsing history makes no model requests, and never adds
   anything to your conversation.
 - **Other users cannot open them.** TaskCrew closes its own directory to other ordinary users. Securing the Pi agent
@@ -193,17 +209,17 @@ delete `taskcrew/history/`.
 
 ## Troubleshooting
 
-**Agents**
+**Agent profiles**
 
-- **`Unknown agent`**: the file is not in `~/.pi/agent/agents/` or `.pi/agents/`, has no `.md` extension, or was
-  skipped. The error gives the reason for each file under `Skipped files`.
-- **`requires user approval`**: an agent of the project needs explicit trust or your approval; see
+- **`Unknown agent`**: check the profile's `name`, not just the filename. Look for a `.md` file in `~/.pi/agent/agents/`
+  or `.pi/agents/`. If TaskCrew skipped the file, look under `Skipped files` for the reason.
+- **`requires user approval`**: a project profile needs explicit trust or your approval. See
   [Trust and permissions](#trust-and-permissions).
-- **`unsupported tool`**: `tools` names something other than the built-in tools listed in [Define agents](#define-agents).
+- **`unsupported tool`**: check `tools` against the built-in tools in [Agent profiles](#define-agents).
 
 **Tasks**
 
-- **A size-limit error**: ask the agent for a shorter reply, or split the batch.
+- **A size-limit error**: ask the crew member for a shorter reply or split the batch.
 - **A task `failed` with a cleanup warning**: if it says that commands may still be running, stop them yourself.
 - **A task fails because its session cannot be written**: the history directory was removed or became read-only while it
   ran. Start the task again, or turn off **Save child sessions**.
@@ -227,7 +243,7 @@ delete `taskcrew/history/`.
 
 ## Reference
 
-- [Define agents](#define-agents), with [required extensions](#require-pi-extensions)
+- [Agent profiles](#define-agents), with [required extensions](#require-pi-extensions)
 - [Trust and permissions](#trust-and-permissions)
 - [Call the tool](#call-the-tool): input, results, limits and cancellation
 - [Results in the conversation](#results-in-the-conversation)
@@ -235,10 +251,12 @@ delete `taskcrew/history/`.
 - [Change the keys](#change-the-keys)
 - [Temporary files on Windows](#temporary-files-on-windows)
 
-## Define agents
+<a id="define-agents"></a>
 
-An agent is a Markdown file with YAML frontmatter. Put it in `~/.pi/agent/agents/` to use it in every project, or in
-`.pi/agents/` in a project. Only files ending in `.md` are read. For example, `.pi/agents/reviewer.md`:
+## Agent profiles
+
+An agent profile is a Markdown file with YAML frontmatter. Put it in `~/.pi/agent/agents/` for all your projects or in
+`.pi/agents/` for just one project. TaskCrew reads only `.md` files. Here's a project profile for `.pi/agents/reviewer.md`:
 
 ```markdown
 ---
@@ -253,33 +271,34 @@ You are a reviewer. Read the change with `git diff`. Report only real problems, 
 
 | Field           | Required | Meaning                                                                                                                 |
 | --------------- | -------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `name`          | yes      | The name that the parent session uses for the agent.                                                                    |
-| `description`   | yes      | What the agent is for.                                                                                                  |
+| `name`          | yes      | The name Pi uses to select this profile.                                                                                |
+| `description`   | yes      | What the crew member does.                                                                                              |
 | `model`         | no       | `provider/id`. Defaults to the parent session's model.                                                                  |
 | `thinkingLevel` | no       | `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. Defaults to the parent session's level. There is no alias. |
 | `tools`         | no       | Comma-separated string or list of built-in tools: `read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`, `powershell`.  |
 | `extensions`    | no       | [Required Pi extensions](#require-pi-extensions), as a YAML list of non-empty source strings.                           |
 
-- With no `tools` field the agent gets no tools. Wildcards, `+name`/`-name` selections and unknown names are rejected.
-- The text below the frontmatter is appended to the child's system prompt instead of Pi's project or global
-  `APPEND_SYSTEM.md`. Without a text, Pi looks for that file as usual.
-- A project agent with the same name as a global one replaces it. An invalid `extensions` declaration on a named
-  project agent does not fall back to the global agent.
-- A file that cannot be read or has invalid frontmatter is skipped. If a call names an agent that was not found, the
-  error lists the agents that were, then the skipped files with the reason.
-- TaskCrew does not read agents of other tools, such as Claude Code. To reuse one, copy the file and adapt its
+- Omit `tools` to give the crew member no tools. TaskCrew rejects wildcards, `+name`/`-name` selections and unknown names.
+- TaskCrew appends the text below the frontmatter to the child's system prompt instead of Pi's project or global
+  `APPEND_SYSTEM.md`. If you leave the body empty, Pi looks for that file as usual.
+- A project profile takes precedence over a global profile with the same name. An invalid `extensions` declaration in a
+  named project profile prevents fallback to the global profile.
+- TaskCrew skips unreadable files and invalid frontmatter. If a call names an unknown profile, the error lists available
+  profiles and explains why files were skipped.
+- TaskCrew doesn't read profiles from other tools such as Claude Code. To reuse one, copy the file and adapt its
   frontmatter to the fields above.
 
-Each child starts with a fresh conversation, the agent's instructions and its tools. Your other extensions, MCP, skills
-and prompt templates are not loaded. Pi's normal project instructions (`AGENTS.md`) still apply. The agent's instructions
-are never passed in arguments, environment variables or temporary files.
+Each crew member starts with a fresh conversation and the profile's instructions and tools. Pi's project instructions
+(`AGENTS.md`) still apply. Your other extensions, MCP, skills and prompt templates aren't loaded. TaskCrew never passes
+profile instructions in arguments, environment variables or temporary files.
 
-**This is not a sandbox**: an agent with `bash`, `powershell`, `edit` or `write` can change files.
+**This is not a sandbox.** A crew member with `bash`, `powershell`, `edit` or `write` can change files, even if the
+profile says not to.
 
 ### Require Pi extensions
 
-An agent can require extensions, for example a guard that blocks some tool calls. Put `extensions` in the agent file, not
-in the tool arguments:
+An agent profile can require extensions, such as a guard that blocks certain tool calls. Put `extensions` in the
+profile's frontmatter, not in the tool arguments:
 
 ```yaml
 extensions:
@@ -289,7 +308,7 @@ extensions:
   - git:github.com/example/pi-guard@v1
 ```
 
-Relative paths start at the agent file's directory. Pi resolves local files, directories and remote package sources
+Relative paths start at the profile's directory. Pi resolves local files, directories and remote package sources
 (such as npm and Git), installing and caching remote packages as it does for `pi --extension`. Only enabled extension
 entry points are forwarded, not the package's skills, prompt templates or themes. Pi's built-in extension sources
 are not accepted. Pin remote sources to versions or commits you have reviewed.
@@ -311,23 +330,22 @@ pi.events.emit("subagents:capabilities", {
 });
 ```
 
-The response is synchronous. If no extension responds, treat agent-file extensions as unsupported.
+The response is synchronous. If no extension responds, assume agent profiles can't require extensions.
 
 ## Trust and permissions
 
-Global agents are always available. A project agent runs only if Pi has an explicit trust decision recorded for the
-project, or you approve it in a prompt. Pi's implicit trust is not enough, and a non-interactive session refuses a
-project agent that has no explicit trust.
+Global profiles don't need approval. To use a project profile, Pi must have an explicit trust decision on record for the
+project or you must approve the profile when prompted. Implicit trust isn't enough. Non-interactive sessions refuse
+project profiles without explicit trust.
 
-The one-time approval lists absolute local paths and the declared remote sources. Review them before approving: packages
-may be downloaded and installed, and install scripts and extensions can execute code with your permissions. If any agent's
-required approval is refused or unavailable, no task in that batch resolves or installs its required extensions, and none
-launches.
+The one-time approval prompt lists absolute local paths and declared remote sources. Check them carefully: Pi may download
+and install packages, and install scripts and extensions can run code with your permissions. If you decline or can't give
+any required approval, no task in that batch resolves or installs its required extensions, and none starts.
 
 ## Call the tool
 
-You normally just ask for agents in your own words, and the model calls the `subagent` tool. This section is for prompts,
-skills and extensions that rely on the details. One task:
+In chat, just ask Pi to give your crew a task. The model calls TaskCrew's `subagent` tool. If you're writing a prompt,
+skill or extension, use the profile's `name` as `agent`. Here's a single task:
 
 ```json
 { "agent": "scout", "title": "Session checks", "task": "Find where sessions are validated.", "thinkingLevel": "low" }
@@ -344,10 +362,10 @@ A parallel batch, in which each task may set `model` and `thinkingLevel` on its 
 }
 ```
 
-`model` and `thinkingLevel` resolve independently: the task, then the agent definition, then the parent session. The
-optional `title` is only for the display, and the agent does not get it. Do not combine `agent`/`task` with `tasks`.
+`model` and `thinkingLevel` resolve independently: the task, then the agent profile, then the parent session. The crew
+member doesn't see the optional `title`. Put all instructions in `task`. Don't combine `agent`/`task` with `tasks`.
 
-**Results.** A single task returns the agent's final reply exactly as written. A batch returns a JSON array in input
+**Results.** A single task returns the crew member's final reply exactly as written. A batch returns a JSON array in input
 order, one object per task with `agent` and `status` (`completed`, `failed` or `cancelled`), plus `output` (the reply)
 or `error`. One failing task does not discard the others. An unknown agent name fails only its own task in a batch.
 
@@ -372,11 +390,13 @@ may cause no write error, and then no cleanup starts.
 
 ## Results in the conversation
 
-The conversation keeps a label for each call, with the agent and the title of each task, or its number if it has no
-title. Once all calls of a parent turn have finished, one group shows their results in the order the calls were made, with
-the outcome, usage and cost of each task and the start of its reply. Ctrl+O expands the labels to the original
-instructions and the group to the full replies. A resumed session shows the same groups, including the results that an
-interrupted turn had saved. This only concerns the display: replies to the model are neither held back nor changed.
+The single task above appears in chat as `Crew member scout — Session checks`. Each task in a parallel batch gets its
+own label, too. Without a title, you'll see the task number instead.
+
+Once all calls in a parent turn finish, TaskCrew groups the results in call order. Each task shows its outcome, usage,
+cost and the start of its reply. Press Ctrl+O to see the original instructions under each label and the full replies in
+the group. Resume a session and you'll see the same groups, including results saved before an interruption.
+Grouping only changes the display. It doesn't delay or change replies to the model.
 
 If another extension changes a result, the group shows only the changed one. For a batch that is the combined result,
 next to the status of each task, because it no longer tells reliably which reply belongs to which task.
@@ -388,9 +408,9 @@ record that is consistent in itself, nothing is left that could tell.
 
 Two limits come from Pi:
 
-- If a subagent call and a call to another tool have the same ID in one parent turn, the group starts with a warning. Pi's
+- If a `subagent` call and a call to another tool have the same ID in one parent turn, the group starts with a warning. Pi's
   own conversation rows, `/tree` labels and HTML exports can then miss a result, show it twice or for the wrong call, or
-  keep text that another extension replaced later. The group, the board and `/taskcrew` stay correct.
+  keep text that another extension replaced later. The group, the crew board and `/taskcrew` stay correct.
 - In Pi's regular mode, expanding a group, redrawing the groups because a new one takes over replies, resizing, changing
   the theme and Pi's own command suggestions on a very small screen can clear the terminal's scrollback. Running and
   inspecting tasks does not, with one exception: if the parent calls another tool after an untitled task in the same
@@ -401,7 +421,7 @@ Two limits come from Pi:
 
 A line such as `Task 2 of 120 · #7` has the task's position among the tasks in the view, from the newest one, and its
 number. The position can change. The number does not, and later tasks continue the numbering, also in a resumed session.
-The board adds it to tasks that have no title or would otherwise look alike.
+The crew board adds it to tasks that have no title or would otherwise look alike.
 
 - **Tasks.** TaskCrew keeps up to 100 tasks in memory, plus any others that are still queued or running, and drops the
   oldest finished ones first. A dropped task stays in `/taskcrew` only if its history was saved. The session part of the

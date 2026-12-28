@@ -382,7 +382,7 @@ export function renderCall(
   const requests: unknown[] = Array.isArray(args.tasks) ? args.tasks : [args];
   const lines = requests.slice(0, shown).flatMap((request, index) => {
     const { agent = "…", title, task = "…", model, thinkingLevel } = (request ?? {}) as Record<string, unknown>;
-    const label = `subagent ${agent}${titlePart(title) || numberPart(numbers[index])}`;
+    const label = `Crew member ${agent}${titlePart(title) || numberPart(numbers[index])}`;
     if (!expanded) return [label];
     const settings = [model, thinkingLevel && `thinking ${thinkingLevel}`].filter(Boolean).map((text) => ` · ${text}`);
     return [

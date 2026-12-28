@@ -756,7 +756,7 @@ export function createInspector({
     const task = selected === undefined ? undefined : tasks.get(selected);
     if (!task) {
       const { rows, footer } = chooseLayout(width, HINTS);
-      return { rows, footer, header: ["No subagent tasks yet."], body: [] };
+      return { rows, footer, header: ["No crew tasks yet."], body: [] };
     }
     refreshHistory(task);
     const { rows, footer, header, body, visible, top, bottom, level } = layoutTask(task, width);

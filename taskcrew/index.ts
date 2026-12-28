@@ -523,7 +523,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
     });
 
   pi.registerCommand("taskcrew", {
-    description: "Inspect the tasks of the subagent tool, read-only. With the argument settings, change the settings.",
+    description: "Inspect crew tasks (read-only) or configure TaskCrew with /taskcrew settings.",
     async handler(args, ctx) {
       if (ctx.mode !== "tui") return;
       if (args.trim() === "settings") return showView(ctx.ui, (host) => settingsIn(host, host.close));
@@ -534,7 +534,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
         ({ id }) => abandoned.has(id) || !boardTasks.some((view) => view.id === id),
       );
       if (restored.length === 0 && boardTasks.length === abandoned.size) {
-        ctx.ui.notify("No subagent tasks have run in this session.", "info");
+        ctx.ui.notify("No crew tasks to show in this session.", "info");
         return;
       }
       // After a resume, the inspector also has to follow the first task that starts while it is open.

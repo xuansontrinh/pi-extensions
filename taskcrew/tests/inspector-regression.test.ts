@@ -240,7 +240,7 @@ describe("tasks dropped from the session history", () => {
 
     inspector.remove("task-1");
 
-    expect(screen(80)[0]).toBe("No subagent tasks yet.");
+    expect(screen(80)[0]).toBe("No crew tasks yet.");
   });
 });
 

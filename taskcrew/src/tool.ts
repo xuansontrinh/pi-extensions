@@ -56,7 +56,7 @@ const taskProperties = {
 
 export const SUBAGENT_TOOL = {
   name: "subagent",
-  label: "Subagent",
+  label: "Crew member",
   description:
     "Delegate work to agents that each run in a separate Pi process with a fresh conversation. " +
     "Give either agent and task for one task, or tasks for a parallel batch. Preferably give each task a title. " +

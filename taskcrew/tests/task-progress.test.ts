@@ -1941,8 +1941,8 @@ it.each([
 
   const pi = await openPi(home, { sessionManager });
 
-  const parts = ["subagent scout", "Provider overloaded", answerTo("Review billing")];
-  expect(sequence(pi.history(), parts)).toEqual(["subagent scout", ...parts]);
+  const parts = ["Crew member scout", "Provider overloaded", answerTo("Review billing")];
+  expect(sequence(pi.history(), parts)).toEqual(["Crew member scout", ...parts]);
 });
 
 describe("tool activity of one task", () => {

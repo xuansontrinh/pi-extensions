@@ -18,7 +18,7 @@ describe("live progress", { timeout: 20_000 }, () => {
     await pi.report("Review auth", "find");
     const after = await pi.panes();
 
-    expect(before.conversation).toMatch(/subagent/i);
+    expect(before.conversation).toMatch(/Crew member/);
     expect(before.conversation).not.toMatch(/running|fetch/);
     expect(after.conversation.startsWith(before.conversation)).toBe(true);
     expect(rowsOf("Review auth", before.live)).toMatch(/(running|▶)[^]*fetch/);
