@@ -1,30 +1,13 @@
-import { KeybindingsManager, TUI_KEYBINDINGS, type KeybindingsConfig } from "@earendil-works/pi-tui";
+import type { KeybindingsConfig } from "@earendil-works/pi-tui";
 import { expect, it } from "vitest";
-import { createInspector } from "../src/inspector.js";
-import { ENTER } from "./support/activity.js";
-import { KEYS, NOW, plain, taskView } from "./support/inspection.js";
-import { namingTheme, styleOf } from "./support/layout.js";
+import { ENTER, openTaskList, type ListOptions } from "./support/activity.js";
+import { KEYS } from "./support/inspection.js";
+import { styleOf } from "./support/layout.js";
 
 const TAB = "\t";
 
-function openList({ width = 100, bindings = {} }: { width?: number; bindings?: KeybindingsConfig } = {}) {
-  const inspector = createInspector({
-    now: () => NOW,
-    height: 24,
-    onClose: () => undefined,
-    currentRun: () => ["2", "3"],
-    theme: namingTheme,
-    keybindings: new KeybindingsManager(TUI_KEYBINDINGS, bindings),
-  });
-  for (const id of ["1", "2", "3"]) {
-    inspector.update(taskView({ id, title: `Check part ${id}`, status: id === "1" ? "completed" : "running" }));
-  }
-  inspector.openList();
-  const written = (...keys: string[]) => {
-    keys.forEach((key) => inspector.handleInput(key));
-    return inspector.render(width).join("\n");
-  };
-  const press = (...keys: string[]) => plain([written(...keys)]);
+function openList(options: ListOptions = {}) {
+  const { written, press } = openTaskList(["2", "3"], { bindings: {}, ...options });
   return { written, press, marked: (...keys: string[]) => press(...keys).match(/\[[^\]]+\]/g) };
 }
 

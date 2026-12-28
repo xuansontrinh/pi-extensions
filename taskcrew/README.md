@@ -89,7 +89,8 @@ Want a reviewer with a different model, more tools or a guard? See [Agent profil
 
 The crew board counts tasks by status for the current run. By default, it lists running, failed and queued tasks with
 activity, tool call counts and elapsed time. Look for an action like "Run tests" or, if TaskCrew doesn't recognize the
-action, the tool name. On a small screen, the board drops columns and counts tasks that don't fit.
+action, the tool name. `▶` marks what runs now. Between tool calls, you see the one that finished last, with `✓` if it
+succeeded or `✗` if it failed. On a small screen, the board drops columns and counts tasks that don't fit.
 
 Want to keep finished tasks in view? In [Settings](#settings), under **Live board**, set **Board mode** to **Full**.
 
@@ -199,13 +200,14 @@ the task again.
 
 When Pi starts, TaskCrew removes the sessions of tasks that ended more than 14 days ago, or as long as you have set.
 Looking at a session does not extend this, and turning off saving does not turn off the removal. The task then shows
-"History expired", and keeps its instructions and final result.
+"History expired", and keeps its instructions and final result. An empty `.expired` file stays in the directory to tell
+this from a session that is missing for another reason.
 
 A session that was interrupted counts from its last activity. It is removed only once the processes that used it are
 certain to be gone, and is otherwise kept for a later start. Two kinds are never removed: those with only the parent
 process on record, for example because Pi was killed right after the start of the task, or the Windows launcher could not
 record the child, and those whose record is damaged. To remove such leftovers, or all history at once, close every Pi and
-delete `taskcrew/history/`.
+delete `taskcrew/history/`. Their tasks then show "History missing".
 
 ## Troubleshooting
 
@@ -227,10 +229,12 @@ delete `taskcrew/history/`.
 **Settings and history**
 
 - **`taskcrew/settings.json` errors**: correct the file by hand; see [Settings](#settings) for the values it accepts.
+- **`another Pi is saving the settings`**: try again. If no other Pi is, one was killed while it saved them: remove the
+  `.lock` file that the message names.
 - **A changed settings file has no effect**: run `/reload`. Only changes in the settings view apply at once.
-- **`tasks of this call run without saving their history`**: the message gives the reason, such as settings that other
-  users can change, or a link in place of `taskcrew/`. Correct it, then run `/reload`. The tasks themselves are not
-  affected.
+- **`one or more tasks of this call run without saving their history`**: the message gives the reason, such as settings
+  that other users can change, a link in place of `taskcrew/`, or a `taskcrew/` that cannot be opened. Correct it, then
+  run `/reload`. The tasks themselves are not affected.
 - **`could not check or remove the history`**: the record next to a session is damaged. TaskCrew keeps both; see
   [Retention](#retention).
 - **"History incomplete" or "History missing"**: some of the saved activity was cut off, or the file is gone. The final
@@ -426,13 +430,19 @@ The crew board adds it to tasks that have no title or would otherwise look alike
 - **Tasks.** TaskCrew keeps up to 100 tasks in memory, plus any others that are still queued or running, and drops the
   oldest finished ones first. A dropped task stays in `/taskcrew` only if its history was saved. The session part of the
   list has all tasks with saved history on the current branch of the conversation, however many there are.
-- **Tool calls.** For each task, TaskCrew keeps the latest 50 tool calls in memory, with up to 20,000 characters each of
-  the arguments and the result. The counts include older calls, and the inspector says how many are unavailable. A saved
-  history also has these older calls.
+- **Tool calls.** For each task, TaskCrew keeps the 50 tool calls that started last in memory, and any older ones that are
+  still running, with up to 20,000 characters each of the arguments and the result. The inspector shows the last four, and
+  H shows all that are available. An older call leaves the inspector when it finishes, unless the task's history is saved.
+  The counts always include every call, and the inspector says how many are unavailable.
+- **Commands.** TaskCrew recognizes common Bash and PowerShell commands from their text, without running anything. A Bash
+  command can also change the directory first and shorten its output, as in `cd app && npm test | tail -20`. If it does
+  something else too, as in `npm test && ./publish.sh`, or is unclear, you see only the tool name. Press Enter on the tool
+  call in the inspector to see the whole command.
 - **Nested calls.** Pi itself saves at most 256 calls that one tool call makes to other tools, without their full results.
-  The inspector marks a history that lacks some as incomplete.
-- **Times and levels.** Tool times are in whole seconds, and a saved history does not have them. The thinking level is the
-  one that the child Pi reports, and until then the requested one.
+  The inspector marks a history as incomplete if it lacks some, or if one has no arguments or had not finished.
+- **Times and levels.** Tool times are in whole seconds. For calls that TaskCrew did not time itself, such as those in a
+  saved history, they are what Pi measured, and blank if Pi saved none. The thinking level is the one that the child Pi
+  reports, and until then the requested one.
 
 Without an interactive terminal the tool works, and `/taskcrew` does nothing.
 

@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { renameSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { lstat, readFile, realpath, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { isRecord } from "./events.js";
 import { ownDirectory, secureDirectory, stageReplacement, verifySettings } from "./history.js";
 import { errorCode } from "./process-ownership.js";
@@ -19,19 +20,30 @@ export type SettingsChange = { [Key in keyof SubagentConfig]?: Partial<SubagentC
 
 export const settingsFile = (agentDir: string) => join(ownDirectory(agentDir), "settings.json");
 
+/** Something else takes the place of the file or its directory, or the directory cannot be opened. */
+class ObstructedSettings extends Error {}
+
+const unlessMissing = (error: unknown) => {
+  if (errorCode(error) !== "ENOENT") throw error;
+  return undefined;
+};
+
 async function hasSettings(filePath: string): Promise<boolean> {
+  const directory = dirname(filePath);
   try {
-    await lstat(filePath);
-    return true;
-  } catch (error) {
-    if (errorCode(error) === "ENOENT") return false;
-    throw error;
+    const stats = await stat(directory).catch(unlessMissing);
+    if (stats && !stats.isDirectory()) throw new Error(`${directory} is not a directory, so no settings apply`);
+    return (await lstat(filePath).catch(unlessMissing)) !== undefined;
+  } catch (cause) {
+    throw new ObstructedSettings((cause as Error).message, { cause });
   }
 }
 
 /** Reading a pipe or device might never end. */
-const isReadable = async (filePath: string) => (await stat(filePath)).isFile();
-const unreadable = (filePath: string) => `${filePath} is not a regular file, so none of its settings apply`;
+async function refuseSpecialFile(filePath: string): Promise<void> {
+  if ((await stat(filePath)).isFile()) return;
+  throw new ObstructedSettings(`${filePath} is not a regular file, so none of its settings apply`);
+}
 
 function parseSettings(filePath: string, text: string): Record<string, unknown> {
   let parsed: unknown;
@@ -79,19 +91,28 @@ function toConfig(filePath: string, settings: Record<string, unknown>, problem: 
   };
 }
 
-export async function loadConfig({ agentDir }: { agentDir: string }): Promise<SubagentConfig> {
+/** Rejects unless the settings can be shown and changed. */
+export async function readConfig({ agentDir }: { agentDir: string }): Promise<SubagentConfig> {
   const filePath = settingsFile(agentDir);
   if (!(await hasSettings(filePath))) return { ...DEFAULT_CONFIG };
   const problem = await verifySettings(filePath).then(
     () => undefined,
     (error: Error) => error.message,
   );
-  if (!(await isReadable(filePath))) {
+  await refuseSpecialFile(filePath);
+  return toConfig(filePath, parseSettings(filePath, await readFile(filePath, "utf8")), problem);
+}
+
+/** For running tasks, which do not need the settings if these are obstructed. */
+export async function loadConfig(options: { agentDir: string }): Promise<SubagentConfig> {
+  try {
+    return await readConfig(options);
+  } catch (error) {
+    if (!(error instanceof ObstructedSettings)) throw error;
     // The user may have turned history on. The problem prevents saving, and `enabled` makes each call warn about it.
-    const history = { ...DEFAULT_CONFIG.history, enabled: true, problem: unreadable(filePath) };
+    const history = { ...DEFAULT_CONFIG.history, enabled: true, problem: error.message };
     return { ...DEFAULT_CONFIG, history };
   }
-  return toConfig(filePath, parseSettings(filePath, await readFile(filePath, "utf8")), problem);
 }
 
 /** Another user could have written the settings, or could choose where they are saved. */
@@ -108,18 +129,52 @@ function applyChange(settings: Record<string, unknown>, change: SettingsChange):
 export interface SaveOptions {
   agentDir: string;
   change: SettingsChange;
-  /** What the settings had when they were loaded, because saving does not make them any more trustworthy. */
+  /**
+   * Why the session once could not trust the settings. It stays for the whole session, even once the file is closed to
+   * other users, because neither that nor saving proves who wrote what the file holds.
+   */
   problem?: string | undefined;
 }
 
+const textIn = (file: string) => {
+  try {
+    return readFileSync(file, "utf8");
+  } catch (error) {
+    return unlessMissing(error);
+  }
+};
+
+const LOCK_WAIT_MS = 1000;
+const LOCK_POLL_MS = 20;
+
+/**
+ * Creates the file that only one Pi at a time can have, and rejects if another one keeps it. A Pi that is killed can
+ * leave it behind. The user has to remove it then, because a Pi that did so could remove the new one of a third Pi.
+ */
+async function lockSettings(target: string): Promise<string> {
+  const lock = `${target}.lock`;
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      writeFileSync(lock, "", { flag: "wx", mode: 0o600 });
+      return lock;
+    } catch (error) {
+      if (errorCode(error) !== "EEXIST") throw error;
+    }
+    if (Date.now() >= deadline) throw new Error(`another Pi is saving the settings; if none is, remove ${lock}`);
+    await delay(LOCK_POLL_MS);
+  }
+}
+
 /** Applies the change to what the file holds by now, and leaves the file alone if any of that is invalid or untrusted. */
-export async function saveConfig({ agentDir, change, problem }: SaveOptions): Promise<SubagentConfig> {
+export async function saveConfig(options: SaveOptions): Promise<SubagentConfig> {
+  const { agentDir, change, problem } = options;
   const filePath = settingsFile(agentDir);
   const exists = await hasSettings(filePath);
   await (exists ? verifySettings(filePath) : secureDirectory(dirname(filePath))).catch((cause: Error) => {
     throw new UntrustedSettings(cause.message, { cause });
   });
-  if (exists && !(await isReadable(filePath))) throw new Error(unreadable(filePath));
+  if (exists) await refuseSpecialFile(filePath);
   const target = exists ? await realpath(filePath) : filePath;
   // Replacing the file would silently separate it from its other names.
   if (exists && (await stat(target)).nlink > 1) throw new Error(`${target} has more than one hard link`);
@@ -128,7 +183,8 @@ export async function saveConfig({ agentDir, change, problem }: SaveOptions): Pr
   const staged = `${target}.${randomUUID()}.tmp`;
   try {
     if (exists) await stageReplacement(target, staged);
-    const text = exists ? await readFile(target, "utf8") : "{}";
+    const before = textIn(target);
+    const text = before ?? "{}";
     const settings = parseSettings(filePath, text);
     toConfig(filePath, settings, problem);
     const config = toConfig(filePath, applyChange(settings, change), problem);
@@ -138,8 +194,16 @@ export async function saveConfig({ agentDir, change, problem }: SaveOptions): Pr
     );
     const content = `${JSON.stringify(applyChange(exact, change), null, 2)}\n`;
     writeFileSync(staged, content, { mode: 0o600, flush: true });
-    renameSync(staged, target);
-    return config;
+    const lock = await lockSettings(target);
+    let isUnchanged: boolean;
+    try {
+      isUnchanged = textIn(target) === before;
+      if (isUnchanged) renameSync(staged, target);
+    } finally {
+      rmSync(lock, { force: true });
+    }
+    // Another Pi or an editor can have saved the file meanwhile, and the change applies to that then.
+    return isUnchanged ? config : await saveConfig(options);
   } finally {
     await rm(staged, { force: true });
   }

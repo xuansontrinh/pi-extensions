@@ -16,7 +16,7 @@ it.each([
   ["rm -rf dist/*.js", "Delete files"],
   ["mv src/old.ts src/new.ts", "Move old.ts"],
   ["cp -t backup a.ts", "Copy files"],
-  ["git -C packages/app --no-pager diff --stat", "Git diff"],
+  ["git -C packages/app --no-pager diff --stat", "View Git diff"],
   ["npm --workspace app run lint:fix", "Run script lint:fix"],
   ["npx --yes vitest@4 run", "Run tests"],
   ["./gradlew clean :app:test --tests SessionTest", "Run tests"],
@@ -24,6 +24,16 @@ it.each([
   ["make -j8", "Run build"],
   ["make -C native deploy", "Run target deploy"],
   ["yarn", "Install dependencies"],
+  ["git diff | head -50", "View Git diff"],
+  ["cd taskcrew && npm test", "Run tests"],
+  ["cd taskcrew && git diff | head -50", "View Git diff"],
+  ["npm test | tail -n 20", "Run tests"],
+  ['rg -n "pattern" src | head', "Search files"],
+  ['rg -n "npm test | tee a.log" src', "Search files"],
+  ["grep -rn 'a && b; c' src | head -5", "Search files"],
+  ["sed -n '1,80p' src/config.ts", "Read config.ts"],
+  ["wc -l src/config.ts", "Count lines in config.ts"],
+  ['node -e "console.log(1 | 2)"', "Run Node.js"],
 ])("describes the Bash command %j as %j", (command, label) => {
   expect(bash(command)).toBe(label);
 });
@@ -40,6 +50,8 @@ it.each([
   ["a quote that is not closed", "cat 'a.ts"],
   ["no command", " "],
   ["a name that every object has", "constructor"],
+  ["an edit in place", "sed -i 's/a/b/' src/config.ts"],
+  ["a script that writes to another file", "sed -n '1,80w copy.ts' src/config.ts"],
 ])("does not describe a command with %s", (_what, command) => {
   expect(bash(command)).toBeUndefined();
 });
@@ -138,7 +150,7 @@ const commandsWithoutAction = Object.entries(WITHOUT_ACTION).flatMap(([tool, com
 it.each(commandsWithoutAction)("shows only the name of a %s call on both surfaces for %j", (tool, command) => {
   const view = taskView({ title: "Token expiry", ...progressOf(toolStart("a", tool, { command })) });
 
-  expect(taskBlocks(boardRows([view]))).toEqual([[expect.stringMatching(new RegExp(` scout +${tool} +1 call$`))]]);
+  expect(taskBlocks(boardRows([view]))).toEqual([[expect.stringMatching(new RegExp(` scout +▶ ${tool} +1 call$`))]]);
   expect(inspectTasks([view]).screen()).toMatch(new RegExp(`^› 1\\. ▸ ▶ ${tool} *$`, "m"));
 });
 
@@ -174,6 +186,17 @@ it("ignores the case of PowerShell names, but not of Bash names", () => {
   expect(bash("NPM test")).toBeUndefined();
 });
 
+it("describes a command when its call is observed, not again for each drawing", () => {
+  const command = "git diff | head -50";
+  const [observed] = progressOf(toolStart("a", "bash", { command })).tools;
+  expect(observed).toMatchObject({ label: "View Git diff", args: `command: ${command}` });
+  const { label: _label, ...unlabeled } = observed!;
+
+  const blocks = taskBlocks(boardRows([taskView({ tools: [unlabeled] })]));
+
+  expect(blocks).toEqual([[expect.stringMatching(/ ▶ bash +1 call$/)]]);
+});
+
 it("puts each argument on its own line, with texts as they are", () => {
   const args = { path: "a.ts", limit: 5, content: "one\ntwo" };
 
@@ -194,11 +217,11 @@ it("keeps only the start of very long arguments and results", () => {
 });
 
 it("keeps the number of each call when a finished one is dropped before one that still runs", () => {
-  const finished = Array.from({ length: 50 }, () => [toolStart("a", "read"), toolEnd("a", "read")]).flat();
+  const finished = Array.from({ length: 51 }, () => [toolStart("a", "read"), toolEnd("a", "read")]).flat();
 
   const { tools } = progressOf(toolStart("slow", "bash"), ...finished);
 
-  expect(tools).toHaveLength(50);
+  expect(tools).toHaveLength(51);
   expect(tools.slice(0, 2)).toEqual([
     { name: "bash", state: "running" },
     { name: "read", state: "done", number: 3 },

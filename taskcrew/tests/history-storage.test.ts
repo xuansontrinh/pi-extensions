@@ -9,6 +9,7 @@ import { loadConfig } from "../src/config.js";
 import { createHistoryStore } from "../src/history.js";
 import { textOf } from "./support/delegation.js";
 import {
+  becomeOtherUser,
   closeSettings,
   DAY_MS,
   exposedIn,
@@ -26,6 +27,7 @@ import {
 import { interactiveContext, loadFromPi, patient } from "./support/inspection.js";
 import { messageText } from "./support/local-pi.js";
 import { jsonl } from "./support/pi-events.js";
+import { settingsHome } from "./support/settings.js";
 import { makeTempDir, writeFileIn } from "./support/temp-dir.js";
 
 const slow = { timeout: 60_000 };
@@ -80,11 +82,7 @@ afterEach(() => {
 });
 
 describe("the history settings", () => {
-  async function load(settings: Record<string, unknown>) {
-    const agentDir = await makeTempDir();
-    await writeFileIn(agentDir, "taskcrew/settings.json", JSON.stringify(settings));
-    return loadConfig({ agentDir });
-  }
+  const load = async (settings: Record<string, unknown>) => loadConfig(await settingsHome(settings));
 
   it("default to no history when the file is absent", async () => {
     expect(await loadConfig({ agentDir: await makeTempDir() })).toMatchObject({
@@ -396,8 +394,7 @@ describe("createHistoryStore", () => {
   it.skipIf(process.platform === "win32")("warns and starts no session when another user owns it", async () => {
     const agentDir = await makeTempDir();
     await writtenSession(agentDir);
-    // Only root can give a directory away, so this user becomes another one instead.
-    vi.spyOn(process, "getuid").mockReturnValue(process.getuid!() + 1);
+    becomeOtherUser();
     const onWarning = vi.fn();
 
     expect(await createHistoryStore({ agentDir, onWarning }).startSession()).toBeUndefined();

@@ -2,6 +2,7 @@ import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { inspectTasks } from "./support/activity.js";
 import {
+  blockTask,
   gate,
   LARGE,
   openPi,
@@ -13,7 +14,7 @@ import {
   SMALL,
   type Pi,
 } from "./support/display.js";
-import { KEYS, scoutHome, taskView } from "./support/inspection.js";
+import { KEYS, patient, scoutHome, taskView } from "./support/inspection.js";
 import { liveAndResumed } from "./support/outcomes.js";
 
 vi.mock("../src/runner.js");
@@ -26,11 +27,7 @@ const docs = scout("Review docs");
 
 const labelsIn = (text: string) => sequence(text, ["scout", "nobody", "#\\d+", TITLE]);
 
-const blockAuth: ExtensionFactory = (pi) => {
-  pi.on("tool_call", ({ input }) =>
-    "task" in input && input.task === auth.task ? { block: true, reason: "Blocked by policy" } : undefined,
-  );
-};
+const blockAuth = blockTask(auth.task);
 
 async function finishAll(pi: Pi) {
   for (const { finished, options } of [...pi.runs]) if (!finished) await pi.finish(options.task);
@@ -84,16 +81,20 @@ describe("the number of a task", { timeout: 20_000 }, () => {
     policies: ExtensionFactory[],
   ) {
     const decision = gate();
+    const enterPolicy = vi.fn();
     const delayAuth: ExtensionFactory = (pi) => {
       pi.on("tool_call", async ({ input }) => {
-        if ("task" in input && input.task === auth.task) await decision.opened;
+        if (!("task" in input) || input.task !== auth.task) return;
+        enterPolicy();
+        await decision.opened;
       });
     };
     const pi = await openPi(await scoutHome(), { size: SMALL, extensions: [delayAuth, ...policies] });
     onTestFinished(decision.open);
     pi.hideSpinner();
     const delegated = pi.delegate(calls, started);
-    await pi.settle();
+    await vi.waitFor(() => expect(enterPolicy).toHaveBeenCalledOnce(), patient);
+    // The calls are on screen only after Pi's next frame.
     await pi.settle();
     async function decide() {
       decision.open();

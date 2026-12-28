@@ -2,12 +2,13 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runAgent, type RunOptions } from "../src/runner.js";
+import { reportedProgress, toolEnd, toolStart } from "./support/activity.js";
 import { expectInputPipesReleased, expectPipeFailure, startBreakablePipe } from "./support/instruction-pipes.js";
 import { malformedMessageRecords } from "./support/malformed-records.js";
 import { suiteTimeout } from "./support/ownership.js";
 import { agentEnd, assistantEnd, jsonl, settled, toolResult } from "./support/pi-events.js";
 import { expectGone } from "./support/processes.js";
-import { agent, cancelOnceReady, runOptions, runToEnd, type StandIn } from "./support/run-agent.js";
+import { agent, cancelOnceReady, runOptions, runToEnd, startUntilReady, type StandIn } from "./support/run-agent.js";
 import { standInPi, type Step } from "./support/stand-in-pi.js";
 import { makeTempDir, writeFileIn } from "./support/temp-dir.js";
 
@@ -272,6 +273,42 @@ describe("runAgent last record without a line end", () => {
 
     expect(await running).toMatchObject({ status: "cancelled", partialOutput: "Notes" });
     expect(levels.at(-1)).toBe("minimal");
+  });
+
+  it("ends the time of the tool call that it finishes", async () => {
+    const call = { toolCallId: "call_1", toolName: "bash" };
+    const start = { type: "tool_execution_start", ...call, args: {} };
+    const end = { type: "tool_execution_end", ...call, isError: false };
+    const onProgress = vi.fn<NonNullable<RunOptions["onProgress"]>>();
+
+    await runAgent(runOptions(await standInPi([{ stdout: jsonl(start, end).trimEnd() }]), { onProgress }));
+
+    expect(onProgress.mock.lastCall![0].tools).toEqual([
+      { name: "bash", state: "done", startedAt: expect.any(Number), endedAt: expect.any(Number) },
+    ]);
+  });
+
+  describe("after the last of 51 calls has finished first", () => {
+    const starts = Array.from({ length: 51 }, (_, index) => toolStart(`call_${index}`, "read"));
+    const records = [...starts, toolEnd("call_50", "read")];
+    const onlyFinished = { toolCount: 51, tools: [{ number: 51, state: "done" }] };
+
+    it("reports the calls that finished, and none as running, once the run is over", async () => {
+      expect(await reportedProgress(...records)).toMatchObject(onlyFinished);
+    });
+
+    it("reports all calls while the others run, and only the finished one once the run is cancelled", async () => {
+      const onProgress = vi.fn<NonNullable<RunOptions["onProgress"]>>();
+      const standIn = await standInPi([{ stdout: jsonl(...records) }, { ready: true }, { hang: true }]);
+      const { running, abort } = await startUntilReady(standIn, { onProgress });
+      await vi.waitFor(() => expect(onProgress.mock.lastCall?.[0].tools.at(-1)?.state).toBe("done"));
+      expect(onProgress.mock.lastCall![0].tools).toHaveLength(51);
+
+      abort();
+
+      expect(await running).toMatchObject({ status: "cancelled" });
+      expect(onProgress.mock.lastCall![0]).toMatchObject(onlyFinished);
+    });
   });
 
   it("reports no thinking level from a record that was cut, and fails", async () => {

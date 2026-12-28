@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { closeSync, constants, openSync, writeFileSync } from "node:fs";
 import { chmod, lstat, mkdir, realpath, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { powershellPath, TOOL_TIMEOUT } from "./process-ownership.js";
 
 /** The directory in Pi's agent directory that only this extension uses. */
@@ -34,8 +34,8 @@ export interface HistorySession {
 }
 
 export interface HistoryStore {
-  /** Gives nothing, after a warning, if the session could not be saved. */
-  startSession(): Promise<HistorySession | undefined>;
+  /** Gives nothing if the signal was aborted or, after a warning, if the session could not be saved. */
+  startSession(signal?: AbortSignal): Promise<HistorySession | undefined>;
 }
 
 export interface HistoryStoreOptions {
@@ -87,11 +87,17 @@ $replacement.SetAccessControl($access)`;
 
 const run = promisify(execFile);
 
-async function runPowershell(script: string, path: string, failure: string, replacement?: string): Promise<void> {
+async function runPowershell(
+  script: string,
+  path: string,
+  failure: string,
+  { replacement, signal }: { replacement?: string; signal?: AbortSignal | undefined } = {},
+): Promise<void> {
   try {
     await run(powershellPath(), ["-NoProfile", "-NonInteractive", "-Command", script], {
       env: { ...process.env, [PATH_VARIABLE]: path, [REPLACEMENT_VARIABLE]: replacement },
       windowsHide: true,
+      signal,
       ...TOOL_TIMEOUT,
     });
   } catch (cause) {
@@ -100,30 +106,42 @@ async function runPowershell(script: string, path: string, failure: string, repl
   }
 }
 
-async function closeToOthers(directory: string): Promise<void> {
+async function closeToOthers(directory: string, signal: AbortSignal | undefined): Promise<void> {
   if (process.platform !== "win32") {
     // An access control list lets others in whatever the mode says, and new files inherit it.
-    if (process.platform === "darwin") await run("/bin/chmod", ["-N", directory], TOOL_TIMEOUT);
+    if (process.platform === "darwin") await run("/bin/chmod", ["-N", directory], { signal, ...TOOL_TIMEOUT });
     await chmod(directory, 0o700);
     // Some file systems ignore a change of mode without an error.
     if (((await lstat(directory)).mode & 0o077) !== 0) throw new Error(`${directory} stays open to other users`);
     return;
   }
-  await runPowershell(RESTRICT_ACCESS, directory, `Windows did not close ${directory} to other users`);
+  await runPowershell(RESTRICT_ACCESS, directory, `Windows did not close ${directory} to other users`, { signal });
 }
 
 function refuseOtherOwner(path: string, uid: number) {
   if (process.getuid && uid !== process.getuid()) throw new Error(`another user owns ${path}`);
 }
 
+interface SecureOptions<Identity> {
+  /** What an earlier call returned. Rejects without a change to the access if something else has taken its place. */
+  known?: Identity | undefined;
+  signal?: AbortSignal | undefined;
+}
+
 /** Returns what tells the directory from one that replaces it. */
-export async function secureDirectory(directory: string): Promise<string> {
+export async function secureDirectory(
+  directory: string,
+  { known, signal }: SecureOptions<string> = {},
+): Promise<string> {
+  signal?.throwIfAborted();
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const stats = await lstat(directory, { bigint: true });
   if (!stats.isDirectory()) throw new Error(`a link takes the place of ${directory}`);
+  const identity = `${stats.dev}:${stats.ino}`;
+  if (known !== undefined && identity !== known) throw new Error(`${directory} was replaced`);
   refuseOtherOwner(directory, Number(stats.uid));
-  await closeToOthers(directory);
-  return `${stats.dev}:${stats.ino}`;
+  await closeToOthers(directory, signal);
+  return identity;
 }
 
 async function refuseSharedFile(file: string): Promise<void> {
@@ -172,11 +190,16 @@ export async function verifySettings(file: string): Promise<void> {
 /** Creates the file that is to replace another one in the same directory, with the same access rights. */
 export async function stageReplacement(file: string, replacement: string): Promise<void> {
   const failure = `the access rights of ${file} cannot be kept`;
-  if (process.platform === "win32") return runPowershell(CREATE_REPLACEMENT, file, failure, replacement);
+  if (process.platform === "win32") return runPowershell(CREATE_REPLACEMENT, file, failure, { replacement });
   // Unlike Node, it also copies the group and an access control list.
   await run(process.platform === "darwin" ? "/bin/cp" : "cp", ["-p", file, replacement], TOOL_TIMEOUT);
   // It does not fail if the user may not give the copy the same group.
   if ((await stat(replacement)).gid !== (await stat(file)).gid) throw new Error(failure);
+}
+
+interface Storage {
+  own: string;
+  history: string;
 }
 
 /**
@@ -184,9 +207,12 @@ export async function stageReplacement(file: string, replacement: string): Promi
  * hold while a task runs. So the outer one is closed before the inner one is looked at. Pi's agent directory above them
  * is the user's to secure. Returns what tells the two from directories that replace them.
  */
-export async function secureStorage(agentDir: string): Promise<string> {
-  const own = await secureDirectory(ownDirectory(agentDir));
-  return `${own},${await secureDirectory(historyDirectory(agentDir))}`;
+export async function secureStorage(
+  agentDir: string,
+  { known, signal }: SecureOptions<Storage> = {},
+): Promise<Storage> {
+  const own = await secureDirectory(ownDirectory(agentDir), { known: known?.own, signal });
+  return { own, history: await secureDirectory(historyDirectory(agentDir), { known: known?.history, signal }) };
 }
 
 /**
@@ -195,11 +221,11 @@ export async function secureStorage(agentDir: string): Promise<string> {
  */
 export function createHistoryStore({ agentDir, problem, onWarning }: HistoryStoreOptions): HistoryStore {
   const warn = (effect: string, error: unknown) => onWarning(`TaskCrew: ${effect}: ${(error as Error).message}`);
-  let firstStorage: string | undefined;
+  let firstStorage: Storage | undefined;
   let hasWarned = false;
 
   return {
-    async startSession() {
+    async startSession(signal) {
       const path = join(historyDirectory(agentDir), randomUUID());
       const record = path + RECORD_SUFFIX;
       function note(content: RecordNote, flags: string | number) {
@@ -221,12 +247,15 @@ export function createHistoryStore({ agentDir, problem, onWarning }: HistoryStor
 
       try {
         if (problem) throw new Error(problem);
-        const storage = await secureStorage(agentDir);
+        const storage = await secureStorage(agentDir, { known: firstStorage, signal });
         firstStorage ??= storage;
-        if (storage !== firstStorage) throw new Error(`${historyDirectory(agentDir)} was replaced`);
+        // Sessions that start at once secure the storage before any of them has told which one it is.
+        if (!isDeepStrictEqual(storage, firstStorage)) throw new Error(`${historyDirectory(agentDir)} was replaced`);
+        signal?.throwIfAborted();
         note({ pid: process.pid }, "wx");
       } catch (error) {
-        if (!hasWarned) warn("tasks of this call run without saving their history", error);
+        if (signal?.aborted) return undefined;
+        if (!hasWarned) warn("one or more tasks of this call run without saving their history", error);
         hasWarned = true;
         return undefined;
       }

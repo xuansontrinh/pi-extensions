@@ -1,18 +1,30 @@
 import { describe, expect, it, vi } from "vitest";
+import { createExecutionState } from "../src/execution-state.js";
 import type { TaskStatus } from "../src/renderer.js";
 import {
   ENTER,
   inspectTasks,
   progressOf,
+  progressWhileRunning,
   reportedProgress,
+  taskSurfaces,
   TO_FIRST_TASK,
   toolEnd,
   toolStart,
 } from "./support/activity.js";
-import { textOf } from "./support/delegation.js";
+import { completed, textOf } from "./support/delegation.js";
 import { openPiRunning, scout, type Pi } from "./support/display.js";
-import { finalReviewReplies, KEYS, patient, runningReviews, SECRET_THOUGHT, taskView } from "./support/inspection.js";
-import { updatesReporting } from "./support/parse-events.js";
+import {
+  finalReviewReplies,
+  KEYS,
+  NOW,
+  patient,
+  runningReviews,
+  SECRET_THOUGHT,
+  taskView,
+} from "./support/inspection.js";
+import { taskBlocks } from "./support/layout.js";
+import { parse, updatesReporting } from "./support/parse-events.js";
 import { assistantEnd } from "./support/pi-events.js";
 
 vi.mock("../src/runner.js");
@@ -27,6 +39,12 @@ const call = (number: number, id = `call-${number}`) => [
   toolEnd(id, "read", `result-${number}`),
 ];
 const calls = (count: number, id?: string) => Array.from({ length: count }, (_, index) => call(index + 1, id)).flat();
+/** All calls start before the first one ends. The last ones finish in reverse, and the first `running` go on. */
+function finishedInReverse(count: number, running: number) {
+  const all = Array.from({ length: count }, (_, index) => call(index + 1));
+  const ends = all.slice(running).map(([, end]) => end);
+  return [...all.map(([start]) => start), ...ends.toReversed()];
+}
 const viewOf = (records: unknown[], id = "1") => taskView({ id, task: "Original wording", ...progressOf(...records) });
 const inspectCalls = (count: number) => inspectTasks([viewOf(calls(count))]);
 
@@ -147,6 +165,92 @@ describe("the actions of a task", () => {
     expect(resultsIn(expanded)).toHaveLength(1);
     for (const screen of [expanded, press("p")]) expect(screen).not.toMatch(/PRIVATE-THOUGHT|SYSTEM-RULES/);
   });
+});
+
+describe("the actions of a task that runs many at once", () => {
+  it.each([
+    { running: 100, older: 50, unavailable: 0 },
+    { running: 51, older: 50, unavailable: 0 },
+    { running: 50, older: 50, unavailable: 0 },
+    { running: 49, older: 49, unavailable: 1 },
+    { running: 1, older: 1, unavailable: 49 },
+    { running: 0, older: 0, unavailable: 50 },
+  ])("are the latest 50 of 100 and $older older ones while $running run", ({ running, older, unavailable }) => {
+    const { screen, press } = inspectTasks([viewOf(finishedInReverse(100, running))], { height: 200 });
+    const all = Array.from({ length: 100 }, (_, index) => `step-${index + 1}`);
+    const unavailableIn = (shown: string) => Number(shown.match(/(\d+) unavailable/)?.[1] ?? 0);
+
+    const recent = screen();
+    expect(recent.match(/step-\d+/g)).toEqual(all.slice(-4));
+    expect(recent).toContain("4 of 100");
+    expect(recent).toContain(`${46 + older} earlier`);
+    expect(unavailableIn(recent)).toBe(unavailable);
+
+    const log = press("h");
+    expect(log.match(/step-\d+/g)).toEqual([...all.slice(0, older), ...all.slice(50)]);
+    expect(log).toContain(`${50 + older} of 100`);
+    expect(unavailableIn(log)).toBe(unavailable);
+  });
+
+  it("keep their selection, open details, scroll position and times as older ones finish", () => {
+    const records = finishedInReverse(100, 0);
+    const state = createExecutionState();
+    const output = rows("note", 100).join("\n");
+    const view = () => taskView({ tools: state.tools(), toolCount: state.toolCount(), output });
+    state.apply(parse(...records.slice(0, 100)), NOW - 60_000);
+    state.apply(parse(...records.slice(100, 150)), NOW - 30_000);
+    const { inspector, screen, press } = inspectTasks([view()], { height: 30 });
+    // The heading counts the calls that are available, which become fewer.
+    const shown = () => screen().replace(/^RECENT ACTIVITY.*$/m, "");
+    press(...toLastAction, KEYS.up, KEYS.up, ENTER, KEYS.pageUp);
+    const before = shown();
+    expect(before).toMatch(/^› +98\. ▾ ✓ Read step-98\.ts +30s *\n[^]*result-98/m);
+    expect(before).not.toContain("note-100");
+
+    for (const end of records.slice(150)) {
+      state.apply(parse(end), NOW - 10_000);
+      inspector.update(view());
+      expect(shown()).toBe(before);
+    }
+  });
+
+  it("are all counted once, with the older running ones on the board, also after a cancellation", async () => {
+    const pi = await openPiRunning([scout("Review auth")]);
+    pi.runs[0]!.options.onProgress!(progressOf(...finishedInReverse(51, 2)));
+    await pi.settle();
+    expect((await pi.panes()).live).toMatch(/ ▶ Read step-1\.ts, .* 51 calls /);
+
+    const running = await openCommand(pi);
+    expect(running).toMatch(/4 of 51 .*\b47 earlier\b/);
+    expect(running).not.toContain("unavailable");
+
+    await pi.finish("Review auth", { status: "cancelled", usage: completed("").usage });
+    await pi.settle();
+    expect(pi.screen()).toMatch(/4 of 51 .*\b2 unavailable\b.*\b45 earlier\b/);
+    expect(pi.screen()).toContain("✓ Read step-51.ts");
+  }, 20_000);
+});
+
+describe.each(Object.entries(taskSurfaces))("the activity between calls on the %s", (_surface, show) => {
+  const sharingId = [1, 2].map((number) => call(number, "shared"));
+  const atOnce = [...sharingId.map(([start]) => start), ...sharingId.map(([, end]) => end)];
+
+  it.each([
+    ["even if it started first", finishedInReverse(3, 0), /✓ Read step-1\.ts +3 calls$/],
+    ["even if the inspector no longer has it", finishedInReverse(100, 0), /✓ Read step-1\.ts +100 calls$/],
+    ["without its file if its ID leaves open which one it is", atOnce, /✓ read +2 calls$/],
+  ])("is the action that ended last, %s", async (_even, records, activity) => {
+    const view = taskView({ id: "1", title: "Token expiry", ...(await progressWhileRunning(...records)) });
+
+    expect(taskBlocks(show([view], { width: 120 }))).toEqual([[expect.stringMatching(activity)]]);
+  });
+});
+
+it("the inspector still shows the newest of 100 actions in their order after the first one has ended last", async () => {
+  const { screen } = inspectTasks([taskView(await progressWhileRunning(...finishedInReverse(100, 0)))]);
+
+  expect(screen().match(/step-\d+/g)).toEqual(["step-97", "step-98", "step-99", "step-100"]);
+  for (const text of ["4 of 100", "50 unavailable", "46 earlier"]) expect(screen()).toContain(text);
 });
 
 describe("moving through the tasks", () => {

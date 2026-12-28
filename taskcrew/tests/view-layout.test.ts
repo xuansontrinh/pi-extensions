@@ -1,20 +1,49 @@
 import { describe, expect, it } from "vitest";
 import { createInspector } from "../src/inspector.js";
 import type { TaskView } from "../src/renderer.js";
-import { ENTER, inspectTasks } from "./support/activity.js";
+import {
+  ENTER,
+  inspectTasks,
+  progressOf,
+  progressWhileRunning,
+  taskSurfaces,
+  toolEnd,
+  toolStart,
+} from "./support/activity.js";
 import { KEYS, NOW, plain, taskView } from "./support/inspection.js";
 import { boardRows, headerOf, taskBlocks } from "./support/layout.js";
 
 const TAB = "\t";
 const three = ["1", "2", "3"].map((id) => taskView({ id, title: `Check part ${id}`, startedAt: NOW - 5000 }));
 
-describe("the activity of a task without a running tool", () => {
-  it.each<[string, Partial<TaskView>]>([
-    ["Waiting for a slot", { status: "queued" }],
-    ["Finished", { status: "completed" }],
-    ["Model overloaded", { status: "failed", error: "Model\noverloaded" }],
-  ])("is %j", (activity, view) => {
-    expect(taskBlocks(boardRows([taskView(view)], { mode: "full" }))[0]![0]).toContain(activity);
+const grepped = (isError = false) => [toolStart("a", "grep"), toolEnd("a", "grep", "", isError)];
+
+describe.each(Object.entries(taskSurfaces))("the activity of a task on the %s", (_surface, show) => {
+  const MARKED = /[▶✓✗] \w+/g;
+
+  it.each<[activity: string, when: string, status: string, view: Partial<TaskView>, records: unknown[]]>([
+    ["Waiting for a slot", "it is queued", "○ Queued", { status: "queued" }, []],
+    ["Waiting for first activity", "it has only written text", "▶ Running", { output: "Let me look." }, []],
+    ["▶ grep", "a tool runs", "▶ Running", {}, [toolStart("a", "grep")]],
+    ["✓ grep", "its last tool has succeeded", "▶ Running", {}, grepped()],
+    ["✗ grep", "its last tool has failed", "▶ Running", {}, grepped(true)],
+    ["▶ find", "another tool has started since", "▶ Running", {}, [...grepped(), toolStart("b", "find")]],
+    ["Finished", "it has completed", "✓ Completed", { status: "completed" }, grepped()],
+    ["Model overloaded", "it has failed", "✗ Failed", { status: "failed", error: "Model\noverloaded" }, grepped()],
+  ])("is %j once %s, apart from its status, in wide and narrow terminals", async (...testCase) => {
+    const [activity, , status, overrides, records] = testCase;
+    const progress = await progressWhileRunning(...records);
+    const view = taskView({ id: "1", title: "Token expiry", ...progress, ...overrides });
+
+    for (const width of [120, 60, 40]) {
+      const blocks = taskBlocks(show([view], { width }));
+      expect(blocks).toHaveLength(1);
+      const shown = blocks[0]!.join("\n");
+      for (const text of [status, "Token expiry"]) expect(shown).toContain(text);
+      const besidesStatus = shown.replace(status, "");
+      expect(besidesStatus).toContain(activity);
+      expect(besidesStatus.match(MARKED)).toEqual(activity.match(MARKED));
+    }
   });
 });
 
@@ -38,8 +67,8 @@ describe("the board with little room", () => {
   });
 
   it.each<[what: string, width: number, view: Partial<TaskView>, row: RegExp]>([
-    ["leaves out the calls next to a long title", 60, { title: "Review the session handling" }, /… Run tests +5s$/],
-    ["does not cut the number of an untitled task", 60, {}, /^▶ Running +scout #1 Run tests +6 calls +5s$/],
+    ["leaves out the calls next to a long title", 60, { title: "Review the session handling" }, /… ▶ Run tests +5s$/],
+    ["does not cut the number of an untitled task", 60, {}, /^▶ Running +scout #1 ▶ Run tests +6 calls +5s$/],
     ["has the calls without the activity if only they fit", 36, { title: "Docs" }, /^▶ Running +Docs +6 calls +5s$/],
   ])("%s", (_what, width, view, row) => {
     const tools = [{ name: "bash", state: "running" as const, label: "Run tests" }];
@@ -60,13 +89,13 @@ describe("the calls in the only row of each task", () => {
   it("stay on the board next to a short activity as long as everything fits", () => {
     const views = pair("Review", { tools: searching });
 
-    expect(boardAt(40, views)).toEqual([
-      "▶ Running    Docs   grep 6 calls     17s",
-      "▶ Running    Review grep 6 calls     17s",
+    expect(boardAt(42, views)).toEqual([
+      "▶ Running    Docs   ▶ grep 6 calls     17s",
+      "▶ Running    Review ▶ grep 6 calls     17s",
     ]);
-    expect(boardAt(39, views)).toEqual([
-      "▶ Running    Docs   grep            17s",
-      "▶ Running    Review grep            17s",
+    expect(boardAt(41, views)).toEqual([
+      "▶ Running    Docs   ▶ grep            17s",
+      "▶ Running    Review ▶ grep            17s",
     ]);
   });
 
@@ -75,17 +104,23 @@ describe("the calls in the only row of each task", () => {
     const rows = inspectTasks(views, { width: 60, height: 8 }).press("l").split("\n");
 
     expect(taskBlocks(rows).flat()).toEqual([
-      expect.stringMatching(/#2 +▶ Running +Docs +grep +12 calls +17s$/),
-      expect.stringMatching(/#1 +▶ Running +Review settings grep +12 calls +17s$/),
+      expect.stringMatching(/#2 +▶ Running +Docs +▶ grep +12 calls +17s$/),
+      expect.stringMatching(/#1 +▶ Running +Review settings ▶ grep +12 calls +17s$/),
     ]);
   });
 
-  it("need no room for an activity between tools, and leave the time at the end of the row", () => {
+  it("stay where they are when the tool ends, like the rest of the row", async () => {
+    const running = pair("Review auth", progressOf(toolStart("a", "grep")));
+    const ended = pair("Review auth", await progressWhileRunning(...grepped()));
+
     for (let width = 37; width < 60; width++) {
-      for (const row of boardAt(width, pair("Review auth", {}))) {
-        expect(row).toHaveLength(width);
-        expect(row).toMatch(width < 40 ? /(?:Docs|Rev.*) +17s$/ : /(?:Docs|Review a.*) +6 calls +17s$/);
-      }
+      const rows = boardAt(width, running);
+      const [review, activity] = width < 39 ? ["Rev.*", "▶ g\\S*"] : ["Review auth", "▶ grep"];
+      const calls = width < 46 ? "" : " +1 call";
+      const rowOf = (title: string) => new RegExp(`^▶ Running +${title} +${activity}${calls} +17s$`);
+      expect(rows).toEqual([expect.stringMatching(rowOf("Docs")), expect.stringMatching(rowOf(review))]);
+      for (const row of rows) expect(row).toHaveLength(width);
+      expect(boardAt(width, ended)).toEqual(rows.map((row) => row.replace("▶ g", "✓ g")));
     }
   });
 });
@@ -97,12 +132,58 @@ describe("the inspector of a task", () => {
     const { screen } = inspectTasks([taskView({ tools, toolCount: 128 })], { width: 40 });
 
     expect(screen()).toMatch(/^RECENT ACTIVITY 4 of 128 ─+\n78 unavailable · H 46 earlier ▾ *$/m);
+    const tiny = inspectTasks([taskView({ tools, toolCount: 128 })], { width: 20 });
+    expect(tiny.screen()).toMatch(/^RECENT ACTIVITY\n4 of 128\n78 unavailable · H\n46 earlier ▾ *$/m);
+  });
+
+  it("names all keys in a short view if they fit on its only line for them, those of a narrow view first", () => {
+    const lastRowAt = (width: number, ...keys: string[]) =>
+      inspectTasks(three, { width, height: 8 })
+        .press(...keys)
+        .split("\n")
+        .at(-1);
+    const few = "↑↓ Select · Enter Details · Esc Back";
+    const all = `${few} · ←/→ Switch task · H History · P Instructions · PgUp/PgDn Scroll · L List`;
+
+    expect(lastRowAt(all.length)).toBe(all);
+    expect(lastRowAt(all.length - 1)).toBe(few);
+    expect(lastRowAt(100, "l")).toBe(
+      "↑↓ Select · Enter Inspect · Esc Back · Tab Run/Session · F Filter · PgUp/PgDn Scroll",
+    );
+  });
+
+  it.each([1, 2, 3])("takes every key with only %i rows, and shows the selected call once it has more", (rows) => {
+    const tools = Array.from({ length: 8 }, (_, index) => ({
+      name: "read",
+      label: `Read part-${index + 1}.ts`,
+      state: "done" as const,
+    }));
+    let height = rows;
+    const inspector = createInspector({ now: () => NOW, height: () => height, onClose: () => {} });
+    inspector.update(taskView({ tools, output: "one\ntwo" }));
+    const press = (...keys: string[]) => {
+      keys.forEach((key) => inspector.handleInput(key));
+      return plain(inspector.render(80));
+    };
+
+    for (const key of [KEYS.up, "h", KEYS.up, KEYS.pageUp, KEYS.pageDown, ENTER, KEYS.up, ENTER, KEYS.down, "p", "p"]) {
+      expect(press(key).split("\n")).toHaveLength(rows);
+    }
+    height = 24;
+
+    expect(press()).toMatch(/^› 6\. .*part-6/m);
   });
 
   it("says in the details of a running action that it has no result yet", () => {
     const tools = [{ name: "bash", args: "command: npm test", state: "running" as const }];
 
     expect(inspectTasks([taskView({ tools })]).press(ENTER)).toContain("Still running. No result yet.");
+  });
+
+  it.each(["done", "failed", "unfinished"] as const)("shows no time for a %s action without a known end", (state) => {
+    const tools = [{ name: "deploy", state, startedAt: NOW - 4000 }];
+
+    expect(inspectTasks([taskView({ tools })]).screen()).toMatch(/^› 1\. ▸ . deploy *$/m);
   });
 
   it("says where Escape leads if there is room", () => {

@@ -26,6 +26,14 @@ export const runOptions = (
   ...overrides,
 });
 
+/** A session that a history store can give. Nothing creates its files. */
+export const fakeHistorySession = () => ({
+  file: "unused.jsonl",
+  record: "unused.record",
+  usedBy: vi.fn(),
+  complete: vi.fn(async () => {}),
+});
+
 export async function runToEnd(steps: Step[]) {
   return runAgent(runOptions(await standInPi(steps)));
 }

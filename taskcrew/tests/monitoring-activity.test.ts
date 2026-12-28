@@ -5,7 +5,7 @@ import { NOW, plain, taskView } from "./support/inspection.js";
 
 const surfaces = {
   board: (...records: unknown[]) =>
-    plain(renderLive([taskView(progressOf(...records))], { now: NOW, rows: 10, width: 100 })),
+    plain(renderLive([taskView(progressOf(...records))], { now: NOW, rows: 10, width: 120 })),
   /** Without the rows that are there anyway, because the key hints can hold the same words as an action. */
   inspector(...records: unknown[]) {
     const rowsWith = (view: TaskView) => inspectTasks([view]).screen().split("\n");
@@ -27,6 +27,9 @@ const ACTIONS = {
   search: /\bsearch/i,
   location: /\b(?:directory|folder|location)\b/i,
   file: /\bsession\.ts\b/,
+  diff: /\bView Git diff\b/,
+  lines: /\bCount lines in session\.ts\b/,
+  node: /\bRun Node\.js/,
 };
 
 const recognized: [tool: string, action: keyof typeof ACTIONS, commands: string[]][] = [
@@ -48,6 +51,8 @@ const recognized: [tool: string, action: keyof typeof ACTIONS, commands: string[
       "vendor/bin/phpunit checks",
       "swift test --parallel",
       "ctest --output-on-failure",
+      "cd /work/app && npm test -- --token=hunter2",
+      "npm test -- --token=hunter2 | tail -n 20",
     ],
   ],
   [
@@ -77,9 +82,12 @@ const recognized: [tool: string, action: keyof typeof ACTIONS, commands: string[
     ],
   ],
   ["bash", "list", ["ls -la src"]],
-  ["bash", "search", ["grep -rn hunter2 src"]],
+  ["bash", "search", ["grep -rn hunter2 src", 'rg -n "hunter2 | sh" src | head']],
   ["bash", "location", ["pwd"]],
-  ["bash", "file", ["cat /work/src/session.ts"]],
+  ["bash", "file", ["cat /work/src/session.ts", "sed -n '1,80p' /work/src/session.ts"]],
+  ["bash", "diff", ["git diff --stat | head -50"]],
+  ["bash", "lines", ["wc -l /work/src/session.ts"]],
+  ["bash", "node", ['node -e "console.log(hunter2)"']],
   ["powershell", "tests", ["npm.cmd test -- --token=hunter2", "C:\\tools\\dotnet.exe test App.sln"]],
   ["powershell", "build", ["dotnet.exe build App.sln"]],
   ["powershell", "list", ["Get-ChildItem src", "get-childitem -Recurse src"]],
@@ -148,11 +156,19 @@ describe.each(Object.entries(surfaces))("the activity on the %s", (_surface, sho
     ["bash", { command: "npm test\n./publish.sh production" }],
     ["bash", { command: "npm test | tee production.log" }],
     ["bash", { command: "npm test $(./publish.sh production)" }],
+    ["bash", { command: "npm test || ./publish.sh production" }],
+    ["bash", { command: "cd app && npm test && ./publish.sh production" }],
+    ["bash", { command: 'cd "$(./publish.sh production)" && npm test' }],
+    ["bash", { command: "npm test | sh" }],
+    ["bash", { command: "npm test | (" }],
+    ["bash", { command: "git diff | head -50 > production.diff" }],
+    ["bash", { command: "rg test <(./publish.sh production)" }],
     ["bash", { command: "echo 'npm test' > production.log" }],
     ["bash", { command: "./publish.sh production --test" }],
     ["bash", { command: "cargo run -- test production" }],
     ["powershell", { command: "npm test; .\\publish.ps1 production" }],
     ["powershell", { command: "Get-Content production.log | Remove-Item" }],
+    ["powershell", { command: "npm test | Select-Object -First 50" }],
     ["powershell", { command: "Write-Output 'npm test'" }],
     ["release_service", { path: "/work/production.yaml", command: "npm test" }],
     ["read", { path: 4711 }],

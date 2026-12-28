@@ -1,5 +1,5 @@
 import type { Stats } from "node:fs";
-import { lstat, readdir, readFile, rm } from "node:fs/promises";
+import { lstat, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { historyDirectory, RECORD_SUFFIX, secureStorage, SESSION_SUFFIX, type HistoryStoreOptions } from "./history.js";
@@ -13,15 +13,19 @@ const MAX_PID = 2 ** 32 - 1;
 /** The exact notes in the order in which the store writes them, because the files of others can hold similar data. */
 const RECORD = /^((?:\{"pid":[1-9]\d*\}\n)+)(?:\{"completedAt":([1-9]\d*)\}\n)?$/;
 
-/** The history of a task that ended before this time has expired. */
-export const expiryCutoff = (retentionDays: number) => Date.now() - retentionDays * DAY_MS;
+/**
+ * An empty file that takes the place of an expired session. A date alone could not tell this from a session that went
+ * missing, because the retention can have changed since.
+ */
+export const expiryMarker = (session: string) => session.slice(0, -SESSION_SUFFIX.length) + ".expired";
 
 async function readRecord(file: string) {
   const [, processes, completion] = RECORD.exec(await readFile(file, "utf8")) ?? [];
   if (!processes) throw new Error("not a record");
   const pids = processes.match(/\d+/g)!.map(Number);
   const completedAt = completion === undefined ? undefined : Number(completion);
-  if (pids.some((pid) => pid > MAX_PID) || !Number.isSafeInteger(completedAt ?? 0)) throw new Error("not a record");
+  const isDate = !Number.isNaN(new Date(completedAt ?? 0).getTime());
+  if (pids.some((pid) => pid > MAX_PID) || !isDate) throw new Error("not a record");
   return { pids, completedAt };
 }
 
@@ -38,7 +42,8 @@ async function readEvidence(session: string, record: string) {
   if (!recordStats.isFile() || sessionStats?.isFile() === false) throw new Error("it was replaced");
 
   const { pids, completedAt } = await readRecord(record);
-  return { pids, completedAt, endedAt: completedAt ?? (sessionStats ?? recordStats).mtimeMs };
+  const endedAt = completedAt ?? (sessionStats ?? recordStats).mtimeMs;
+  return { pids, completedAt, endedAt, hasSession: sessionStats !== undefined };
 }
 
 async function removeIfEndedBefore(cutoff: number, path: string): Promise<void> {
@@ -56,6 +61,11 @@ async function removeIfEndedBefore(cutoff: number, path: string): Promise<void> 
   // Until its exit, a process could still write to both files. A later startup judges what it wrote.
   if (!isDeepStrictEqual(await readEvidence(session, record), evidence)) return;
   // The record goes last, because it is what lets a later cleanup finish an interrupted removal.
+  if (evidence.hasSession) {
+    await writeFile(expiryMarker(session), "", { flag: "wx", mode: 0o600 }).catch((error: unknown) => {
+      if (errorCode(error) !== "EEXIST") throw error;
+    });
+  }
   await rm(session, { force: true });
   await rm(record, { force: true });
 }
@@ -80,7 +90,7 @@ export async function cleanupHistory({
     return;
   }
 
-  const cutoff = expiryCutoff(retentionDays);
+  const cutoff = Date.now() - retentionDays * DAY_MS;
   let failures = 0;
   for (const name of names) {
     const id = name.slice(0, -RECORD_SUFFIX.length);

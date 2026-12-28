@@ -71,12 +71,16 @@ async function enter(pi: Pi, label: Label) {
 const type = (pi: Pi, text: string) => press(pi, ...Array<string>(5).fill(BACKSPACE), ...text);
 
 const expectShown = (pi: Pi, values: Partial<Record<Label, string>>) =>
-  vi.waitFor(() => expect(valuesIn(pi)).toMatchObject(values));
+  vi.waitFor(() => expect(valuesIn(pi)).toMatchObject(values), patient);
+
+/** A change is confirmed only once it applies, and the next change starts without the confirmation. */
+const expectApplied = (pi: Pi) => vi.waitFor(() => expect(pi.screen()).toContain("✓ Saved"), patient);
 
 async function setNumber(pi: Pi, label: Label, value: number) {
   await enter(pi, label);
   await type(pi, `${value}`);
   await press(pi, ENTER);
+  await expectApplied(pi);
   await expectShown(pi, { [label]: `${value}` });
 }
 
@@ -428,7 +432,7 @@ describe("the layout of the settings", slow, () => {
 
     await type(pi, "12");
     await press(pi, ENTER);
-    await vi.waitFor(() => expect(pi.screen()).toContain("✓ Saved"));
+    await expectApplied(pi);
     expect(valuesIn(pi)).toMatchObject({ "Max batch size": "12" });
   });
 });
@@ -503,7 +507,8 @@ describe("the settings file", slow, () => {
 });
 
 describe("changed settings", slow, () => {
-  const tasksOnBoard = async (pi: Pi) => numbersIn((await pi.panes()).live);
+  const expectOnBoard = (pi: Pi, numbers: string[]) =>
+    vi.waitFor(async () => expect(numbersIn((await pi.panes()).live)).toEqual(numbers), patient);
 
   it("survive a restart, and the board of the next run follows them", async () => {
     const home = await scoutHome();
@@ -550,13 +555,14 @@ describe("changed settings", slow, () => {
     await pi.delegate([...tasks, "Review errors"].map(scout), 4);
     await pi.finish("Review billing", failed("Model overloaded"));
     await pi.finish("Review docs");
-    expect(await tasksOnBoard(pi)).toEqual(["#5", "#3", "#1", "#2"]);
+    await expectOnBoard(pi, ["#5", "#3", "#1", "#2"]);
 
     await openSettings(pi);
     await enter(pi, label);
+    await expectApplied(pi);
     await press(pi, KEYS.escape);
 
-    expect(await tasksOnBoard(pi)).toEqual(after);
+    await expectOnBoard(pi, after);
     expect(pi.runs.map(({ finished }) => finished)).toEqual([false, true, false, true, false]);
   });
 
@@ -603,6 +609,7 @@ describe("changed settings", slow, () => {
 
     await openSettings(pi);
     await enter(pi, "Save child sessions");
+    await expectApplied(pi);
     await expectSaved({ history: { enabled: true } });
     await press(pi, KEYS.escape);
     await pi.finish("Review auth");

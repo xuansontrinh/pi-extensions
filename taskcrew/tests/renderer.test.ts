@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { renderProgress, renderResult, type TaskStatus } from "../src/renderer.js";
-import { NOW, plain, taskView, titledView } from "./support/inspection.js";
+import { NOW, plain, taskView } from "./support/inspection.js";
 
 const progress = (...views: ReturnType<typeof taskView>[]) => plain(renderProgress(views, { now: NOW }));
 
@@ -39,14 +39,14 @@ describe("renderProgress", () => {
     expect(text).toContain("find");
   });
 
-  it("tells two runs of the same agent apart by their title", () => {
+  it("tells two runs of the same agent apart by their title, without their instructions", () => {
     const text = progress(
-      titledView({ id: "a", task: "Review the auth module" }),
-      titledView({ id: "b", task: "Review the billing module" }),
+      taskView({ id: "a", title: "Token expiry", task: "Review the auth module" }),
+      taskView({ id: "b", title: "Invoice rounding", task: "Review the billing module" }),
     );
 
-    expect(text).toContain("Review the auth module");
-    expect(text).toContain("Review the billing module");
+    expect(text).toMatch(/Token expiry.*\n.*Invoice rounding/);
+    expect(text).not.toContain("Review the");
   });
 
   it("measures the elapsed time of a running task up to now", () => {

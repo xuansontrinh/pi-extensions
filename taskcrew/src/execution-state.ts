@@ -1,6 +1,6 @@
 import { argumentsText, describeTool } from "./activity.js";
-import type { MessageUsage, SubagentEvent } from "./events.js";
-import type { ThinkingLevel, ToolActivity, Usage } from "./types.js";
+import type { MessageUsage, SubagentEvent, ToolOutcome } from "./events.js";
+import type { LastTool, ThinkingLevel, ToolActivity, Usage } from "./types.js";
 
 type AssistantMessage = Extract<SubagentEvent, { type: "assistant_message" }>;
 
@@ -8,7 +8,13 @@ type Phase = "running" | "ended" | "settled";
 
 type ToolEvent = Extract<SubagentEvent, { type: "tool_start" | "tool_end" }>;
 
-type Tool = ToolActivity & { id: string; number: number; place: string };
+type Tool = ToolActivity & {
+  id: string;
+  number: number;
+  place: string;
+  /** Set for calls that ran at once with the same ID and name, as long as it is not known which of them ended how. */
+  isUncertain?: true;
+};
 
 export interface ToolLog {
   tools: Tool[];
@@ -29,7 +35,7 @@ interface Attempt {
   willRetry: boolean;
 }
 
-/** The child decides how many tools it runs, so the oldest finished ones are dropped. */
+/** The child decides how many tools it runs, so only the newest ones and those that still run are kept. */
 const MAX_TOOLS = 50;
 /** Longer arguments and results of a tool lose their end. */
 const MAX_DETAIL_CHARS = 20_000;
@@ -50,14 +56,26 @@ function nextPlace(log: ToolLog, { id, parentId }: ToolEvent): string {
   return (caller?.place ?? parentId) + id.slice(id.lastIndexOf("/"));
 }
 
-/** Adds a call, or the outcome of one that is there already. */
-export function recordTool(log: ToolLog, event: ToolEvent, observedAt?: number): void {
+const describeOutcome = ({ isError, result, durationMs }: ToolOutcome) => ({
+  state: isError ? ("failed" as const) : ("done" as const),
+  ...(result && { result: cut(result) }),
+  ...(durationMs !== undefined && { durationMs }),
+});
+
+interface Observation {
+  observedAt?: number | undefined;
+  /** Set if the outcomes of calls with the same ID and name come in the order in which these started. */
+  isInOrder?: boolean;
+}
+
+/** Adds a call, or the outcome of one that is there already, and returns that call. */
+export function recordTool(log: ToolLog, event: ToolEvent, { observedAt, isInOrder = false }: Observation = {}): Tool {
   const { tools } = log;
   const { id, name } = event;
   if (event.type === "tool_start") {
     const label = describeTool(name, event.args);
     const args = cut(argumentsText(event.args));
-    tools.push({
+    const started: Tool = {
       id,
       name,
       state: "running",
@@ -66,18 +84,26 @@ export function recordTool(log: ToolLog, event: ToolEvent, observedAt?: number):
       ...(label && { label }),
       ...(args && { args }),
       ...(observedAt !== undefined && { startedAt: observedAt }),
-    });
-    return;
+    };
+    tools.push(started);
+    return started;
   }
-  const outcome: Pick<Tool, "state" | "result" | "endedAt"> = {
-    state: event.isError ? "failed" : "done",
-    ...(event.result && { result: cut(event.result) }),
-    ...(observedAt !== undefined && { endedAt: observedAt }),
-  };
+  const outcome = { ...describeOutcome(event), ...(observedAt !== undefined && { endedAt: observedAt }) };
   // Providers can repeat an ID, even among tools that run at once.
-  const tool = tools.find((other) => other.id === id && other.name === name && isRunning(other));
-  if (tool) Object.assign(tool, outcome);
-  else tools.push({ id, name, number: ++log.count, place: nextPlace(log, event), ...outcome });
+  const running = tools.filter((other) => other.id === id && other.name === name && isRunning(other));
+  const [tool] = running;
+  if (!tool) {
+    const ended: Tool = { id, name, number: ++log.count, place: nextPlace(log, event), ...outcome };
+    tools.push(ended);
+    return ended;
+  }
+  if (isInOrder || (running.length === 1 && !tool.isUncertain)) return Object.assign(tool, outcome);
+  tool.state = outcome.state;
+  for (const other of running) {
+    other.isUncertain = true;
+    delete other.startedAt;
+  }
+  return tool;
 }
 
 const noUsage: MessageUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0 };
@@ -105,6 +131,10 @@ export function createExecutionState() {
   let reportedThinkingLevel: ThinkingLevel | undefined;
   /** Only those of the latest attempt can be running. */
   const log = newToolLog();
+  let lastTool: LastTool | undefined;
+  /** The numbers of the model's calls without a result, by their ID and name. */
+  const awaitedResults = new Map<string, number[]>();
+  const callKey = ({ id, name }: Pick<Tool, "id" | "name">) => JSON.stringify([id, name]);
 
   // Content indexes come from the child, so they key a map rather than size an array.
   const streamedText = () =>
@@ -114,14 +144,28 @@ export function createExecutionState() {
       .join("");
 
   function trackTool(event: ToolEvent, observedAt?: number) {
-    recordTool(log, event, observedAt);
-    const finished = log.tools.findIndex((tool) => !isRunning(tool));
-    if (log.tools.length > MAX_TOOLS && finished !== -1) log.tools.splice(finished, 1);
+    const { name, state, label, isUncertain } = recordTool(log, event, { observedAt });
+    if (event.type === "tool_end") lastTool = { name, state, ...(label && !isUncertain && { label }) };
+    else if (event.parentId === undefined) {
+      const key = callKey(event);
+      awaitedResults.set(key, [...(awaitedResults.get(key) ?? []), log.count]);
+    }
+    log.tools = log.tools.filter((tool) => isRunning(tool) || tool.number > log.count - MAX_TOOLS);
+  }
+
+  /** Pi reports the results in the order of the calls, so they tell what the ends of the calls left uncertain. */
+  function settleTool(outcome: ToolOutcome) {
+    const number = awaitedResults.get(callKey(outcome))?.shift();
+    const tool = log.tools.find((other) => other.number === number);
+    if (!tool?.isUncertain) return;
+    Object.assign(tool, describeOutcome(outcome));
+    delete tool.isUncertain;
   }
 
   function startAttempt() {
     if (attempt.streaming) addUsage(total, attempt.streaming.usage);
     attempt = newAttempt();
+    awaitedResults.clear();
     log.tools = log.tools.filter((tool) => !isRunning(tool));
     phase = "running";
   }
@@ -149,6 +193,7 @@ export function createExecutionState() {
             if (phase !== "running") startAttempt();
             attempt.awaitsReply = true;
             if (event.type === "tool_start" || event.type === "tool_end") trackTool(event, observedAt);
+            else if (event.type === "tool_result" && event.outcome) settleTool(event.outcome);
             break;
           case "agent_start":
             startAttempt();
@@ -197,16 +242,24 @@ export function createExecutionState() {
       }
     },
 
-    tools(): ToolActivity[] {
-      return log.tools.map(({ id: _id, number, place, ...tool }, index) => ({
-        ...tool,
-        ...(number !== index + 1 && { number }),
-        ...(place !== String(number) && { place }),
-      }));
+    /** The newest calls and all that run, or only the newest finished ones once the child is gone. */
+    tools({ isOver = false } = {}): ToolActivity[] {
+      return log.tools
+        .filter((tool) => !isOver || !isRunning(tool))
+        .map(({ id: _id, number, place, isUncertain, name, state, ...details }, index) => ({
+          name,
+          state,
+          ...(!isUncertain && details),
+          ...(number !== index + 1 && { number }),
+          ...(place !== String(number) && { place }),
+        }));
     },
 
     /** Also of those that were dropped. */
     toolCount: () => log.count,
+
+    /** The one that was the last to end, also if it was dropped. */
+    lastTool: () => lastTool,
 
     usage(): Usage {
       return attempt.streaming ? addUsage({ ...total }, attempt.streaming.usage) : { ...total };

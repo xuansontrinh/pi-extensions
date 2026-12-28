@@ -15,7 +15,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { describeCall, type TaskView } from "../src/renderer.js";
-import { ENTER, inspectTasks, plainTheme, TO_FIRST_TASK } from "./support/activity.js";
+import { ENTER, inspectTasks, TO_FIRST_TASK } from "./support/activity.js";
 import { LARGE, SMALL } from "./support/display.js";
 import {
   interactiveContext,
@@ -23,6 +23,7 @@ import {
   NOW,
   patient,
   plain,
+  plainTheme,
   runningReviews,
   scoutSession,
   taskView,

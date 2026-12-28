@@ -4,7 +4,8 @@ import { expect, it } from "vitest";
 import { DEFAULT_CONFIG, loadConfig } from "../src/config.js";
 import { delegationHome, globalAgentsDir, textOf } from "./support/delegation.js";
 import { interactiveContext, liveChildren, loadFromPi } from "./support/inspection.js";
-import { makeTempDir, writeFileIn } from "./support/temp-dir.js";
+import { settingsHome } from "./support/settings.js";
+import { writeFileIn } from "./support/temp-dir.js";
 
 const root = join(import.meta.dirname, "..");
 const readme = readFileSync(join(root, "README.md"), "utf8").replaceAll("\r\n", "\n");
@@ -14,16 +15,33 @@ const headings = sections.map((section) => section.split("\n")[0]!);
 const examplesIn = (text: string, language: string) =>
   [...text.matchAll(new RegExp(`^\`\`\`${language}\\n([^]*?)^\`\`\``, "gm"))].map(([, example]) => example!);
 
-const PNG_SIGNATURE = Buffer.from("89504e470d0a1a0a", "hex");
-const isPng = (file: string) => existsSync(file) && readFileSync(file).subarray(0, 8).equals(PNG_SIGNATURE);
+/** The first bytes of each kind of file, in Latin-1. */
+const SIGNATURES = { png: "\x89PNG\r\n\x1a\n", gif: "GIF89a" };
+const contentOf = (file: string) => (existsSync(file) ? readFileSync(file, "latin1") : "");
+const imagesIn = (text: string) =>
+  [...text.matchAll(/!\[([^\]]+)\]\((?!https?:)([^)\s]+)\)/g)].map(([, description, path]) => ({
+    description: description!,
+    file: join(root, path!),
+  }));
 
-it.each([/\bboard\b/i, /\blist\b/i, /\binspector\b/i])("shows a screenshot described as %s", (surface) => {
-  const images = [...readme.matchAll(/!\[([^\]]+)\]\((?!https?:)([^)\s]+)\)/g)];
-  const shown = images.filter(([, description]) => surface.test(description!)).map(([, , path]) => join(root, path!));
+it("leads with an animation, before its first section", () => {
+  const [lead] = imagesIn(readme.split(/^## /m)[0]!);
+  const animation = contentOf(lead?.file ?? "");
 
-  expect(shown.length).toBeGreaterThan(0);
-  expect(shown.filter((file) => !isPng(file))).toEqual([]);
+  expect(animation.slice(0, 6)).toBe(SIGNATURES.gif);
+  const frames = animation.split("\x21\xf9\x04").length - 1;
+  expect(frames).toBeGreaterThan(1);
 });
+
+it.each([/\bboard\b/i, /\blist\b/i, /\binspector\b/i, /\bsettings\b/i])(
+  "shows a screenshot described as %s",
+  (surface) => {
+    const shown = imagesIn(readme).filter(({ description }) => surface.test(description));
+
+    expect(shown.length).toBeGreaterThan(0);
+    expect(shown.filter(({ file }) => !contentOf(file).startsWith(SIGNATURES.png))).toEqual([]);
+  },
+);
 
 it("has a heading for each topic that a user looks up", () => {
   const topics = [
@@ -59,10 +77,8 @@ it("has a quick start whose agent replies with whatever model the user has", asy
 it("gives an example of the settings file that names every setting and is accepted", async () => {
   const examples = examplesIn(readme, "json").map((example) => JSON.parse(example));
   const settings = examples.find((example) => "maxConcurrency" in example);
-  const agentDir = await makeTempDir();
-  await writeFileIn(agentDir, "taskcrew/settings.json", JSON.stringify(settings));
 
-  await expect(loadConfig({ agentDir })).resolves.toMatchObject(settings);
+  await expect(loadConfig(await settingsHome(settings))).resolves.toMatchObject(settings);
   expect(Object.keys(settings)).toEqual(expect.arrayContaining(Object.keys(DEFAULT_CONFIG)));
   expect(Object.keys(settings.history).toSorted()).toEqual(Object.keys(DEFAULT_CONFIG.history).toSorted());
 });

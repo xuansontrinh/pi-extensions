@@ -1,7 +1,7 @@
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { describe, expect, it } from "vitest";
 import type { TaskStatus, TaskView } from "../src/renderer.js";
-import { inspectTasks } from "./support/activity.js";
+import { taskSurfaces } from "./support/activity.js";
 import { NOW, taskView } from "./support/inspection.js";
 import { boardRows, headerOf, taskBlocks } from "./support/layout.js";
 
@@ -32,19 +32,10 @@ const mixed = [
   ...withStatus("cancelled", 1),
 ];
 
-type Size = { width: number; rows?: number };
-const surfaces = {
-  board: (views: TaskView[], { width, rows = 30 }: Size) => boardRows(views, { width, rows, mode: "full" }),
-  list: (views: TaskView[], { width, rows = 30 }: Size) =>
-    inspectTasks(views, { width, height: rows })
-      .press("l")
-      .split("\n")
-      .map((row) => row.trimEnd()),
-};
 const widths = Array.from({ length: 111 }, (_, index) => 130 - index);
 
-describe.each(Object.entries(surfaces))("the tasks on the %s", (surface, show) => {
-  function blocksOf(views: TaskView[], size: Size) {
+describe.each(Object.entries(taskSurfaces))("the tasks on the %s", (surface, show) => {
+  function blocksOf(views: TaskView[], size: Parameters<typeof show>[1]) {
     const blocks = taskBlocks(show(views, size));
     expect(blocks).not.toEqual([]);
     return blocks;
@@ -54,8 +45,8 @@ describe.each(Object.entries(surfaces))("the tasks on the %s", (surface, show) =
   it("have aligned columns for the status, title, agent, activity, calls and time", () => {
     const blocks = blocksOf([review, search], { width: 110 });
     const columns = [
-      [review, ["▶ Running", "Review controller logic", "reviewer", "Read settings.ts", "6 calls", "1m 40s"]],
-      [search, ["▶ Running", "Find dead links", "scout", "grep", "29 calls", "9s"]],
+      [review, ["▶ Running", "Review controller logic", "reviewer", "▶ Read settings.ts", "6 calls", "1m 40s"]],
+      [search, ["▶ Running", "Find dead links", "scout", "▶ grep", "29 calls", "9s"]],
     ] as const;
 
     const [first, second] = columns.map(([view, texts]) => {
@@ -90,7 +81,7 @@ describe.each(Object.entries(surfaces))("the tasks on the %s", (surface, show) =
     const [row, second, ...others] = blocksOf([review], { width })[0]!;
 
     expect(row).toMatch(/▶ Running +Review c.* 1m 40s$/);
-    expect(second).toMatch(/^ *Read settings\.ts +6 calls$/);
+    expect(second).toMatch(/^ *▶ Read settings\.ts +6 calls$/);
     expect(visibleWidth(row!)).toBe(visibleWidth(second!));
     expect(others).toEqual([]);
   });
@@ -113,8 +104,8 @@ describe.each(Object.entries(surfaces))("the tasks on the %s", (surface, show) =
     const views = ["Fix auth", "Docs"].map((title, index) => ({ ...review, id: `${index + 1}`, title, tools }));
 
     expect(blocksOf(views, { width, rows: surface === "board" ? 3 : 8 })).toEqual([
-      [expect.stringMatching(/▶(?: Running)? +Docs +Read a\.ts +6 calls +1m 40s$/)],
-      [expect.stringMatching(/▶(?: Running)? +Fix auth +Read a\.ts +6 calls +1m 40s$/)],
+      [expect.stringMatching(/▶(?: Running)? +Docs +▶ Read a\.ts +6 calls +1m 40s$/)],
+      [expect.stringMatching(/▶(?: Running)? +Fix auth +▶ Read a\.ts +6 calls +1m 40s$/)],
     ]);
   });
 

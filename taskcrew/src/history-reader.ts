@@ -1,16 +1,17 @@
-import { readFile, realpath } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { lstat, readFile, realpath } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { DEFAULT_CONFIG, loadConfig } from "./config.js";
-import { isContentBlock, isRecord, isToolResult, resultText } from "./events.js";
+import { isContentBlock, isCount, isOptionalString, isRecord, isToolResult, resultText } from "./events.js";
 import { cut, newToolLog, recordTool } from "./execution-state.js";
-import { expiryCutoff } from "./history-cleanup.js";
-import { historyDirectory } from "./history.js";
+import { expiryMarker } from "./history-cleanup.js";
+import { historyDirectory, SESSION_SUFFIX } from "./history.js";
 import { errorCode } from "./process-ownership.js";
 import type { TaskView } from "./renderer.js";
 import type { ToolActivity } from "./types.js";
+import { isRandomUUID } from "./windows-scratch-lease.js";
 
-const ARGUMENTS_NOT_SAVED = "Not saved, because they are too long.";
+const ARGUMENTS_NOT_SAVED = "Not saved.";
+const ARGUMENTS_TOO_LONG = "Not saved, because they are too long.";
 const RESULT_NOT_SAVED = "Not saved, because another tool made this call.";
 
 interface Message {
@@ -40,27 +41,56 @@ function parseEntry(line: string): Record<string, unknown> | undefined {
   }
 }
 
-/** The calls that a tool made, of which Pi saves no results. */
-const nestedCallsIn = ({ nestedCalls }: Record<string, any>): Record<string, any>[] =>
-  isRecord(nestedCalls) && Array.isArray(nestedCalls.calls)
-    ? nestedCalls.calls.filter((call) => isRecord(call) && typeof call.id === "string" && typeof call.name === "string")
-    : [];
+const isFilled = (value: unknown): value is string => typeof value === "string" && value !== "";
+
+const isNamedCall = (call: unknown): call is Record<string, any> =>
+  isRecord(call) && isFilled(call.id) && isFilled(call.name);
+
+const isNestedCall = (call: unknown) =>
+  isNamedCall(call) &&
+  (call.status === "ok" || call.status === "error") &&
+  isRecord(call.arguments) &&
+  isOptionalString(call.error);
+
+const isSize = (value: unknown) => value !== undefined && isCount(value);
+
+const durationOf = ({ durationMs }: Record<string, any>) => (isSize(durationMs) ? { durationMs } : {});
+
+/** The calls that a tool made, of which Pi saves no results, and whether all of what it saves is there and valid. */
+function readNestedCalls({ nestedCalls }: Record<string, any>) {
+  if (nestedCalls === undefined) return { nested: [], isWhole: true };
+  const saved: unknown[] = isRecord(nestedCalls) && Array.isArray(nestedCalls.calls) ? nestedCalls.calls : [];
+  return {
+    nested: saved.filter(isNamedCall),
+    // Pi leaves out long arguments, and all calls after the first few hundred. A damaged record can still claim to be
+    // complete.
+    isWhole: nestedCalls?.complete === true && Array.isArray(nestedCalls.calls) && saved.every(isNestedCall),
+  };
+}
 
 /** Whether no line is damaged or missing, apart from any at the end. */
 function isIntact([header, ...entries]: ReturnType<typeof parseEntry>[]): boolean {
   const ids = new Set<unknown>([null]);
   return (
     header?.type === "session" &&
-    entries.every((entry) => entry !== undefined && ids.has(entry.parentId) && ids.add(entry.id))
+    entries.every((entry) => isFilled(entry?.id) && !ids.has(entry.id) && ids.has(entry.parentId) && ids.add(entry.id))
   );
+}
+
+/** The real path of a session that the extension saved, or would have if the file is gone, and of no other file. */
+async function locateSession(file: string): Promise<string | undefined> {
+  const directory = historyDirectory(await realpath(getAgentDir()));
+  const name = basename(file);
+  if (!name.endsWith(SESSION_SUFFIX) || !isRandomUUID(basename(name, SESSION_SUFFIX))) return undefined;
+  return (await realpath(dirname(file))) === directory ? join(directory, name) : undefined;
 }
 
 /** Reads a saved session of the extension's own, and no other file. */
 export async function readChildHistory(file: string): Promise<ChildHistory> {
   let content: string;
   try {
-    const own = join(historyDirectory(await realpath(getAgentDir())), basename(file));
-    if ((await realpath(file)) !== own) return withoutActivity("missing");
+    const own = await locateSession(file);
+    if (!own || !(await lstat(own)).isFile()) return withoutActivity("missing");
     content = await readFile(own, "utf8");
   } catch (error) {
     return withoutActivity(errorCode(error) === "ENOENT" ? "missing" : "incomplete");
@@ -70,29 +100,49 @@ export async function readChildHistory(file: string): Promise<ChildHistory> {
   const log = newToolLog();
   const messages: Message[] = [];
   let reply: ChildHistory["reply"];
-  let isCut = false;
+  /** Unset once a damaged part can have held a call, whose result then has none to belong to. */
+  let hasAllCalls = isIntact(entries);
+  let isWhole = true;
   for (const entry of entries) {
-    const message = entry?.type === "message" ? entry.message : undefined;
-    if (!isRecord(message)) continue;
-    if (isToolResult(message)) {
+    if (entry?.type !== "message") continue;
+    const { message } = entry;
+    if (!isRecord(message) || !isFilled(message.role)) hasAllCalls = false;
+    else if (message.role === "toolResult") {
       const { toolCallId: id, toolName: name, isError } = message;
-      const result = resultText(message);
-      const nested = nestedCallsIn(message);
-      // Pi leaves out long arguments, and all calls after the first few hundred.
-      isCut ||= message.nestedCalls?.complete === false;
+      const nestedCalls = readNestedCalls(message);
+      isWhole &&= isToolResult(message) && nestedCalls.isWhole;
       // All of them start before any ends, because a call has to be running when one that it made is recorded.
-      for (const { id, name, arguments: args } of nested) {
-        recordTool(log, { type: "tool_start", id, name, args, parentId: id.slice(0, id.lastIndexOf("/")) });
-        if (args === undefined) log.tools.at(-1)!.args = ARGUMENTS_NOT_SAVED;
+      for (const { id, name, arguments: args, argumentsBytes } of nestedCalls.nested) {
+        const call = recordTool(log, {
+          type: "tool_start",
+          id,
+          name,
+          args,
+          parentId: id.slice(0, id.lastIndexOf("/")),
+        });
+        if (args === undefined) call.args = isSize(argumentsBytes) ? ARGUMENTS_TOO_LONG : ARGUMENTS_NOT_SAVED;
       }
-      for (const { id, name, status, error = "" } of nested) {
-        if (status === "unfinished") continue;
+      for (const call of nestedCalls.nested) {
+        const { id, name, status, error } = call;
+        if (status !== "ok" && status !== "error") continue;
         const isError = status === "error";
-        recordTool(log, { type: "tool_end", id, name, isError, result: isError ? error : RESULT_NOT_SAVED });
+        const result = isError ? (typeof error === "string" ? error : "") : RESULT_NOT_SAVED;
+        const outcome = { id, name, isError, result, ...durationOf(call) };
+        recordTool(log, { type: "tool_end", ...outcome }, { isInOrder: true });
       }
-      recordTool(log, { type: "tool_end", id, name, isError, ...(result && { result }) });
-    } else if (message.role === "assistant" && Array.isArray(message.content)) {
-      const blocks = message.content.filter(isContentBlock);
+      const isRequested = log.tools.some((tool) => tool.state === "running" && tool.id === id && tool.name === name);
+      isWhole &&= isRequested;
+      // It would show as a call that the child never made.
+      if (!isFilled(id) || !isFilled(name) || (!isRequested && hasAllCalls)) continue;
+      // Without its outcome, the call would look as if it had succeeded.
+      if (typeof isError !== "boolean") continue;
+      const result = resultText(message);
+      const outcome = { id, name, isError, ...(result && { result }), ...durationOf(message) };
+      recordTool(log, { type: "tool_end", ...outcome }, { isInOrder: true });
+    } else if (message.role === "assistant") {
+      const saved: unknown[] = Array.isArray(message.content) ? message.content : [];
+      const blocks = saved.filter(isContentBlock).filter((block) => block.type !== "toolCall" || isNamedCall(block));
+      hasAllCalls &&= Array.isArray(message.content) && blocks.length === saved.length;
       const text = blocks.map((block) => (block.type === "text" ? block.text : "")).join("");
       // Pi runs none of the calls of a message that broke off.
       const isBrokenOff = message.stopReason === "error" || message.stopReason === "aborted";
@@ -108,7 +158,7 @@ export async function readChildHistory(file: string): Promise<ChildHistory> {
     }
   }
   return {
-    state: isIntact(entries) && !isCut ? "complete" : "incomplete",
+    state: hasAllCalls && isWhole ? "complete" : "incomplete",
     calls: log.tools.map(({ id: _id, state, ...call }) => ({
       ...call,
       state: state === "running" ? "unfinished" : state,
@@ -118,18 +168,17 @@ export async function readChildHistory(file: string): Promise<ChildHistory> {
   };
 }
 
-/** Tells from how and when the task ended whether its history has expired or lacks its end. */
+/** Tells from how the task ended whether its history lacks its end, and from what cleanup left whether it has expired. */
 export async function readTaskHistory({
   status,
-  endedAt,
-  history,
-}: Pick<TaskView, "status" | "endedAt"> & Required<Pick<TaskView, "history">>): Promise<ChildHistory> {
-  const saved = await readChildHistory(history.file);
+  history: { file },
+}: Pick<TaskView, "status"> & Required<Pick<TaskView, "history">>): Promise<ChildHistory> {
+  const saved = await readChildHistory(file);
   if (saved.state === "complete" && status === "completed" && saved.reply?.isBrokenOff !== false) {
     return { ...saved, state: "incomplete" };
   }
   if (saved.state !== "missing") return saved;
-  // The first tool call reports broken settings.
-  const { retentionDays } = (await loadConfig({ agentDir: getAgentDir() }).catch(() => DEFAULT_CONFIG)).history;
-  return (endedAt ?? history.startedAt) < expiryCutoff(retentionDays) ? { ...saved, state: "expired" } : saved;
+  const own = await locateSession(file).catch(() => undefined);
+  const hasExpired = own && (await lstat(expiryMarker(own)).catch(() => undefined));
+  return hasExpired ? { ...saved, state: "expired" } : saved;
 }

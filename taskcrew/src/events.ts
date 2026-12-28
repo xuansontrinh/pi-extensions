@@ -10,12 +10,22 @@ export interface MessageUsage {
   cost: number;
 }
 
+export interface ToolOutcome {
+  id: string;
+  name: string;
+  isError: boolean;
+  result?: string;
+  /** Only for a saved call, because the parent times the others itself. */
+  durationMs?: number;
+}
+
 export type SubagentEvent =
   /** `parentId` is that of the call by the tool that made this one, unless the model did. */
   | { type: "tool_start"; id: string; name: string; args: unknown; parentId?: string }
   | { type: "tool_update"; id: string; name: string }
-  | { type: "tool_end"; id: string; name: string; isError: boolean; result?: string; parentId?: string }
-  | { type: "tool_result" }
+  | ({ type: "tool_end"; parentId?: string } & ToolOutcome)
+  /** Only the final message of a result has the outcome. */
+  | { type: "tool_result"; outcome?: ToolOutcome }
   | {
       type: "assistant_message";
       text: string;
@@ -114,6 +124,12 @@ export const isToolResult = (message: unknown) =>
   typeof message.timestamp === "number" &&
   isMediaContent(message.content) &&
   (message.usage === undefined || usageOf(message.usage) !== undefined);
+
+/** The outcome that a valid tool result message tells. */
+export function outcomeOf(message: Json): ToolOutcome {
+  const result = resultText(message);
+  return { id: message.toolCallId, name: message.toolName, isError: message.isError, ...(result && { result }) };
+}
 
 export function isContentBlock(part: unknown): part is Json {
   if (!isRecord(part)) return false;
@@ -269,7 +285,8 @@ function toEvent(line: string, observe?: (record: Json) => void): SubagentEvent 
       const { message } = event;
       if (!isRecord(message) || message.role !== "assistant") {
         if (!isMessage(message)) return { type: "malformed", line };
-        return message.role === "toolResult" ? { type: "tool_result" } : undefined;
+        if (message.role !== "toolResult") return undefined;
+        return { type: "tool_result", ...(event.type === "message_end" && { outcome: outcomeOf(message) }) };
       }
       if (event.type === "message_end") return assistantMessage(message, line);
       const text = blockTexts(message.content);

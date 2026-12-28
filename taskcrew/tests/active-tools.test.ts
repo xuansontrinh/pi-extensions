@@ -29,7 +29,7 @@ describe("activity of many concurrent tools", () => {
       finish(arrange(all.filter((tool) => tool !== last)));
 
       expect(running()).toEqual([last[1]]);
-      expect(tools().length).toBeLessThanOrEqual(50);
+      expect(tools()).toHaveLength(last === all[0] ? 51 : 50);
     }
   });
 });

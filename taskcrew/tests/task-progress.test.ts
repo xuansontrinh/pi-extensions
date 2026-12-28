@@ -38,6 +38,7 @@ import { inspectFirstTask } from "./support/activity.js";
 import { completed, failed } from "./support/delegation.js";
 import {
   answerTo,
+  blockTask,
   expectOneGroup,
   expectRows,
   openPi,
@@ -53,7 +54,7 @@ import {
   tasks,
   type Pi,
 } from "./support/display.js";
-import { NOW, scoutHome, taskView, titledView } from "./support/inspection.js";
+import { NOW, scoutHome, taskView } from "./support/inspection.js";
 import {
   groupWithoutStatuses,
   interceptExit,
@@ -189,8 +190,8 @@ describe("session task history", () => {
 });
 
 describe("the live area", { timeout: 20_000 }, () => {
-  const tasksOf = (titles: string[], agent = "scout"): TaskView[] =>
-    titles.map((task, index) => titledView({ id: `${index + 1}`, agent, task }));
+  const tasksOf = (titles: string[], agent = "scout") =>
+    titles.map((title, index) => ({ ...taskView({ id: `${index + 1}`, agent }), title }));
   const board = (views: TaskView[], { rows = 10, width = 100 } = {}) =>
     renderLive(views, { now: NOW, rows, width }).map((row) => row.slice(0, width));
 
@@ -198,8 +199,8 @@ describe("the live area", { timeout: 20_000 }, () => {
   const mixed = tasksOf(tasks).map((task, index) => ({ ...task, status: statuses[index]! }));
 
   it("lists every unfinished task with its status while there is room", () => {
-    for (const { task, status } of mixed.slice(1)) {
-      expect(statusIn(board(mixed).find((row) => row.includes(task)) ?? "")).toBe(status);
+    for (const { title, status } of mixed.slice(1)) {
+      expect(statusIn(board(mixed).find((row) => row.includes(title)) ?? "")).toBe(status);
     }
   });
 
@@ -214,34 +215,40 @@ describe("the live area", { timeout: 20_000 }, () => {
 
   it("keeps the status, a tool and the start of the title in 40 columns when all of them are long", () => {
     const tools = ["read_file", "search_everything", "bash"].map((name) => ({ name, state: "running" as const }));
-    const long = titledView({ agent: "authorization-reviewer", task: "Review billing and every invoice", tools });
+    const long = taskView({ agent: "authorization-reviewer", title: "Invoices in every currency we bill", tools });
 
     const shown = board([long], { rows: 2, width: 40 }).join("\n");
 
     expect(shown).toMatch(SHOWN_AS.running);
-    expect(shown).toContain("read_file");
-    expect(shown).toContain("Review");
+    expect(shown).toContain("▶ read_");
+    expect(shown).toContain("Invoic");
   });
 
   const similarTasks = ["auth", "billing", "cache", "docs"].map((part) => `Review changes in ${part}`);
 
-  /** What the board shows while each of the tasks in turn is the only unfinished one. */
-  const takingTurns = (views: TaskView[], width: number) => {
+  /**
+   * What names each of the tasks on the board while it is the only unfinished one. The activity after it can be cut
+   * differently for each task, which would tell apart rows that name their tasks alike.
+   */
+  const runningLabels = (views: TaskView[], width: number) => {
     const tools = [{ name: "powershell", state: "running" as const }];
     const finished = { status: "completed" as const };
     return views.map((current) => {
       const turn = views.map((task) => ({ ...task, ...(task === current ? { tools } : finished) }));
-      return board(turn, { rows: 2, width }).join("\n");
+      const shown = board(turn, { rows: 2, width }).join("\n");
+      const label = /^▶(?: Running)? +(\S.*?) +▶ p/m;
+      expect(shown).toMatch(label);
+      return label.exec(shown)![1]!;
     });
   };
 
   it.each([20, 40, 100])("identifies each of four similar tasks in %i columns, whichever have finished", (width) => {
     const similar = tasksOf(similarTasks);
     const identifiedIn = (shown: string) =>
-      similar.filter(({ id, task }) => new RegExp(`#${id}\\b|${task}`).test(shown)).map(({ id }) => id);
+      similar.filter(({ id, title }) => new RegExp(`#${id}\\b|${title}`).test(shown)).map(({ id }) => id);
 
     expect(identifiedIn(board(similar, { width }).join("\n"))).toEqual(["1", "2", "3", "4"]);
-    expect(takingTurns(similar, width).map(identifiedIn)).toEqual([["1"], ["2"], ["3"], ["4"]]);
+    expect(runningLabels(similar, width).map(identifiedIn)).toEqual([["1"], ["2"], ["3"], ["4"]]);
   });
 
   it.each([
@@ -254,7 +261,7 @@ describe("the live area", { timeout: 20_000 }, () => {
       tasksOf(["Review UI", "Review UI"]).map((task, index) => ({ ...task, agent: ["scout", "scorer"][index]! })),
     ],
   ])("tells tasks apart that have %s", (_which, views) => {
-    for (const width of [40, 100]) expect(new Set(takingTurns(views, width)).size).toBe(2);
+    for (const width of [40, 100]) expect(new Set(runningLabels(views, width)).size).toBe(2);
   });
 
   it("names the running one of four similar tasks on a small screen as each of them finishes", async () => {
@@ -511,11 +518,7 @@ describe("a result that another extension", { timeout: 20_000 }, () => {
   });
 
   it("blocks is shown without the outcome of an earlier call that had the same ID", async () => {
-    const block: Extension = (api) =>
-      api.on("tool_call", ({ input }) =>
-        "task" in input && input.task === "Review billing" ? { block: true, reason: "Blocked by policy" } : undefined,
-      );
-    const { pi, resume } = await openSavedPi({ extensions: [block] });
+    const { pi, resume } = await openSavedPi({ extensions: [blockTask("Review billing")] });
     await pi.delegate([scout("Review auth")], 1, [scout("Review billing")]);
     await pi.finish("Review auth");
     await pi.parentReplied();
@@ -1981,15 +1984,15 @@ describe("tool activity of one task", () => {
     expect(state.result()).toEqual({ output: "Done" });
   });
 
-  it("drops the oldest finished tool beyond the limit, and keeps one that is still running", () => {
+  it("keeps the newest tools up to the limit, and next to them an older one that is still running", () => {
     const state = createExecutionState();
     state.apply([start("slow")]);
     for (let index = 1; index <= 60; index++) state.apply([start(`tool-${index}`), end(`tool-${index}`)]);
 
     const tools = state.tools();
-    expect(tools).toHaveLength(50);
+    expect(tools).toHaveLength(51);
     expect(tools[0]).toEqual({ name: "slow", state: "running" });
-    expect(tools[1]?.name).toBe("tool-12");
+    expect(tools[1]?.name).toBe("tool-11");
     expect(tools.at(-1)?.name).toBe("tool-60");
   });
 });

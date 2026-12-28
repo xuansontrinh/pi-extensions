@@ -134,6 +134,31 @@ interface PiOptions {
   extensions?: ExtensionFactory[];
 }
 
+interface OfflineOptions {
+  cwd: string;
+  agentDir: string;
+  sessionManager: SessionManager;
+  /** Pi loads no others. */
+  extensions: ExtensionFactory[];
+  settingsManager?: SettingsManager;
+}
+
+/** Creates a session of Pi whose only model is the scripted one, so that it needs no network. */
+export async function createOfflineSession(
+  { provider, getModel }: Pick<ReturnType<typeof fauxProvider>, "provider" | "getModel">,
+  { extensions, ...options }: OfflineOptions,
+) {
+  const modelRuntime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
+  modelRuntime.registerNativeProvider(provider);
+  const services = await createAgentSessionServices({
+    ...options,
+    modelRuntime,
+    resourceLoaderOptions: { noExtensions: true, extensionFactories: extensions },
+  });
+  const created = await createAgentSessionFromServices({ ...options, services, model: getModel() });
+  return { ...created, services, diagnostics: services.diagnostics };
+}
+
 /** Counts across openings because a resumed session still shows the marks saved before. */
 let marks = 0;
 
@@ -155,18 +180,12 @@ export async function openPi(
   }
 
   const runtime = await createAgentSessionRuntime(
-    async (options) => {
-      const modelRuntime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
-      modelRuntime.registerNativeProvider(parent.provider);
-      const services = await createAgentSessionServices({
+    (options) =>
+      createOfflineSession(parent, {
         ...options,
         settingsManager,
-        modelRuntime,
-        resourceLoaderOptions: { noExtensions: true, extensionFactories: [taskcrew, ...extensions, bystander] },
-      });
-      const created = await createAgentSessionFromServices({ ...options, services, model: parent.getModel() });
-      return { ...created, services, diagnostics: services.diagnostics };
-    },
+        extensions: [taskcrew, ...extensions, bystander],
+      }),
     { cwd, agentDir, sessionManager },
   );
   const screen = memoryTerminal(size);
@@ -336,6 +355,15 @@ export const rewriteResults =
           : undefined,
       );
     }
+  };
+
+/** An extension that blocks each single call for the task. */
+export const blockTask =
+  (task: string): ExtensionFactory =>
+  (pi) => {
+    pi.on("tool_call", ({ input }) =>
+      "task" in input && input.task === task ? { block: true, reason: "Blocked by policy" } : undefined,
+    );
   };
 
 export const answerTo = (task: string) => `Answer to ${task}`;

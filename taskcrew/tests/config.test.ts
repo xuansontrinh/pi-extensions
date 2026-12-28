@@ -1,15 +1,10 @@
 import { readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
+import { settingsHome } from "./support/settings.js";
 import { makeTempDir, writeFileIn } from "./support/temp-dir.js";
 
 const SETTINGS_FILE = /taskcrew[\\/]settings\.json/;
-
-async function agentDirWithConfig(content: string): Promise<string> {
-  const agentDir = await makeTempDir();
-  await writeFileIn(agentDir, "taskcrew/settings.json", content);
-  return agentDir;
-}
 
 describe("loadConfig", () => {
   it("uses four concurrent subagents and eight tasks per batch when the file is absent", async () => {
@@ -19,9 +14,9 @@ describe("loadConfig", () => {
   });
 
   it("applies both limits from taskcrew/settings.json in the agent directory", async () => {
-    const agentDir = await agentDirWithConfig(JSON.stringify({ maxConcurrency: 2, maxBatchSize: 20 }));
+    const home = await settingsHome({ maxConcurrency: 2, maxBatchSize: 20 });
 
-    expect(await loadConfig({ agentDir })).toMatchObject({ maxConcurrency: 2, maxBatchSize: 20 });
+    expect(await loadConfig(home)).toMatchObject({ maxConcurrency: 2, maxBatchSize: 20 });
   });
 
   it.each([JSON.stringify({ maxConcurrency: 2, history: { enabled: true, retentionDays: 1 } }), "{ maxConcurrency: "])(
@@ -41,11 +36,11 @@ describe("loadConfig", () => {
   );
 
   it("keeps the default for a limit the file leaves out", async () => {
-    const onlyConcurrency = await agentDirWithConfig(JSON.stringify({ maxConcurrency: 1 }));
-    const onlyBatch = await agentDirWithConfig(JSON.stringify({ maxBatchSize: 3 }));
+    const onlyConcurrency = await settingsHome({ maxConcurrency: 1 });
+    const onlyBatch = await settingsHome({ maxBatchSize: 3 });
 
-    expect(await loadConfig({ agentDir: onlyConcurrency })).toMatchObject({ maxConcurrency: 1, maxBatchSize: 8 });
-    expect(await loadConfig({ agentDir: onlyBatch })).toMatchObject({ maxConcurrency: 4, maxBatchSize: 3 });
+    expect(await loadConfig(onlyConcurrency)).toMatchObject({ maxConcurrency: 1, maxBatchSize: 8 });
+    expect(await loadConfig(onlyBatch)).toMatchObject({ maxConcurrency: 4, maxBatchSize: 3 });
   });
 
   it.each([
@@ -60,9 +55,7 @@ describe("loadConfig", () => {
     ["maxBatchSize", "8"],
     ["maxBatchSize", true],
   ])("rejects %s set to %j and names the setting and the file", async (setting, value) => {
-    const agentDir = await agentDirWithConfig(JSON.stringify({ [setting]: value }));
-
-    const error = await loadConfig({ agentDir }).then(
+    const error = await loadConfig(await settingsHome({ [setting]: value })).then(
       () => undefined,
       (e: unknown) => e,
     );
@@ -73,14 +66,10 @@ describe("loadConfig", () => {
   });
 
   it("rejects a file that is not valid JSON and names the file", async () => {
-    const agentDir = await agentDirWithConfig("{ maxConcurrency: ");
-
-    await expect(loadConfig({ agentDir })).rejects.toThrow(SETTINGS_FILE);
+    await expect(loadConfig(await settingsHome("{ maxConcurrency: "))).rejects.toThrow(SETTINGS_FILE);
   });
 
   it("rejects a file whose top level is not an object", async () => {
-    const agentDir = await agentDirWithConfig("[4, 8]");
-
-    await expect(loadConfig({ agentDir })).rejects.toThrow(SETTINGS_FILE);
+    await expect(loadConfig(await settingsHome([4, 8]))).rejects.toThrow(SETTINGS_FILE);
   });
 });

@@ -81,7 +81,11 @@ export interface ToolActivity {
   /** When the parent observed its start and end, not what the child reports. */
   startedAt?: number;
   endedAt?: number;
+  /** How long a saved call took, as Pi measured it. */
+  durationMs?: number;
 }
+
+export type LastTool = Pick<ToolActivity, "name" | "state" | "label">;
 
 /** What a running child has shown so far, for display only. */
 export interface Progress {
@@ -90,6 +94,8 @@ export interface Progress {
   tools: ToolActivity[];
   /** The number of all calls, unless `tools` still has them all. */
   toolCount?: number;
+  /** The call that was the last to end, which `tools` can have dropped. */
+  lastTool?: LastTool;
   reportedThinkingLevel?: ThinkingLevel;
 }
 

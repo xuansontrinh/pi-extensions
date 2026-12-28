@@ -1,11 +1,12 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { chmod, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../src/config.js";
 import {
+  becomeOtherUser,
   closeSettings,
   DAY_MS,
   exposedIn,
@@ -19,7 +20,7 @@ import {
   writtenSession,
 } from "./support/history.js";
 import { jsonl } from "./support/pi-events.js";
-import { makeTempDir, writeFileIn } from "./support/temp-dir.js";
+import { linkSettings, settingsHome } from "./support/settings.js";
 
 const slow = { timeout: 60_000 };
 const run = promisify(execFile);
@@ -36,25 +37,9 @@ afterEach(() => vi.restoreAllMocks());
 const letOthersWrite = (file: string) =>
   windows ? run("icacls.exe", [file, "/grant", "*S-1-5-32-545:M"]) : chmod(file, 0o666);
 
-async function savedSettings() {
-  const agentDir = await makeTempDir();
-  const file = await writeFileIn(agentDir, "taskcrew/settings.json", JSON.stringify(settings));
-  return { agentDir, file };
-}
-
-/** Moves the settings to a directory that others may read, as in a dotfiles repository, and links to them. */
-async function linkSettings(file: string) {
-  const directory = await makeTempDir();
-  await chmod(directory, 0o755);
-  const target = join(directory, "settings.json");
-  await rename(file, target);
-  await symlink(target, file);
-  return target;
-}
-
 describe("the history settings", () => {
   it("are trusted when the user owns them, and their directory is closed to other users", async () => {
-    const { agentDir } = await savedSettings();
+    const { agentDir } = await settingsHome(settings);
     await closeSettings(agentDir);
     await openToEveryone(ownDirOf(agentDir));
 
@@ -66,7 +51,7 @@ describe("the history settings", () => {
   // Creating a link to a file needs extra rights on Windows.
   describe.skipIf(windows)("behind a link", () => {
     it("are trusted, and neither the file nor its directory changes", async () => {
-      const { agentDir, file } = await savedSettings();
+      const { agentDir, file } = await settingsHome(settings);
       const target = await linkSettings(file);
       await openToEveryone(ownDirOf(agentDir));
       const modes = () => Promise.all([target, dirname(target)].map(async (path) => (await stat(path)).mode));
@@ -79,7 +64,7 @@ describe("the history settings", () => {
     });
 
     it("are not replaced by the defaults when the link leads nowhere", async () => {
-      const { agentDir, file } = await savedSettings();
+      const { agentDir, file } = await settingsHome(settings);
       await rm(await linkSettings(file));
 
       await expect(loadConfig({ agentDir })).rejects.toThrow(/taskcrew\/settings\.json/);
@@ -91,19 +76,18 @@ describe("the history settings", () => {
     await symlink(`${path}-moved`, path, "junction");
   }
 
-  type Home = Awaited<ReturnType<typeof savedSettings>>;
+  type Home = Awaited<ReturnType<typeof settingsHome>>;
   const everywhere: [string, (home: Home) => unknown][] = [
     ["other users can change them", ({ file }) => letOthersWrite(file)],
     ["a link takes the place of their directory", ({ agentDir }) => replaceByLink(ownDirOf(agentDir))],
   ];
   const onUnix: typeof everywhere = [
     ["other users can change what a link leads to", async ({ file }) => letOthersWrite(await linkSettings(file))],
-    // Only root can give a file away, so this user becomes another one instead.
-    ["another user owns them", () => vi.spyOn(process, "getuid").mockReturnValue(process.getuid!() + 1)],
+    ["another user owns them", becomeOtherUser],
   ];
   const cases = windows ? everywhere : [...everywhere, ...onUnix];
   it.each(cases)("are never trusted while %s, but the limits still apply", async (_reason, distrust) => {
-    const home = await savedSettings();
+    const home = await settingsHome(settings);
     await distrust(home);
 
     // What the first start does to the directory must not make the second one trust them.
@@ -117,7 +101,7 @@ describe("the history settings", () => {
   it.runIf(process.platform === "linux" && existsSync("/usr/bin/setfacl"))(
     "are not trusted when an access control list lets another user write them",
     async () => {
-      const { agentDir, file } = await savedSettings();
+      const { agentDir, file } = await settingsHome(settings);
       await run("/usr/bin/setfacl", ["-m", "u:65534:rw", file]);
 
       expect((await loadConfig({ agentDir })).history.problem).toMatch(/other users can change/);

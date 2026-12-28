@@ -1,47 +1,26 @@
 import { expect, it } from "vitest";
 import { createInspector } from "../src/inspector.js";
-import type { TaskStatus } from "../src/renderer.js";
-import { ENTER, inspectTasks, progressOf, toolEnd, toolStart } from "./support/activity.js";
+import { ENTER, inspectTasks, openTaskList, progressOf, toolEnd, toolStart } from "./support/activity.js";
 import { KEYS, NOW, plain, taskView } from "./support/inspection.js";
-import { namingTheme, styleOf } from "./support/layout.js";
+import { styleOf } from "./support/layout.js";
 
 const TAB = "\t";
-const TITLES = ["Broken links", "Token expiry", "Stale entries"];
 const numbersIn = (screen: string) => screen.match(/#\d+/g) ?? [];
 const selectedIn = (screen: string) => screen.split("\n").find((row) => row.startsWith("› "));
 
-function openRun(run: string[]) {
-  const inspector = createInspector({
-    now: () => NOW,
-    height: 24,
-    onClose: () => undefined,
-    currentRun: () => run,
-    theme: namingTheme,
-  });
-  const update = (id: string, status: TaskStatus) =>
-    inspector.update(taskView({ id, title: TITLES[Number(id) - 1] ?? "New task", status }));
-  TITLES.forEach((_title, index) => update(`${index + 1}`, index === 0 ? "completed" : "running"));
-  inspector.openList();
-  const written = (...keys: string[]) => {
-    keys.forEach((key) => inspector.handleInput(key));
-    return inspector.render(100).join("\n");
-  };
-  return { update, written, press: (...keys: string[]) => plain([written(...keys)]) };
-}
-
 it("starts with the newest task of the current run", () => {
-  const list = openRun(["2", "3"]).press();
+  const list = openTaskList(["2", "3"]).press();
 
   expect(numbersIn(list)).toEqual(["#3", "#2"]);
   expect(selectedIn(list)).toMatch(/^› #3 +▶ Running +Stale entries\b/);
 });
 
 it("starts with the whole session if the current run is not known", () => {
-  expect(numbersIn(openRun([]).press())).toEqual(["#3", "#2", "#1"]);
+  expect(numbersIn(openTaskList([]).press())).toEqual(["#3", "#2", "#1"]);
 });
 
 it("has its name, the scopes and the statuses with their counts above the tasks", () => {
-  const { press } = openRun(["2", "3"]);
+  const { press } = openTaskList(["2", "3"]);
   const aboveTasks = (list: string) => list.slice(0, list.indexOf("#3"));
 
   const run = aboveTasks(press());
@@ -55,11 +34,11 @@ it("has its name, the scopes and the statuses with their counts above the tasks"
 });
 
 it("still names a status that no task has while it is the filter", () => {
-  expect(openRun(["2", "3"]).press("f", "f")).toContain("Queued 0");
+  expect(openTaskList(["2", "3"]).press("f", "f")).toContain("Queued 0");
 });
 
 it("says below the tasks which one of them is selected, and that the newest come first", () => {
-  const { press } = openRun(["2", "3"]);
+  const { press } = openTaskList(["2", "3"]);
 
   expect(press()).toMatch(/#2 [^]*\b1 of 2 · Newest first\b/);
   expect(press(KEYS.down)).toContain("2 of 2 · Newest first");
@@ -67,7 +46,7 @@ it("says below the tasks which one of them is selected, and that the newest come
 });
 
 it("highlights the scope, the filter and the task that are selected, and nothing else", () => {
-  const { written } = openRun(["2", "3"]);
+  const { written } = openTaskList(["2", "3"]);
   const labels = ["Current run · 2", "Session · 3", "All 2", "Running 2", "Stale entries", "Token expiry"];
   const highlighted = (list: string) => labels.filter((label) => styleOf(label, list)?.background);
 
@@ -77,7 +56,7 @@ it("highlights the scope, the filter and the task that are selected, and nothing
 });
 
 it("puts its name and the titles in bold", () => {
-  const list = openRun(["2", "3"]).written();
+  const list = openTaskList(["2", "3"]).written();
 
   expect(styleOf("TASKCREW", list)).toMatchObject({ bold: true, color: "accent" });
   for (const title of ["Stale entries", "Token expiry"]) expect(styleOf(title, list)?.bold).toBe(true);
@@ -85,7 +64,7 @@ it("puts its name and the titles in bold", () => {
 });
 
 it("opens the inspector on the selected task, where the right arrow leads to older ones", () => {
-  const { press } = openRun([]);
+  const { press } = openTaskList([]);
 
   expect(press(ENTER)).toContain("Task 1 of 3 · #3");
   expect(press(KEYS.left)).toContain("Task 1 of 3 · #3");
@@ -93,7 +72,7 @@ it("opens the inspector on the selected task, where the right arrow leads to old
 });
 
 it("widens to the session and to every status once the inspector has gone on to a task it left out", () => {
-  const { press } = openRun(["2", "3"]);
+  const { press } = openTaskList(["2", "3"]);
   expect(numbersIn(press("f"))).toEqual(["#3", "#2"]);
 
   const list = press(ENTER, KEYS.right, KEYS.right, KEYS.escape);
@@ -102,7 +81,7 @@ it("widens to the session and to every status once the inspector has gone on to 
   expect(selectedIn(list)).toContain("#1");
 });
 
-it.each<[change: string, run: string[], newer: string, leaveOut: (list: ReturnType<typeof openRun>) => string]>([
+it.each<[change: string, run: string[], newer: string, leaveOut: (list: ReturnType<typeof openTaskList>) => string]>([
   [
     "the filter leaves out the queued one before it",
     ["2", "3"],
@@ -125,7 +104,7 @@ it.each<[change: string, run: string[], newer: string, leaveOut: (list: ReturnTy
   ],
 ])("keeps the task selected that is highlighted once %s, even if a newer one starts", (...testCase) => {
   const [, run, newer, leaveOut] = testCase;
-  const list = openRun(run);
+  const list = openTaskList(run);
   expect(selectedIn(leaveOut(list))).toContain("#2");
 
   list.update(newer, "running");
@@ -136,7 +115,7 @@ it.each<[change: string, run: string[], newer: string, leaveOut: (list: ReturnTy
 });
 
 it("says so when no task matches, and Enter then does nothing", () => {
-  const { press } = openRun(["2", "3"]);
+  const { press } = openTaskList(["2", "3"]);
 
   const empty = press("f", "f");
 

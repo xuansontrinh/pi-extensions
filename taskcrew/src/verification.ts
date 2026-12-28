@@ -110,11 +110,13 @@ const isDigest = (value: unknown): value is string => typeof value === "string" 
 
 const isOptionalLevel = (level: any) => [undefined, ...THINKING_LEVELS].includes(level);
 
+export const isTaskNumber = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) > 0;
+
 const hasIdentity = ({ agent, task, title, model, thinkingLevel, number }: Record<string, unknown>) =>
   [agent, task].every((text) => typeof text === "string") &&
   [title, model].every(isOptionalString) &&
   isOptionalLevel(thinkingLevel) &&
-  isCount(number);
+  (number === undefined || isTaskNumber(number));
 
 const isTask = (task: unknown): task is TaskResult =>
   isRecord(task) &&
@@ -126,7 +128,7 @@ const isTask = (task: unknown): task is TaskResult =>
   USAGE_FIELDS.every((field) => task.usage[field] !== undefined && isCount(task.usage[field]));
 
 /** Another extension can put a property that throws in the place of a value. That tells as little as a missing one. */
-function tryRead<T>(read: () => T): T | undefined {
+export function tryRead<T>(read: () => T): T | undefined {
   try {
     return read();
   } catch {
@@ -153,7 +155,7 @@ export const readStartedTask = (saved: unknown): StartedTask | undefined =>
     if (!isRecord(saved) || !hasIdentity(saved) || !isRecord(saved.history)) return undefined;
     const { number, agent, title, task, model, thinkingLevel } = saved;
     const { file, startedAt } = saved.history;
-    if (!number || typeof file !== "string" || typeof startedAt !== "number") return undefined;
+    if (number === undefined || typeof file !== "string" || typeof startedAt !== "number") return undefined;
     return { number, agent, title, task, model, thinkingLevel, history: { file, startedAt } };
   });
 

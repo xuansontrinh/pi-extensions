@@ -27,8 +27,8 @@ function savesHistory(saved: Partial<ChildHistory>) {
 }
 
 /** Draws once more when the history that the first drawing asked for has been read. */
-async function inspectSaved(overrides: Partial<TaskView>) {
-  const inspected = inspectTasks([taskView({ status: "completed", history, ...overrides })]);
+async function inspectSaved(overrides: Partial<TaskView>, options?: Parameters<typeof inspectTasks>[1]) {
+  const inspected = inspectTasks([taskView({ status: "completed", history, ...overrides })], options);
   const drawn = async (...keys: string[]) => {
     inspected.press(...keys);
     await Promise.resolve();
@@ -112,6 +112,37 @@ it("a running task reads its saved calls only for the full history, and again on
   inspector.update(running(8));
   expect(stepsIn(await drawn())).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
   expect(readTaskHistory).toHaveBeenCalledTimes(2);
+});
+
+it.each([50, 49, 0])("saved calls fill the gap between %i running ones and the latest 50 of 100", async (count) => {
+  const all = calls(100);
+  savesHistory({ calls: all });
+  const tools = [...all.slice(0, count).map((older) => ({ ...older, state: "running" as const })), ...all.slice(50)];
+  const status = count > 0 ? "running" : "completed";
+  const { drawn } = await inspectSaved({ status, toolCount: 100, tools }, { height: 200 });
+  await drawn();
+
+  const log = await drawn("h");
+
+  expect(stepsIn(log)).toEqual(all.map(({ number }) => number));
+  expect(log.match(/▶ Read/g) ?? []).toHaveLength(count);
+  expect(log).toMatch(/ACTIVITY LOG +100 of 100/);
+  expect(log).not.toContain("unavailable");
+});
+
+it("an older call that finishes after the history was read stays selected and open, with its saved result", async () => {
+  const newest = calls(51).slice(1);
+  const running = (tools: ToolActivity[]) => taskView({ status: "running", history, toolCount: 51, tools });
+  savesHistory({ state: "incomplete", calls: [call(1, "unfinished"), ...newest] });
+  const { inspector, screen, drawn } = await inspectSaved(running([call(1, "running"), ...newest]));
+  await drawn("h");
+  const toFirstCall = Array<string>(50).fill(KEYS.up);
+  expect(await drawn(...toFirstCall, ENTER)).toMatch(/^› +1\. ▾ ▶ [^]*Still running/m);
+
+  savesHistory({ calls: [{ ...call(1), result: "Result 1." }, ...newest] });
+  inspector.update(running(newest));
+
+  await vi.waitFor(() => expect(screen()).toMatch(/^› +1\. ▾ ✓ Read step-1\.ts[^]*Result 1\./m));
 });
 
 describe("calls that tools made while other tools ran", () => {
@@ -257,6 +288,64 @@ describe("a task that the board has dropped", () => {
 
     expect(stepsIn(screen())).toEqual([3, 4, 5, 6]);
     expect(screen().match(/line-\d+/g)).toEqual(before.match(/line-\d+/g));
+  });
+});
+
+describe("a task that is inspected again", () => {
+  const leaving = [
+    ["another task", KEYS.left, KEYS.right],
+    ["the list", "l", ENTER],
+  ] as const;
+
+  /** Has the third of nine calls open in the full history of the first task. */
+  async function inspectThirdCall() {
+    savesHistory({ calls: calls(9).map((saved) => ({ ...saved, result: `Result ${saved.number}.` })) });
+    const views = ["1", "2"].map((id) => taskView({ id, status: "completed", history, toolCount: 9 }));
+    const { press, screen } = inspectTasks(views, { height: 14 });
+    const drawn = async (...keys: string[]) => {
+      press(...keys);
+      await Promise.resolve();
+      return screen();
+    };
+    await drawn();
+    await drawn("h");
+    return { press, drawn, before: await drawn(...Array<string>(6).fill(KEYS.up), ENTER) };
+  }
+
+  it.each(leaving)("after %s, has its selection, open calls and scroll position", async (_what, leave, back) => {
+    const { drawn, before } = await inspectThirdCall();
+    expect(before).toMatch(/› 3\. ▾ [^]*Result 3\./);
+
+    await drawn(leave);
+
+    expect(await drawn(back)).toBe(before);
+  });
+
+  it.each(leaving)("after %s, shows nothing of a history that was removed meanwhile", async (_what, leave, back) => {
+    const { press, drawn } = await inspectThirdCall();
+    await drawn(leave);
+    savesHistory({ state: "missing" });
+
+    expect(press(back)).not.toMatch(/step-|Result/);
+    const screen = await drawn();
+
+    expect(screen).toContain("History missing");
+    expect(screen).not.toMatch(/step-|Result/);
+  });
+
+  it("does not show what was read for an earlier look at it", async () => {
+    let finishFirst!: (saved: ChildHistory) => void;
+    vi.mocked(readTaskHistory).mockReturnValueOnce(new Promise((resolve) => (finishFirst = resolve)));
+    const views = ["1", "2"].map((id) => taskView({ id, status: "completed", history }));
+    const { press, screen } = inspectTasks(views);
+    screen();
+    savesHistory({ state: "missing" });
+    press("l", ENTER);
+
+    finishFirst({ state: "complete", calls: calls(3), messages: [] });
+    await vi.waitFor(() => expect(screen()).toContain("History missing"));
+
+    expect(stepsIn(screen())).toEqual([]);
   });
 });
 

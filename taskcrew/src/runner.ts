@@ -226,7 +226,7 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
   }
   let session: HistorySession | undefined;
   if (options.history) {
-    session = await options.history.startSession();
+    session = await options.history.startSession(signal);
     if (signal?.aborted) {
       await session?.complete();
       return { status: "cancelled", usage: state.usage() };
@@ -242,13 +242,15 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
   let stderr = "";
   let loadFailure: string | undefined;
   let launchFailureCode: number | undefined;
-  const reportProgress = () => {
+  const reportProgress = (isOver = false) => {
     const reportedThinkingLevel = state.reportedThinkingLevel();
+    const lastTool = state.lastTool();
     options.onProgress?.({
       usage: state.usage(),
       output: state.partialText() ?? "",
-      tools: state.tools(),
+      tools: state.tools({ isOver }),
       toolCount: state.toolCount(),
+      ...(lastTool && { lastTool }),
       ...(reportedThinkingLevel && { reportedThinkingLevel }),
     });
   };
@@ -277,7 +279,7 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
       resolve({ code: null, signal: null, launchError: launchError as Error });
       return;
     }
-    // On Windows this is the launcher, which notes the pid of the child Pi itself.
+    // On Windows this is the pid of the launcher.
     if (child.pid !== undefined && process.platform !== "win32") session?.usedBy(child.pid);
     const input = child.stdin;
     const parser = createEventParser(
@@ -346,7 +348,7 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
       finished = true;
       signal?.removeEventListener("abort", cancel);
       input?.destroy();
-      state.apply(parser.end());
+      state.apply(parser.end(), Date.now());
       owned.stop();
       resolve(outcome);
     };
@@ -435,7 +437,7 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
     if (signal?.aborted) cancel();
     else input?.write(`${JSON.stringify({ type: INSTRUCTION_FRAME, id: marker, instructions: agent.instructions })}\n`);
   });
-  reportProgress();
+  reportProgress(true);
   // A child that outlived cleanup has no exit status.
   const exitStatus = outcome.signal ?? outcome.code;
   // On Windows this is the launcher's status, and the child Pi can outlive the launcher if cleanup failed.

@@ -65,6 +65,8 @@ export function boardRows(views: readonly TaskView[], options: BoardOptions = {}
 export const headerOf = (rows: string[]) => rows.find((row) => !isRule(row)) ?? "";
 
 const TASK_ROW = /^(?:[› ] #\S+ +)?[▶✗○✓⊘] /;
+/** The second row of a task can start with the symbol of a tool, but never names a status. */
+const ACTIVITY_ROW = /^[▶✗✓] (?!(?:Running|Failed|Completed)\b).* \d+ calls?$/;
 const AFTER_TASKS = /^(?:─+|\s*\+?\d+ (?:more|of)\b.*|.*\bEsc Back\b.*|)$/;
 
 /** The one or two rows of each task on the board or in the list. */
@@ -72,7 +74,7 @@ export function taskBlocks(rows: string[]) {
   const blocks: string[][] = [];
   let isOpen = false;
   for (const row of rows) {
-    if (TASK_ROW.test(row)) {
+    if (TASK_ROW.test(row) && !ACTIVITY_ROW.test(row)) {
       blocks.push([row]);
       isOpen = true;
     } else {

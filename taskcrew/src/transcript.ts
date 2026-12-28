@@ -5,6 +5,7 @@ import { emptyUsage, MAX_VIEW_CHARS, REPLY_WITHHELD, SUBAGENT_TOOL } from "./too
 import {
   digestOf,
   finalizedCall,
+  isTaskNumber,
   listIn,
   outcomesOf,
   readCall,
@@ -33,6 +34,9 @@ export const OUTCOMES_ENTRY = "subagent-outcomes";
  */
 export const HISTORY_ENTRY = "subagent-history";
 
+/** The entry that keeps the numbers of a call's tasks from being given again if Pi is killed before they end. */
+export const NUMBERS_ENTRY = "subagent-numbers";
+
 const NOT_RECORDED = "How this task ended was not recorded. Pi may have stopped before it could save the outcome.";
 
 /** Which call this is. Its own ID does not tell, because a provider can repeat it even within a turn. */
@@ -41,6 +45,13 @@ export interface CallPlace {
   replyId: string;
   /** The position among all tool calls of that reply. Pi saves one result for each of them, in the same order. */
   position: number;
+}
+
+/** Saved as the numbers entry. */
+export interface CallNumbers {
+  /** Missing for a call by another tool. */
+  place: CallPlace | undefined;
+  numbers: number[];
 }
 
 /** A call by another tool has no place, because it has no result in the conversation. */
@@ -128,23 +139,38 @@ const recordsOf = (entries: SessionEntry[], ownPlace: CallPlace): CallDetails[] 
     return call && valueIn(data, "digest") === digestOf([ownPlace, call]) ? [call] : [];
   });
 
-/** The task numbers of each recorded call, with the arguments that tell which row Pi drew for it. */
+/** The numbers that calls gave their tasks when these were queued. */
+const givenNumbers = (entries: SessionEntry[]) =>
+  entries.flatMap((entry) => {
+    if (entry.type !== "custom" || entry.customType !== NUMBERS_ENTRY) return [];
+    const data = valueIn(entry, "data");
+    const numbers = listIn(data, "numbers");
+    return numbers?.every(isTaskNumber) ? [{ place: valueIn(data, "place"), numbers }] : [];
+  });
+
+/** The task numbers of each call, with the arguments that tell which row Pi drew for it. */
 export const recordedNumbers = (session: Session) =>
-  turnsOf(session.getBranch()).flatMap(({ replyId, calls, entries }) =>
-    calls.flatMap((call, position) => {
-      const [record] = recordsOf(entries, { replyId, position });
+  turnsOf(session.getBranch()).flatMap(({ replyId, calls, entries }) => {
+    const given = givenNumbers(entries);
+    return calls.flatMap((call, position) => {
       const args = valueIn(call, "arguments");
-      return record && isRecord(args) ? [{ args, numbers: record.tasks.map(({ number }) => number) }] : [];
-    }),
-  );
+      if (!isRecord(args)) return [];
+      const place = { replyId, position };
+      const [record] = recordsOf(entries, place);
+      if (record) return [{ args, numbers: record.tasks.map(({ number }) => number) }];
+      const numbers = given.find((other) => isPlace(other.place, place))?.numbers;
+      return numbers?.length === (listIn(args, "tasks") ?? [args]).length ? [{ args, numbers }] : [];
+    });
+  });
 
 /** Counts the tasks of every branch, so that no two tasks of a session share a number. */
 export function lastTaskNumber(session: Session): number {
   const entries = session.getEntries();
-  return [...recordedTasks(entries), ...startedTasks(entries)].reduce(
-    (last, { number = 0 }) => Math.max(last, number),
-    0,
-  );
+  const numbers = [
+    ...[...recordedTasks(entries), ...startedTasks(entries)].map(({ number = 0 }) => number),
+    ...givenNumbers(entries).flatMap((given) => given.numbers),
+  ];
+  return numbers.reduce((last, number) => Math.max(last, number), 0);
 }
 
 /** How many of the turns the groups among the entries show. */

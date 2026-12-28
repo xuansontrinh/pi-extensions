@@ -10,12 +10,14 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { expect, onTestFinished, vi } from "vitest";
+import { cleanupHistory } from "../../src/history-cleanup.js";
 import { createHistoryStore } from "../../src/history.js";
 import { powershellPath } from "../../src/process-ownership.js";
 import { textOf, writeAgent, type ToolResult } from "./delegation.js";
 import { patient } from "./inspection.js";
 import { localPi, localReply, messageText, type ModelRequest } from "./local-pi.js";
 import { expectGone, stopOnFinish } from "./processes.js";
+import { writeSettings } from "./settings.js";
 import { writeFileIn } from "./temp-dir.js";
 
 const extensionFile = join(import.meta.dirname, "..", "..", "index.ts");
@@ -116,6 +118,16 @@ export async function writtenSession(agentDir: string) {
   return session;
 }
 
+/** Removes the history that expired after 3 days, and returns the warnings. */
+export async function warningsOfCleanup(agentDir: string): Promise<string[]> {
+  const warnings: string[] = [];
+  await cleanupHistory({ agentDir, retentionDays: 3, onWarning: (message) => void warnings.push(message) });
+  return warnings;
+}
+
+/** Only root can give a file or directory away, so this user becomes another one instead. */
+export const becomeOtherUser = () => vi.spyOn(process, "getuid").mockReturnValue(process.getuid!() + 1);
+
 /**
  * Owns the processes that connect to it until the test finishes. Each one ends itself when its connection ends, so
  * stopping them ends no process by its pid, which another one could have by then. Tests may signal the pids it reports,
@@ -197,8 +209,7 @@ export async function historyHome(settings?: Record<string, unknown>) {
   await writeAgent(join(agentDir, "agents"), RPC_AGENT, [model]);
   const withoutInstructions = ["---", `name: ${JSON_AGENT}`, "description: Has no instructions", model, "---", ""];
   await writeFileIn(agentDir, `agents/${JSON_AGENT}.md`, withoutInstructions.join("\n"));
-  const configure = (changed: Record<string, unknown>) =>
-    writeFileIn(agentDir, "taskcrew/settings.json", JSON.stringify(changed));
+  const configure = (changed: Record<string, unknown>) => writeSettings(agentDir, changed);
   if (settings) await configure(settings);
 
   const clockFile = await writeFileIn(dir, "clock-offset", "0");

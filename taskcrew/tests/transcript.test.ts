@@ -9,7 +9,9 @@ import {
   HISTORY_ENTRY,
   isSavedRun,
   lastTaskNumber,
+  NUMBERS_ENTRY,
   OUTCOMES_ENTRY,
+  recordedNumbers,
   savedTasks,
   shownTurns,
   ungroupedTurns,
@@ -54,16 +56,40 @@ it("a saved call is recognized by its arguments next to one whose arguments cann
   expect(isSavedRun(session, damaged)).toBe(false);
 });
 
+const history = { file: "/history/child.jsonl", startedAt: NOW };
+const start = (id: string) => describeStart(taskView({ id, history }));
+
+function sessionWith(...entries: [type: string, data: unknown][]) {
+  const session = SessionManager.inMemory("/project");
+  entries.forEach(([type, data]) => session.appendCustomEntry(type, data));
+  return session;
+}
+
+describe("the numbers that calls gave their tasks", () => {
+  it.each([0, 1.5, -1, 2 ** 53, "9"])("do not count if one of them is %s", (invalid) => {
+    const session = sessionWith(
+      [NUMBERS_ENTRY, { numbers: [3, 4] }],
+      [NUMBERS_ENTRY, { numbers: [8, invalid] }],
+      [HISTORY_ENTRY, { ...start("5"), number: invalid }],
+    );
+
+    expect(lastTaskNumber(session)).toBe(4);
+    expect(savedTasks(session)).toEqual([]);
+  });
+
+  it("tell those of a call without an outcome by its place, unless they do not fit its tasks", () => {
+    const { session, calls, replyId } = savedTurn();
+    const save = (position: number, numbers: number[]) =>
+      session.appendCustomEntry(NUMBERS_ENTRY, { place: { replyId, position }, numbers });
+    save(1, [2]);
+    save(0, [3, 4]);
+    save(2, [5]);
+
+    expect(recordedNumbers(session)).toEqual([{ args: calls[1]!.arguments, numbers: [2] }]);
+  });
+});
+
 describe("the tasks with a saved history", () => {
-  const history = { file: "/history/child.jsonl", startedAt: NOW };
-  const start = (id: string) => describeStart(taskView({ id, history }));
-
-  function sessionWith(...entries: [type: string, data: unknown][]) {
-    const session = SessionManager.inMemory("/project");
-    entries.forEach(([type, data]) => session.appendCustomEntry(type, data));
-    return session;
-  }
-
   /** Without a place, as for a call by another tool. */
   function outcomeOf(number: number, overrides: Partial<TaskResult>): [string, unknown] {
     const { id: _id, tools: _tools, ...view } = taskView({ status: "completed" });

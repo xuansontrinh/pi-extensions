@@ -43,6 +43,7 @@ import {
   lastTaskNumber,
   latestReplyId,
   latestResults,
+  NUMBERS_ENTRY,
   OUTCOMES_ENTRY,
   recordedNumbers,
   savedResults,
@@ -50,6 +51,7 @@ import {
   sharesIdWithOtherTool,
   shownTurns,
   ungroupedTurns,
+  type CallNumbers,
   type CallPlace,
 } from "./src/transcript.js";
 import type { SubagentConfig } from "./src/types.js";
@@ -88,7 +90,6 @@ interface View extends Pick<Component, "render"> {
 
 type CustomArguments = Parameters<Parameters<ExtensionUIContext["custom"]>[0]>;
 
-/** What a view gets from Pi. */
 interface ViewHost {
   tui: CustomArguments[0];
   theme: CustomArguments[1];
@@ -273,9 +274,13 @@ export default function subagentExtension(pi: ExtensionAPI): void {
       // Other extensions can change what they get in place, so they get copies.
       const reportProgress: ToolUpdate = (update) => {
         const { tasks } = update.details;
+        const isFirst = taskIds.length === 0;
         taskIds = tasks.map(({ id }) => id);
         const numbers = taskIds.map(Number);
         lastNumber = Math.max(lastNumber, ...numbers);
+        if (isFirst && isAnnounced) {
+          pi.appendEntry<CallNumbers>(NUMBERS_ENTRY, { place: started?.place, numbers });
+        }
         if (started) {
           if (started.tasks.length === 0) settleNumbers(started.place.position, numbers);
           started.tasks = tasks;
@@ -287,11 +292,14 @@ export default function subagentExtension(pi: ExtensionAPI): void {
           pi.appendEntry(HISTORY_ENTRY, describeStart(task));
         }
         // The parent's conversation gets no more of the activity than its row shows.
-        const reported = tasks.map(({ history: _history, ...task }) => ({
+        const reported = tasks.map(({ history: _history, lastTool: _lastTool, ...task }) => ({
           ...task,
           tools: task.tools.map(({ name, state }) => ({ name, state })),
         }));
-        onUpdate?.(structuredClone({ ...update, details: { ...update.details, tasks: reported } }));
+        const text = renderProgress(reported, { now: Date.now() }).join("\n");
+        onUpdate?.(
+          structuredClone({ content: [{ type: "text", text }], details: { ...update.details, tasks: reported } }),
+        );
       };
       const call = tool
         .then((ready) => ready.execute(toolCallId, params, signal, reportProgress, ctx, isAnnounced && !started))
@@ -469,7 +477,6 @@ export default function subagentExtension(pi: ExtensionAPI): void {
   });
   pi.on("session_tree", (_event, ctx) => showSession(ctx));
 
-  /** Shows a view over the whole width until it closes. */
   async function showView(ui: ExtensionUIContext, createView: (host: ViewHost) => View): Promise<void> {
     const open = (overlay: boolean) =>
       ui.custom<"needs overlay" | void>(
@@ -511,8 +518,9 @@ export default function subagentExtension(pi: ExtensionAPI): void {
     if ((await open(false)) === "needs overlay") await open(true);
   }
 
-  const settingsIn = ({ tui, theme, keybindings, height }: ViewHost, onClose: () => void): View =>
-    openSettings({
+  function settingsIn({ hasUI, ui }: ExtensionContext, host: ViewHost, onClose: () => void): View {
+    const { tui, theme, keybindings, height } = host;
+    return openSettings({
       agentDir: getAgentDir(),
       height,
       theme,
@@ -520,13 +528,15 @@ export default function subagentExtension(pi: ExtensionAPI): void {
       onSaved: applySettings,
       onChange: () => tui.requestRender(),
       onClose,
+      onLateRefusal: (reason) => warnUser({ hasUI, ui }, `TaskCrew: a settings change was not saved: ${reason}`),
     });
+  }
 
   pi.registerCommand("taskcrew", {
     description: "Inspect crew tasks (read-only) or configure TaskCrew with /taskcrew settings.",
     async handler(args, ctx) {
       if (ctx.mode !== "tui") return;
-      if (args.trim() === "settings") return showView(ctx.ui, (host) => settingsIn(host, host.close));
+      if (args.trim() === "settings") return showView(ctx.ui, (host) => settingsIn(ctx, host, host.close));
       const { sessionManager } = ctx;
       const boardTasks = (await currentBoard())?.list() ?? [];
       const abandoned = abandonedTasks(boardTasks);
@@ -553,7 +563,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
           currentRun: () =>
             currentRun.flatMap(({ tasks }) => tasks.map(({ id }) => id)).filter((id) => !abandoned.has(id)),
           onSettings() {
-            settings = settingsIn(host, () => (settings = undefined));
+            settings = settingsIn(ctx, host, () => (settings = undefined));
           },
           onChange: () => tui.requestRender(),
         });

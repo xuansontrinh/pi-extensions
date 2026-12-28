@@ -6,6 +6,7 @@ import {
   discoverAndLoadExtensions,
   type ExtensionUIContext,
   type RegisteredCommand,
+  type Theme,
 } from "@earendil-works/pi-coding-agent";
 import { expect, onTestFinished, vi } from "vitest";
 import type { TaskView } from "../../src/renderer.js";
@@ -35,12 +36,6 @@ export const taskView = (overrides: Partial<TaskView> = {}): TaskView => ({
   tools: [],
   output: "",
   ...overrides,
-});
-
-/** A task whose title repeats its instructions. */
-export const titledView = (overrides: Partial<TaskView> & { task: string }) => ({
-  ...taskView(overrides),
-  title: overrides.task,
 });
 
 export const plain = (lines: readonly string[]) => stripTerminalSequences(lines.join("\n"));
@@ -119,15 +114,8 @@ export async function runningReviews(onUpdate?: (update: ToolResult) => void) {
   return { ...session, cancel, call };
 }
 
-const identityTheme = new Proxy(
-  {},
-  {
-    get:
-      () =>
-      (...args: unknown[]) =>
-        String(args.at(-1)),
-  },
-);
+/** A theme that leaves the text as it is. */
+export const plainTheme = new Proxy({}, { get: () => (first: string, text?: string) => text ?? first }) as Theme;
 
 const renderContext = (cwd: string, isPartial: boolean, expanded: boolean) => ({
   args: {},
@@ -161,7 +149,7 @@ export async function loadFromPi({ cwd, agentDir }: Home) {
       const component = definition.renderResult(
         result as never,
         { isPartial, expanded },
-        identityTheme as never,
+        plainTheme,
         renderContext(cwd, isPartial, expanded) as never,
       );
       return plain(component.render(width));
@@ -188,7 +176,7 @@ async function openInspector(command: RegisteredCommand | undefined, home: Home,
         const tui = lenient({ requestRender, terminal: lenient({ columns: 100, rows: 30 }) });
         // Pi's app-level keybinding manager is not exported as a value; the TUI base class is what the view can rely on.
         const keybindings = new KeybindingsManager(TUI_KEYBINDINGS);
-        const built = Promise.resolve(factory(tui as never, identityTheme as never, keybindings as never, done));
+        const built = Promise.resolve(factory(tui as never, plainTheme, keybindings as never, done));
         void built.then((component) => {
           view = component;
         });

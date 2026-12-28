@@ -1,10 +1,9 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { appendFileSync, existsSync } from "node:fs";
-import { chmod, mkdir, readdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanupHistory } from "../src/history-cleanup.js";
 import { createHistoryStore } from "../src/history.js";
 import { runAgent } from "../src/runner.js";
 import {
@@ -14,24 +13,19 @@ import {
   openToEveryone,
   ownDirOf,
   recordOf,
+  warningsOfCleanup,
   writtenSession,
 } from "./support/history.js";
 import { agentEnd, assistantEnd, jsonl, settled } from "./support/pi-events.js";
 import { refuseTermination, suiteTimeout } from "./support/ownership.js";
 import { onPlatform } from "./support/platform.js";
 import { expectGone, stopOnFinish } from "./support/processes.js";
-import { runOptions, startUntilReady } from "./support/run-agent.js";
+import { fakeHistorySession, runOptions, startUntilReady } from "./support/run-agent.js";
 import { standInPi } from "./support/stand-in-pi.js";
 import { makeTempDir } from "./support/temp-dir.js";
 
 // Before the finish hooks, which could not stop a child whose signals are still refused.
 afterEach(() => vi.restoreAllMocks());
-
-async function warningsOfCleanup(agentDir: string): Promise<string[]> {
-  const onWarning = vi.fn<(message: string) => void>();
-  await cleanupHistory({ agentDir, retentionDays: 3, onWarning });
-  return onWarning.mock.calls.flat();
-}
 
 describe("the record of a saved session", () => {
   it.each(["export", "", "."])("is not taken for one of the store when it is named '%s.record'", async (stem) => {
@@ -65,6 +59,7 @@ describe("the record of a saved session", () => {
     ["has a last note that was cut off", process4DaysAgo.trimEnd()],
     ["has an empty line", process4DaysAgo.replace("\n", "\n\n")],
     ["has a completion time that no clock gives", `${jsonl({ pid: 1 })}{"completedAt":${"9".repeat(400)}}\n`],
+    ["has a completion time that is no date", jsonl({ pid: 1 }, { completedAt: 8.64e15 + 1 })],
   ])("is kept with its session, after a warning, when it %s", async (_what, notes) => {
     const agentDir = await makeTempDir();
     const { file } = await writtenSession(agentDir);
@@ -87,7 +82,62 @@ describe("the record of a saved session", () => {
   });
 });
 
+describe("createHistoryStore", () => {
+  it.skipIf(process.platform === "win32").each([
+    ["taskcrew", ownDirOf],
+    ["taskcrew/history", historyDirOf],
+  ])("leaves the access rights of a directory that took the place of %s as they are", async (_name, dirOf) => {
+    const agentDir = await makeTempDir();
+    const store = createHistoryStore({ agentDir, onWarning: vi.fn() });
+    await store.startSession();
+    await rename(dirOf(agentDir), `${dirOf(agentDir)}-moved`);
+    await mkdir(historyDirOf(agentDir), { recursive: true });
+    await openToEveryone(dirOf(agentDir));
+
+    expect(await store.startSession()).toBeUndefined();
+
+    expect(await exposedIn(dirOf(agentDir))).toEqual([dirOf(agentDir)]);
+  });
+
+  it("starts no session and does not warn once it is cancelled", async () => {
+    const agentDir = await makeTempDir();
+    const onWarning = vi.fn();
+
+    expect(await createHistoryStore({ agentDir, onWarning }).startSession(AbortSignal.abort())).toBeUndefined();
+
+    expect(onWarning).not.toHaveBeenCalled();
+    expect(await readdir(agentDir)).toEqual([]);
+  });
+
+  it("warns once, without a claim about the tasks whose sessions it can start later", async () => {
+    const agentDir = await makeTempDir();
+    const onWarning = vi.fn();
+    const store = createHistoryStore({ agentDir, onWarning });
+    await writeFile(ownDirOf(agentDir), "Not a directory.");
+    expect([await store.startSession(), await store.startSession()]).toEqual([undefined, undefined]);
+
+    await rm(ownDirOf(agentDir));
+
+    expect(await store.startSession()).toBeDefined();
+    const warning = expect.stringMatching(/one or more tasks of this call run without saving/);
+    expect(onWarning.mock.calls).toEqual([[warning]]);
+  });
+});
+
 describe("cleanupHistory", () => {
+  it("leaves an empty file for a session that it removes", async () => {
+    const agentDir = await makeTempDir();
+    const { file } = await writtenSession(agentDir);
+    await writeFile(recordOf(file), jsonl({ pid: process.pid }, { completedAt: Date.now() - 4 * DAY_MS }));
+
+    expect(await warningsOfCleanup(agentDir)).toEqual([]);
+    expect(await warningsOfCleanup(agentDir)).toEqual([]);
+
+    const marker = basename(file).replace(/\.jsonl$/, ".expired");
+    expect(await readdir(historyDirOf(agentDir))).toEqual([marker]);
+    expect(await readFile(join(historyDirOf(agentDir), marker), "utf8")).toBe("");
+  });
+
   it("closes storage that was opened to other users before it removes anything", async () => {
     const agentDir = await makeTempDir();
     await writtenSession(agentDir);
@@ -242,7 +292,7 @@ describe("runAgent with a history store", suiteTimeout, () => {
   it.skipIf(process.platform === "win32")("leaves the session of a child that outlives cleanup open", async () => {
     const standIn = await standInPi([{ ready: true }, { hang: true }]);
     await refuseTermination({ ...standIn, leafPidFile: join(standIn.dir, "pi.pid") });
-    const session = { file: "unused.jsonl", record: "unused.record", usedBy: vi.fn(), complete: vi.fn() };
+    const session = fakeHistorySession();
     const { running, abort } = await startUntilReady(standIn, { history: { startSession: async () => session } });
 
     abort();
@@ -255,16 +305,16 @@ describe("runAgent with a history store", suiteTimeout, () => {
   it("starts no child when it is cancelled while the session is being prepared", async () => {
     const standIn = await replying();
     const controller = new AbortController();
-    const complete = vi.fn(async () => {});
+    const session = fakeHistorySession();
     const startSession = async () => {
       controller.abort();
-      return { file: "unused.jsonl", record: "unused.record", usedBy: vi.fn(), complete };
+      return session;
     };
 
     const result = await runAgent(runOptions(standIn, { signal: controller.signal, history: { startSession } }));
 
     expect(result.status).toBe("cancelled");
     expect(existsSync(standIn.invocationFile)).toBe(false);
-    expect(complete).toHaveBeenCalledOnce();
+    expect(session.complete).toHaveBeenCalledOnce();
   });
 });

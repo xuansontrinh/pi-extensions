@@ -153,15 +153,15 @@ it.each(outcomes)(
 
 const partial: RunResult = { status: "cancelled", usage: completed("").usage, partialOutput: "The finding" };
 const redactSaved = rewriteResults("message_end", () => REDACTED);
-it.each<[status: string, received: string, result: RunResult, shown: string, extensions: ExtensionFactory[]]>([
-  ["✓ Completed", "The finding", completed("The finding"), WITHHELD, []],
-  ["✗ Failed", "The finding", failed("The finding"), WITHHELD, []],
-  ["✓ Completed", REDACTED, completed("The finding"), WITHHELD, [redactSaved]],
-  ["⊘ Cancelled", "Cancelled before completion.", partial, "", []],
+it.each<[status: string, received: string, result: RunResult, saysSo: boolean, extensions: ExtensionFactory[]]>([
+  ["✓ Completed", "The finding", completed("The finding"), true, []],
+  ["✗ Failed", "The finding", failed("The finding"), true, []],
+  ["✓ Completed", REDACTED, completed("The finding"), true, [redactSaved]],
+  ["⊘ Cancelled", "Cancelled before completion.", partial, false, []],
 ])(
   "a task of another tool on the board is '%s' without its reply in an open and a new view if the parent gets '%s'",
   { timeout: 40_000 },
-  async (status, received, result, shown, extensions) => {
+  async (status, received, result, saysSo, extensions) => {
     const { pi } = await openSavedPi({ extensions: [delegatingRead, ...extensions] });
     await pi.delegate([{ path: "Review auth,Review billing" }], 2);
     await pi.report("Review auth", undefined, "The finding");
@@ -170,7 +170,7 @@ it.each<[status: string, received: string, result: RunResult, shown: string, ext
     async function expectOutcome() {
       const opened = await press(pi);
       expect(opened).toContain(status);
-      expect(opened).toContain(shown);
+      expect(opened.includes(WITHHELD)).toBe(saysSo);
       expect(opened).not.toContain("The finding");
     }
     await pi.finish("Review auth", result);

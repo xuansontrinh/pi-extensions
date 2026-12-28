@@ -8,7 +8,7 @@ import {
   wrapTextWithAnsi,
   type KeybindingsManager,
 } from "@earendil-works/pi-tui";
-import { loadConfig, saveConfig, settingsFile, UntrustedSettings, type SettingsChange } from "./config.js";
+import { readConfig, saveConfig, settingsFile, UntrustedSettings, type SettingsChange } from "./config.js";
 import { brand, capitalize, cutText, nameKey, padText, printable, rule, spread, type Colors } from "./renderer.js";
 import { BOARD_LIMITS, BOARD_MODES, BOARD_ORDERS, type SubagentConfig } from "./types.js";
 
@@ -102,9 +102,8 @@ const SECTIONS: { name: string; settings: Setting[] }[] = [
 ];
 const SETTINGS = SECTIONS.flatMap(({ settings }) => settings);
 
-const EDIT_HELP = "Enter a positive whole number. Esc keeps the previous value.";
-const INVALID_NUMBER = "Enter a positive whole number. Nothing was saved.";
-const HELP_TEXTS = [...SETTINGS.map(({ help }) => help), EDIT_HELP, `✗ ${INVALID_NUMBER}`];
+const EDIT_HELP = "Enter a positive whole number.";
+const INVALID_NUMBER = `${EDIT_HELP} Nothing was saved.`;
 /** The widths of the marker and the label. The narrow ones leave more room for the values. */
 const WIDE_COLUMNS = [3, 26] as const;
 const NARROW_COLUMNS = [2, 20] as const;
@@ -130,6 +129,8 @@ export interface SettingsOptions {
   /** Called when there is more to draw, because the file has been read or written. */
   onChange(): void;
   onClose(): void;
+  /** Called with the reason if a change turns out not to be saved once the user has left. */
+  onLateRefusal(reason: string): void;
 }
 
 function shortPath(path: string): string {
@@ -137,14 +138,28 @@ function shortPath(path: string): string {
   return path.startsWith(home) ? `~${sep}${path.slice(home.length)}` : path;
 }
 
-/** A panel that shows the settings and saves each change at once. */
-export function openSettings({ agentDir, height, theme, keybindings, onSaved, onChange, onClose }: SettingsOptions) {
+export function openSettings({
+  agentDir,
+  height,
+  theme,
+  keybindings,
+  onSaved,
+  onChange,
+  onClose,
+  onLateRefusal,
+}: SettingsOptions) {
   let config: SubagentConfig | undefined;
   let selected = 0;
-  /** While a number is edited. */
   let field: Input | undefined;
+  /** The numbers that the user has confirmed, until they are saved or refused. */
+  const unsavedNumbers = new Map<Setting, number>();
   let error = "";
   let isSaved = false;
+  let isClosed = false;
+
+  const [cancelKey] = keybindings.getKeys("tui.select.cancel");
+  const editHelp = EDIT_HELP + (cancelKey ? ` ${nameKey(cancelKey)} keeps the previous value.` : "");
+  const helpTexts = [...SETTINGS.map(({ help }) => help), editHelp, `✗ ${INVALID_NUMBER}`];
 
   const accent = (text: string) => theme.fg("accent", text);
   const muted = (text: string) => theme.fg("muted", text);
@@ -154,7 +169,7 @@ export function openSettings({ agentDir, height, theme, keybindings, onSaved, on
     error = printable((reason as Error).message);
   };
   /** One change after the other, so that none is lost and each choice follows the one before it. */
-  let pending = loadConfig({ agentDir })
+  let pending = readConfig({ agentDir })
     .then((loaded) => void (config = loaded), fail)
     .then(onChange);
 
@@ -167,16 +182,16 @@ export function openSettings({ agentDir, height, theme, keybindings, onSaved, on
         isSaved = true;
       })
       .catch((reason: unknown) => {
-        // What another user wrote meanwhile stays untrusted, even once the file is closed to them.
         if (reason instanceof UntrustedSettings) {
           config = { ...config!, history: { problem: reason.message, ...config!.history } };
         }
         fail(reason);
+        if (isClosed) onLateRefusal(error);
       })
       .then(onChange);
   }
 
-  function submit(text: string, { set }: Setting) {
+  function submit(text: string, setting: Setting) {
     const value = Number(text);
     if (!/^\s*\d+\s*$/.test(text) || value < 1 || !Number.isSafeInteger(value)) {
       error = INVALID_NUMBER;
@@ -184,7 +199,11 @@ export function openSettings({ agentDir, height, theme, keybindings, onSaved, on
     }
     field = undefined;
     error = "";
-    save(() => set!(value));
+    unsavedNumbers.set(setting, value);
+    save(() => setting.set!(value));
+    pending = pending.then(() => {
+      if (unsavedNumbers.get(setting) === value) unsavedNumbers.delete(setting);
+    });
   }
 
   function drawHints(hints: Hint[], width: number): string {
@@ -232,10 +251,10 @@ export function openSettings({ agentDir, height, theme, keybindings, onSaved, on
   /** The help keeps the height of the longest text, so that nothing moves with the selection. */
   function drawHelp(width: number): string[] {
     const wrap = (text: string) => wrapTextWithAnsi(text, width);
-    const reserved = Math.max(...HELP_TEXTS.map((text) => wrap(text).length));
+    const reserved = Math.max(...helpTexts.map((text) => wrap(text).length));
     const lines = error
       ? wrap(`✗ ${error}`).map((line) => theme.fg("error", line))
-      : wrap(field ? EDIT_HELP : SETTINGS[selected]!.help).map(muted);
+      : wrap(field ? editHelp : SETTINGS[selected]!.help).map(muted);
     return [...lines, ...Array<string>(Math.max(0, reserved - lines.length)).fill("")];
   }
 
@@ -311,7 +330,10 @@ export function openSettings({ agentDir, height, theme, keybindings, onSaved, on
     handleInput(data: string): void {
       const matches = (action: SelectAction) => keybindings.matches(data, action);
       if (matches("tui.select.cancel")) {
-        if (!field) return onClose();
+        if (!field) {
+          isClosed = true;
+          return onClose();
+        }
         field = undefined;
         error = "";
         return;
@@ -333,7 +355,7 @@ export function openSettings({ agentDir, height, theme, keybindings, onSaved, on
       if (setting.next) return save(setting.next);
       field = new Input({ prompt: "" });
       field.focused = true;
-      field.setValue(setting.shown(config));
+      field.setValue(`${unsavedNumbers.get(setting) ?? setting.shown(config)}`);
     },
   };
 }

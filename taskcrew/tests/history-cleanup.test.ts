@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { appendFile, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { appendFile, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanupHistory } from "../src/history-cleanup.js";
 import {
+  becomeOtherUser,
   DAY_MS,
   historyDirOf,
   historyHome,
@@ -14,6 +14,7 @@ import {
   recordOf,
   replyTo,
   RPC_AGENT,
+  warningsOfCleanup,
   writtenSession,
 } from "./support/history.js";
 import { patient } from "./support/inspection.js";
@@ -33,7 +34,6 @@ afterEach(() => {
 });
 
 describe("expired child sessions at startup", slow, () => {
-  /** Kills a parent during its task, and returns the task's session and the children it left. */
   async function interruptTask(home: Awaited<ReturnType<typeof historyHome>>) {
     home.hold("Review auth");
     const parent = await home.openParent();
@@ -45,7 +45,10 @@ describe("expired child sessions at startup", slow, () => {
   it.each([
     ["14 days by default", 14, {}],
     ["the configured 3 days", 3, { retentionDays: 3 }],
-  ])("are removed %s after completion, whenever they were started or read", async (_name, days, retention) => {
+  ])("are removed %s after completion, whenever they were changed or read", async (_name, days, retention) => {
+    const setTimes = async (file: string, day: number) => {
+      for (const path of [file, recordOf(file)]) await utimes(path, onDay(day), onDay(day));
+    };
     const completionDay = 10;
     const home = await historyHome({ history: { enabled: true, ...retention } });
     const release = home.hold("Review auth");
@@ -56,16 +59,13 @@ describe("expired child sessions at startup", slow, () => {
     release();
     expect(await delegated).toEqual({ text: replyTo("Review auth"), isError: false });
     await parent.close();
-    // The file system has its own clock, which the shifted one does not move.
-    const completedAt = onDay(completionDay);
-    await utimes(file, completedAt, completedAt);
 
+    await setTimes(file, 0);
     home.setDay(completionDay + days - 1);
     await home.restart();
     expect(existsSync(file)).toBe(true);
 
-    const { mtime } = await stat(file);
-    await utimes(file, onDay(completionDay + days), mtime);
+    await setTimes(file, completionDay + days);
     home.setDay(completionDay + days + 1);
     await home.restart();
     expect(existsSync(file)).toBe(false);
@@ -178,13 +178,11 @@ describe("cleanupHistory", () => {
     return session.file;
   }
 
-  /** Runs the cleanup on a later day, and returns its warnings. */
   async function cleanUpAfter(days: number, agentDir: string) {
-    const onWarning = vi.fn<(message: string) => void>();
     vi.setSystemTime(onDay(days));
-    await cleanupHistory({ agentDir, retentionDays: 3, onWarning });
+    const warnings = await warningsOfCleanup(agentDir);
     vi.useRealTimers();
-    return onWarning.mock.calls.flat();
+    return warnings;
   }
 
   it("removes a session once its days are over, but not one that is still running", async () => {
@@ -230,7 +228,6 @@ describe("cleanupHistory", () => {
     ["holds more than its notes", [{ ...ownProcess, job: "export" }, completion]],
     ["names a negative process ID", [{ pid: -1 }, completion]],
     ["names process ID 0", [{ pid: 0 }, completion]],
-    // Windows has the widest process IDs, of 32 bits.
     ["names a process ID that no system gives", [{ pid: 2 ** 32 }, completion]],
     ["names such a process ID without a completion", [{ pid: 2 ** 32 }]],
     ["repeats its completion", [ownProcess, completion, completion]],
@@ -250,13 +247,16 @@ describe("cleanupHistory", () => {
 
   it("keeps an interrupted session when the system does not tell whether its process is running", async () => {
     const agentDir = await makeTempDir();
-    const { file } = await writtenSession(agentDir);
-    vi.spyOn(process, "kill").mockImplementation(() => {
-      throw Object.assign(new Error("Not permitted"), { code: "EPERM" });
+    const { file, usedBy } = await writtenSession(agentDir);
+    const child = 4_000_000_000;
+    usedBy(child);
+    const kill = vi.spyOn(process, "kill").mockImplementation((pid) => {
+      throw Object.assign(new Error("No answer"), { code: pid === child ? "EPERM" : "ESRCH" });
     });
 
     expect(await cleanUpAfter(4, agentDir)).toEqual([]);
 
+    expect(kill).toHaveBeenCalledWith(child, 0);
     expect(existsSync(file)).toBe(true);
   });
 
@@ -276,8 +276,7 @@ describe("cleanupHistory", () => {
   it.skipIf(windows)("warns and removes nothing when another user owns its storage", async () => {
     const agentDir = await makeTempDir();
     const file = await completedSession(agentDir);
-    // Only root can give a directory away, so this user becomes another one instead.
-    vi.spyOn(process, "getuid").mockReturnValue(process.getuid!() + 1);
+    becomeOtherUser();
 
     expect(await cleanUpAfter(4, agentDir)).toEqual([historyWarning]);
 

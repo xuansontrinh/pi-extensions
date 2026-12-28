@@ -124,12 +124,16 @@ sequenceDiagram
 - **Settings.** [Settings](README.md#settings) has the contract. A session loads the file once, when it is first needed.
   After a change in the settings view, `index.ts` hands the saved configuration to the same tool, scheduler and board, so
   that no queue is replaced. `saveConfig` checks and changes the file as it is by then, and replaces it only once the new
-  one is complete. Links lead to the same place as before, and the access rights stay.
+  one is complete. A lock file next to it keeps other Pi processes from saving between the last comparison and the
+  replacement. Links lead to the same place as before, and the access rights stay.
 - **History.** [History and privacy](README.md#history-and-privacy) has the contract. The child Pi writes its own native
   session, and the parent only notes in a `.record` file next to it which processes use it and when the task ended. Cleanup
-  needs this record, and keeps the session if anything is uncertain. The parent's session holds an entry with the file of
-  each task, so its branches decide which history is shown. The files are outside the directories in which Pi looks for
+  needs this record, and keeps the session if anything is uncertain. It leaves an empty `.expired` file, the only proof
+  that a session expired, because forks and later settings cannot tell. The parent's session holds an entry with the file
+  of each task, so its branches decide which history is shown. The files are outside the directories in which Pi looks for
   sessions. A failed write in the child is Pi's to handle, and TaskCrew does not wrap its session writer.
+- **Task numbers.** The parent's session notes the numbers of a call when its first task reports, so that they are not
+  given again if Pi is killed before the result is saved.
 - **Results.** [Call the tool](README.md#call-the-tool) has the contract for replies and size limits. `src/tool.ts`
   builds what the parent receives and the task details; the display reads both and changes neither.
 - **Child events.** `src/events.ts` checks messages of known roles against Pi's message types, also those in the summaries
@@ -138,6 +142,14 @@ sequenceDiagram
   fresh reply, but only execution events count as tool activity on display. Only a `message_end` delivers a reply and its
   usage. A run summary arrives after the replies, so its last tool result counts unless the latest delivered reply is
   among those that the summary lists after it.
+- **Tool activity.** [Task numbers and limits](README.md#task-numbers-and-limits) has the contract.
+  `src/execution-state.ts` keeps one list per task, in the order of the starts: the newest calls, and older ones only
+  while they run. The board and the list name those that run, or else the last one to end, which is kept apart from that
+  list because it can be an older one. `src/activity.ts` describes a call once, when its start is recorded, and not again
+  for each drawing. It parses Bash with `unbash`, and describes a command only if none of its words depend on running it
+  and the parser reports no error. The inspector adds the calls from the saved history, matched by their place, so that each
+  is listed once. Pi saves the results of calls that ran at once only after the last one has ended, so a saved call can
+  lack its result until then.
 - **Transcript.** The conversation holds a fixed label for each call and one group of results per parent turn; progress
   goes to a widget above the editor. `index.ts` adds the group in Pi's `turn_end`; [src/transcript.ts](src/transcript.ts)
   finds what belongs in it, live and restored, and [src/renderer.ts](src/renderer.ts) draws it.

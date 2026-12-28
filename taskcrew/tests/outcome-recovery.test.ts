@@ -3,6 +3,7 @@ import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
 import { completed, failed } from "./support/delegation.js";
 import {
+  blockTask,
   countsIn,
   expectOneGroup,
   openPi,
@@ -162,12 +163,7 @@ describe("the outcome record of a call", { timeout: 30_000 }, () => {
   });
 
   it("that is lost is told from calls that were blocked or failed before they ran", async () => {
-    const blockBilling: ExtensionFactory = (pi) => {
-      pi.on("tool_call", ({ input }) =>
-        "task" in input && input.task === "Review billing" ? { block: true, reason: "Blocked by policy" } : undefined,
-      );
-    };
-    const session = await openSavedPi({ extensions: [blockBilling] });
+    const session = await openSavedPi({ extensions: [blockTask("Review billing")] });
     const records = interceptRecords(session, FIRST, () => null);
     const unknownAgent = { agent: "nobody", task: "Review cache" };
     await session.pi.delegate([scout(FIRST), scout("Review billing"), unknownAgent, scout("Review docs")], 2);
@@ -188,10 +184,7 @@ describe("the outcome record of a call", { timeout: 30_000 }, () => {
 });
 
 it("a blocked call keeps its text and the next outcome if its error flag cannot be read when recorded", async () => {
-  const blockFirst: ExtensionFactory = (pi) => {
-    pi.on("tool_call", ({ input }) =>
-      "task" in input && input.task === tasks[0] ? { block: true, reason: "Blocked by policy" } : undefined,
-    );
+  const spoilFlag: ExtensionFactory = (pi) => {
     const setFlag = (message: object, flag: PropertyDescriptor) => {
       if ("toolCallId" in message && message.toolCallId === "call-1") {
         Object.defineProperty(message, "isError", { configurable: true, ...flag });
@@ -201,7 +194,7 @@ it("a blocked call keeps its text and the next outcome if its error flag cannot 
     pi.on("message_start", ({ message }) => setFlag(message, unreadable));
     pi.on("message_end", ({ message }) => setFlag(message, { value: true }));
   };
-  const pi = await openPi(await scoutHome(), { extensions: [blockFirst] });
+  const pi = await openPi(await scoutHome(), { extensions: [blockTask(tasks[0]!), spoilFlag] });
   await pi.delegate(overlappingCalls.slice(0, 2), 1);
   await finishAll(pi);
 

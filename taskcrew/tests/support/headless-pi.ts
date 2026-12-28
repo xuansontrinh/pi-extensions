@@ -1,15 +1,12 @@
 import { fauxAssistantMessage, fauxProvider, type fauxToolCall } from "@earendil-works/pi-ai";
 import {
-  createAgentSessionFromServices,
-  createAgentSessionServices,
   getAgentDir,
-  ModelRuntime,
   SessionManager,
   type AgentSessionEvent,
   type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
 import { onTestFinished } from "vitest";
-import { PARENT_REPLY } from "./display.js";
+import { createOfflineSession, PARENT_REPLY } from "./display.js";
 
 /** Continues a saved session without a terminal. Its model makes the calls and then replies. */
 export async function promptHeadless(
@@ -18,16 +15,13 @@ export async function promptHeadless(
   { extensions, mode = "print" }: { extensions: ExtensionFactory[]; mode?: "print" | "rpc" },
 ): Promise<AgentSessionEvent[]> {
   const model = fauxProvider();
-  const modelRuntime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
-  modelRuntime.registerNativeProvider(model.provider);
   const sessionManager = SessionManager.open(file);
-  const services = await createAgentSessionServices({
+  const { session } = await createOfflineSession(model, {
     cwd: sessionManager.getCwd(),
     agentDir: getAgentDir(),
-    modelRuntime,
-    resourceLoaderOptions: { noExtensions: true, extensionFactories: extensions },
+    sessionManager,
+    extensions,
   });
-  const { session } = await createAgentSessionFromServices({ services, sessionManager, model: model.getModel() });
   onTestFinished(() => session.dispose());
   const events: AgentSessionEvent[] = [];
   session.subscribe((event) => void events.push(event));

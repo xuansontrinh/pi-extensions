@@ -8,8 +8,16 @@ import {
   type Component,
   type TUI,
 } from "@earendil-works/pi-tui";
-import type { BoardSettings, ThinkingLevel, ToolActivity, Usage } from "./types.js";
-import { FINAL_STATUSES, finalizedCall, type CallResult, type VerifiedReply } from "./verification.js";
+import type { BoardSettings, LastTool, ThinkingLevel, ToolActivity, Usage } from "./types.js";
+import {
+  FINAL_STATUSES,
+  finalizedCall,
+  listIn,
+  tryRead,
+  valueIn,
+  type CallResult,
+  type VerifiedReply,
+} from "./verification.js";
 
 export {
   describeCall,
@@ -40,6 +48,7 @@ export interface TaskView {
   usage: Usage;
   tools: ToolActivity[];
   toolCount?: number;
+  lastTool?: LastTool;
   output: string;
   error?: string;
   /** The file in which the child saves its session, and since when, if it does. */
@@ -49,7 +58,9 @@ export interface TaskView {
 }
 
 /** What is saved of a finished task, without its progress. Sessions saved by older versions have no numbers. */
-export type TaskResult = Omit<TaskView, "id" | "tools" | "toolCount" | "history" | "isRestored"> & { number?: number };
+export type TaskResult = Omit<TaskView, "id" | "tools" | "toolCount" | "lastTool" | "history" | "isRestored"> & {
+  number?: number;
+};
 
 export type Colors = Pick<Theme, "fg" | "bg" | "bold">;
 export const NO_COLORS: Colors = { fg: (_color, text) => text, bg: (_color, text) => text, bold: (text) => text };
@@ -80,8 +91,8 @@ const TOOL_COLORS: Record<ToolActivity["state"], ThemeColor> = {
 const PREVIEW_LINES = 2;
 /** What a tool call does is not cut shorter than this to show its time. */
 const MIN_ACTION_WIDTH = 8;
-/** Fits "Run tests". A short row leaves the calls out rather than cut a longer activity to less than this. */
-const MIN_ACTIVITY_WIDTH = 9;
+/** Fits "▶ Run tests". A short row leaves the calls out rather than cut a longer activity to less than this. */
+const MIN_ACTIVITY_WIDTH = 11;
 /** With room for this many tasks, the live area leaves some out rather than the lines between its parts. */
 const MIN_ROWS_FOR_RULES = 8;
 /** Which tasks the live area keeps when it has no room for all of them. */
@@ -135,11 +146,18 @@ export function spread(left: string, right: string, width: number): string | und
 const statusText = (status: TaskStatus) => `${ICONS[status]} ${capitalize(status)}`;
 export const drawStatus = (status: TaskStatus, theme: Colors) => theme.fg(STATUS_COLORS[status], statusText(status));
 
-const actionOf = ({ label, name }: ToolActivity) => oneLine(printable(label ?? name), 200);
+const actionOf = ({ label, name }: LastTool) => oneLine(printable(label ?? name), 200);
+
+/** As the parent observed it, or else as Pi measured it. The end of a finished call can be unknown. */
+function callTime(tool: ToolActivity, now: number): string {
+  const { state, endedAt, durationMs } = tool;
+  const observed = state === "running" || endedAt !== undefined ? elapsedTime(tool, now) : "";
+  return observed || (durationMs === undefined ? "" : formatDuration(durationMs));
+}
 
 export function toolLine(tool: ToolActivity, width: number, theme: Colors, now: number): string {
   const mark = theme.fg(TOOL_COLORS[tool.state], TOOL_MARKS[tool.state]);
-  const time = elapsedTime(tool, now);
+  const time = callTime(tool, now);
   const room = width - 3 - time.length;
   if (!time || room < MIN_ACTION_WIDTH) return `${mark} ${cutText(actionOf(tool), width - 2)}`;
   return `${mark} ${padText(cutText(actionOf(tool), room), room)} ${theme.fg("muted", time)}`;
@@ -185,7 +203,7 @@ function metaLine(view: TaskResult, now: number, calls = ""): string {
     .join(" · ");
 }
 
-const titlePart = (title: unknown, max = 80) => (title ? ` — ${oneLine(String(title), max)}` : "");
+const titlePart = (title: string | undefined) => (title ? ` — ${oneLine(title, 80)}` : "");
 const numberPart = (number: string | number | undefined) => (number === undefined ? "" : ` #${number}`);
 
 const runningTools = ({ tools }: TaskView) =>
@@ -203,15 +221,26 @@ export function renderProgress(views: readonly TaskView[], { now }: { now: numbe
       `${ICONS[view.status]} ${printable(view.agent)} ${view.status}`,
       view.title ? "" : numberPart(view.id),
       tools && ` (${oneLine(tools, 30)})`,
-      titlePart(oneLine(printable(view.title ?? ""), 80)),
+      titlePart(printable(view.title ?? "")),
     ].join("");
     return printable([label, metaLine(view, now, callsOf(view))].filter(Boolean).join(" · "));
   });
 }
 
+/** What a running task does, or did last. A retry can drop calls that never ended, which leaves neither. */
+function currentTool(view: TaskView): { state: ToolActivity["state"]; action: string } | undefined {
+  const { status, lastTool } = view;
+  if (status !== "running") return undefined;
+  const running = runningTools(view);
+  if (running) return { state: "running", action: running };
+  return lastTool && { state: lastTool.state, action: actionOf(lastTool) };
+}
+
 /** What is known of the work on a task. One that was cancelled normally has no error, so no reason. */
 function activityOf(view: TaskView): string {
-  if (view.status === "running") return runningTools(view);
+  const tool = currentTool(view);
+  if (tool) return `${TOOL_MARKS[tool.state]} ${tool.action}`;
+  if (view.status === "running") return countCalls(view) === 0 ? "Waiting for first activity" : "";
   if (view.status === "queued") return "Waiting for a slot";
   if (view.status === "completed") return "Finished";
   if (view.status === "unknown") return "Outcome not recorded";
@@ -307,12 +336,17 @@ export function drawTask(
 ): string[] {
   const muted = (text: string) => theme.fg("muted", text);
   const start = (text: string, width: number) => padText(cutText(text, width), width);
+  const tool = currentTool(view);
+  const drawActivity = (text: string) => {
+    const mark = tool ? theme.fg(TOOL_COLORS[tool.state], text.slice(0, 1)) : "";
+    return mark + theme.fg("text", tool ? text.slice(1) : text);
+  };
   const draw: Record<Field, (width: number) => string> = {
     status: (width) => theme.fg(STATUS_COLORS[view.status], start(statusText(view.status).slice(0, width), width)),
     // The number is what tells the task apart, so only the title is cut.
     title: (width) => theme.bold(start(cutText(nameOf(view), width - number.length) + number, width)),
     agent: (width) => muted(start(view.title ? oneLine(printable(view.agent), 80) : "", width)),
-    activity: (width) => theme.fg("text", start(activityOf(view), width)),
+    activity: (width) => drawActivity(start(activityOf(view), width)),
     calls: (width) => muted(callsOf(view).padStart(width)),
     time: (width) => muted(elapsedTime(view, now).padStart(width)),
   };
@@ -379,18 +413,14 @@ export function renderCall(
   args: Record<string, unknown>,
   { expanded, numbers = [], shown }: CallLabel & { expanded: boolean },
 ): string[] {
-  const requests: unknown[] = Array.isArray(args.tasks) ? args.tasks : [args];
+  const requests = listIn(args, "tasks") ?? [args];
   const lines = requests.slice(0, shown).flatMap((request, index) => {
-    const { agent = "…", title, task = "…", model, thinkingLevel } = (request ?? {}) as Record<string, unknown>;
-    const label = `Crew member ${agent}${titlePart(title) || numberPart(numbers[index])}`;
+    const textOf = (key: string) => tryRead(() => String(valueIn(request, key) ?? "")) ?? "";
+    const label = `Crew member ${textOf("agent") || "…"}${titlePart(textOf("title")) || numberPart(numbers[index])}`;
     if (!expanded) return [label];
+    const [model, thinkingLevel] = [textOf("model"), textOf("thinkingLevel")];
     const settings = [model, thinkingLevel && `thinking ${thinkingLevel}`].filter(Boolean).map((text) => ` · ${text}`);
-    return [
-      `${label}${settings.join("")}`,
-      ...String(task)
-        .split("\n")
-        .map((line) => `  ${line}`),
-    ];
+    return [`${label}${settings.join("")}`, ...(textOf("task") || "…").split("\n").map((line) => `  ${line}`)];
   });
   return lines.map(printable);
 }
@@ -513,7 +543,6 @@ export function renderLive(
   ];
 }
 
-/** How many tasks the live area lists in a terminal of the given height. */
 const automaticRows = (lines: number) => (lines < 15 ? 2 : lines < 25 ? 4 : lines < 40 ? 5 : lines < 60 ? 6 : 10);
 
 export function refreshElapsedTimes(tui: TUI): () => void {

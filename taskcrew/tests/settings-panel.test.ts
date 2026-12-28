@@ -1,17 +1,19 @@
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { chmod, link, readdir, rename, rm, stat, symlink } from "node:fs/promises";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmod, link, mkdir, readdir, rm, stat, symlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { KeybindingsManager, TUI_KEYBINDINGS, visibleWidth, type KeybindingsConfig } from "@earendil-works/pi-tui";
 import { describe, expect, it, vi } from "vitest";
-import { DEFAULT_CONFIG, saveConfig, type SettingsChange } from "../src/config.js";
+import { DEFAULT_CONFIG, loadConfig, saveConfig, type SettingsChange } from "../src/config.js";
+import { powershellPath } from "../src/process-ownership.js";
 import { NO_COLORS } from "../src/renderer.js";
 import { openSettings } from "../src/settings.js";
 import type { SubagentConfig } from "../src/types.js";
 import { ENTER } from "./support/activity.js";
 import { closeSettings, openToEveryone, ownDirOf, settingsOf } from "./support/history.js";
 import { KEYS, patient, plain } from "./support/inspection.js";
+import { canDenyAccess, denyAccess, linkSettings, settingsHome, writeSettings } from "./support/settings.js";
 import { makeTempDir, writeFileIn } from "./support/temp-dir.js";
 
 /** Files that seem to belong to another user, because only root can give one away. */
@@ -26,7 +28,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 });
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
-  return { ...actual, writeFileSync: vi.fn(actual.writeFileSync) };
+  return { ...actual, renameSync: vi.fn(actual.renameSync), writeFileSync: vi.fn(actual.writeFileSync) };
 });
 
 const windows = process.platform === "win32";
@@ -36,19 +38,6 @@ const full: SettingsChange = { board: { mode: "full" } };
 const letOthersWrite = (agentDir: string) =>
   windows ? openToEveryone(ownDirOf(agentDir)) : chmod(settingsOf(agentDir), 0o666);
 
-/** Moves the settings elsewhere and links to them. */
-async function linkSettings(file: string) {
-  const target = join(await makeTempDir(), "dotfile.json");
-  await rename(file, target);
-  await symlink(target, file);
-  return target;
-}
-
-async function homeWith(settings: object) {
-  const agentDir = await makeTempDir();
-  const file = await writeFileIn(agentDir, "taskcrew/settings.json", JSON.stringify(settings));
-  return { agentDir, file };
-}
 const savedIn = (agentDir: string) => JSON.parse(readFileSync(settingsOf(agentDir), "utf8"));
 
 describe("saveConfig", () => {
@@ -65,13 +54,13 @@ describe("saveConfig", () => {
   });
 
   it("does not make settings trusted that were not when they were loaded", async () => {
-    const { agentDir } = await homeWith({ history: { enabled: true } });
+    const { agentDir } = await settingsHome({ history: { enabled: true } });
     const problem = "other users could change them";
 
     expect((await saveConfig({ agentDir, change: full, problem })).history.problem).toBe(problem);
   });
 
-  type Home = Awaited<ReturnType<typeof homeWith>>;
+  type Home = Awaited<ReturnType<typeof settingsHome>>;
   const everywhere: [string, RegExp, (home: Home) => unknown][] = [
     ["other users can change it", /other users can change/, ({ agentDir }) => letOthersWrite(agentDir)],
   ];
@@ -94,7 +83,7 @@ describe("saveConfig", () => {
   it.each(windows ? everywhere : [...everywhere, ...onUnix])(
     "refuses a file, and leaves it alone, if %s by now",
     async (_reason, refusal, distrust) => {
-      const home = await homeWith({ history: { enabled: true } });
+      const home = await settingsHome({ history: { enabled: true } });
       const before = readFileSync(home.file, "utf8");
       await distrust(home);
 
@@ -108,7 +97,7 @@ describe("saveConfig", () => {
   it.each(windows ? ["itself"] : ["itself", "behind a link"])(
     "keeps the settings, and leaves nothing else, if the disk is full: the file %s",
     async (place) => {
-      const { agentDir, file } = await homeWith({ theme: "teal" });
+      const { agentDir, file } = await settingsHome({ theme: "teal" });
       const target = place === "itself" ? file : await linkSettings(file);
       vi.mocked(writeFileSync).mockImplementationOnce((path) => {
         writeFileSync(path, "{");
@@ -123,7 +112,7 @@ describe("saveConfig", () => {
   );
 
   it.skipIf(windows)("keeps the access rights of the file", async () => {
-    const { agentDir, file } = await homeWith({});
+    const { agentDir, file } = await settingsHome({});
     const target = await linkSettings(file);
     const acl = process.platform === "linux" && existsSync("/usr/bin/setfacl");
     await chmod(target, 0o640);
@@ -140,8 +129,102 @@ describe("saveConfig", () => {
     expect(await rights()).toEqual(before);
   });
 
+  it.runIf(windows)("keeps the access rules that the user gave the file", async () => {
+    const { agentDir, file } = await settingsHome({});
+    const user = `${process.env.USERDOMAIN}\\${process.env.USERNAME}`;
+    await run("icacls.exe", [file, "/inheritance:r", "/grant:r", `${user}:F`, "*S-1-5-18:F", "*S-1-5-32-545:R"]);
+    const script =
+      "[IO.FileInfo]::new($env:CHECKED_PATH).GetAccessControl('Access').GetSecurityDescriptorSddlForm('Access')";
+    const rules = async () => {
+      const env = { ...process.env, CHECKED_PATH: file };
+      const { stdout } = await run(powershellPath(), ["-NoProfile", "-NonInteractive", "-Command", script], { env });
+      const [, isProtected, entries] = /^D:(P?)\w*(\(.*\))$/.exec(stdout.trim()) ?? [];
+      return { isProtected, entries };
+    };
+    const before = await rules();
+    expect(before).toEqual({ isProtected: "P", entries: expect.stringContaining(";;;BU)") });
+
+    await saveConfig({ agentDir, change: full });
+
+    expect(savedIn(agentDir)).toEqual(full);
+    expect(await rules()).toEqual(before);
+  });
+
+  it("keeps the changes of two saves at once", async () => {
+    const { agentDir } = await settingsHome({ history: { enabled: true } });
+
+    await Promise.all([
+      saveConfig({ agentDir, change: { history: { enabled: false } } }),
+      saveConfig({ agentDir, change: full }),
+    ]);
+
+    expect(savedIn(agentDir)).toEqual({ history: { enabled: false }, ...full });
+  });
+
+  it.each(["replaced", "created"])("keeps what another Pi saves just before the file is %s", async (how) => {
+    const agentDir = await makeTempDir();
+    if (how === "replaced") await writeSettings(agentDir, { history: { enabled: true } });
+    vi.mocked(writeFileSync).mockImplementationOnce((path, content, options) => {
+      writeFileSync(path, content, options);
+      writeFileSync(settingsOf(agentDir), '{"history":{"enabled":false}}', { mode: 0o600 });
+    });
+
+    const config = await saveConfig({ agentDir, change: full });
+
+    expect(config.history.enabled).toBe(false);
+    expect(savedIn(agentDir)).toEqual({ history: { enabled: false }, ...full });
+    expect(await readdir(ownDirOf(agentDir))).toEqual(["settings.json"]);
+  });
+
+  describe("while another Pi has the lock", () => {
+    async function lockedHome() {
+      const home = await settingsHome({ history: { enabled: true } });
+      const lock = `${home.file}.lock`;
+      writeFileSync(lock, "");
+      return { ...home, lock };
+    }
+
+    it("waits for it, and keeps what that one saves", async () => {
+      const { agentDir, file, lock } = await lockedHome();
+      vi.mocked(writeFileSync).mockClear();
+      const saving = saveConfig({ agentDir, change: full });
+      const attempts = () => vi.mocked(writeFileSync).mock.calls.filter(([path]) => path === lock);
+      await vi.waitFor(() => expect(attempts()).not.toEqual([]), patient);
+
+      writeFileSync(file, '{"history":{"enabled":false}}');
+      await rm(lock);
+
+      expect((await saving).history.enabled).toBe(false);
+      expect(savedIn(agentDir)).toEqual({ history: { enabled: false }, ...full });
+      expect(await readdir(ownDirOf(agentDir))).toEqual(["settings.json"]);
+    });
+
+    it("refuses, names the lock and leaves both files alone if it stays", async () => {
+      const { agentDir, file, lock } = await lockedHome();
+
+      await expect(saveConfig({ agentDir, change: full })).rejects.toThrow(lock);
+
+      expect(readFileSync(file, "utf8")).toBe('{"history":{"enabled":true}}');
+      expect((await readdir(ownDirOf(agentDir))).toSorted()).toEqual(["settings.json", "settings.json.lock"]);
+    });
+  });
+
+  it("has the lock while it replaces the file, and gives it back if that fails", async () => {
+    const { agentDir, file } = await settingsHome({});
+    let wasLocked = false;
+    vi.mocked(renameSync).mockImplementationOnce(() => {
+      wasLocked = existsSync(`${file}.lock`);
+      throw new Error("EPERM: the file is in use");
+    });
+
+    await expect(saveConfig({ agentDir, change: full })).rejects.toThrow(/EPERM/);
+
+    expect(wasLocked).toBe(true);
+    expect(await readdir(ownDirOf(agentDir))).toEqual(["settings.json"]);
+  });
+
   it("refuses to separate the file from another hard link", async () => {
-    const { agentDir, file } = await homeWith({});
+    const { agentDir, file } = await settingsHome({});
     await link(file, join(await makeTempDir(), "dotfile.json"));
 
     await expect(saveConfig({ agentDir, change: full })).rejects.toThrow(/more than one hard link/);
@@ -150,13 +233,8 @@ describe("saveConfig", () => {
   });
 
   it("keeps every digit of the numbers that it does not change", async () => {
-    const agentDir = await makeTempDir();
     const numbers = '"id":1234567890123456789,"list":[0.10,-0,1e400]';
-    const file = await writeFileIn(
-      agentDir,
-      "taskcrew/settings.json",
-      `{${numbers},"maxBatchSize":3.0,"board":{${numbers}}}`,
-    );
+    const { agentDir, file } = await settingsHome(`{${numbers},"maxBatchSize":3.0,"board":{${numbers}}}`);
 
     const { maxBatchSize } = await saveConfig({ agentDir, change: { ...full, maxConcurrency: 2 } });
 
@@ -167,19 +245,11 @@ describe("saveConfig", () => {
   });
 
   it("changes nothing if the file has become invalid since it was loaded", async () => {
-    const { agentDir, file } = await homeWith({ maxConcurrency: 0 });
+    const { agentDir, file } = await settingsHome({ maxConcurrency: 0 });
 
     await expect(saveConfig({ agentDir, change: { maxConcurrency: 2 } })).rejects.toThrow(/maxConcurrency/);
 
     expect(readFileSync(file, "utf8")).toBe('{"maxConcurrency":0}');
-  });
-
-  it.skipIf(windows)("does not wait for a pipe in place of the file", async () => {
-    const { agentDir, file } = await homeWith({});
-    await rm(file);
-    await run("mkfifo", [file]);
-
-    await expect(saveConfig({ agentDir, change: full })).rejects.toThrow(/settings\.json is not a regular file/);
   });
 });
 
@@ -201,6 +271,7 @@ describe("the settings panel", () => {
       onSaved: async (config) => void saved.push(config),
       onChange: () => undefined,
       onClose,
+      onLateRefusal: () => undefined,
     });
     const rows = () => plain(panel.render(width)).split("\n");
     return {
@@ -233,11 +304,63 @@ describe("the settings panel", () => {
     expect(savedIn(agentDir)).toEqual({ board: { maxTasks: 8 } });
   });
 
+  it("edits the number that was confirmed last, also before that is saved", async () => {
+    const { press, saved, screen, loaded } = openPanel(await makeTempDir());
+    await loaded();
+
+    press(KEYS.down, KEYS.down, KEYS.down, ENTER, "\x7f", "1", "2", ENTER, ENTER);
+    expect(screen()).toMatch(/Max concurrency +\[12 /);
+    press(ENTER);
+
+    await vi.waitFor(() => expect(saved.map(({ maxConcurrency }) => maxConcurrency)).toEqual([12, 12]), patient);
+  });
+
+  const obstructions: [string, RegExp, (agentDir: string) => Promise<unknown>][] = [
+    [
+      "a file is in place of the directory",
+      /taskcrew is not a directory/,
+      (agentDir) => writeFileIn(agentDir, "taskcrew", ""),
+    ],
+  ];
+  if (!windows) {
+    const makePipe = async (agentDir: string) => {
+      await mkdir(ownDirOf(agentDir));
+      await run("mkfifo", [settingsOf(agentDir)]);
+    };
+    obstructions.push(
+      ["a pipe is in place of the file", /settings\.json is not a regular file/, makePipe],
+      [
+        "a link to itself is in place of the directory",
+        /ELOOP|too many symbolic links/i,
+        (agentDir) => symlink(ownDirOf(agentDir), ownDirOf(agentDir)),
+      ],
+    );
+  }
+  if (canDenyAccess) {
+    const closeDirectory = async (agentDir: string) => {
+      await mkdir(ownDirOf(agentDir));
+      await denyAccess(ownDirOf(agentDir));
+    };
+    obstructions.push(["the directory cannot be opened", /EACCES|permission denied/i, closeDirectory]);
+  }
+  it.each(obstructions)("shows no settings while %s, and leaves it there", async (_what, problem, obstruct) => {
+    const agentDir = await makeTempDir();
+    await obstruct(agentDir);
+    const { press, screen } = openPanel(agentDir);
+
+    await vi.waitFor(() => expect(screen().replace(/\s+/g, " ")).toMatch(problem), patient);
+    press(ENTER);
+
+    expect(screen()).not.toContain("Save child sessions");
+    await expect(saveConfig({ agentDir, change: full })).rejects.toThrow(problem);
+    expect((await loadConfig({ agentDir })).history.problem).toMatch(problem);
+  });
+
   it("shows why a change could not be saved, and the value that still applies", async () => {
-    const { agentDir, file } = await homeWith({ maxConcurrency: 2 });
+    const { agentDir, file } = await settingsHome({ maxConcurrency: 2 });
     const { press, screen, saved, loaded } = openPanel(agentDir);
     await loaded();
-    await writeFileIn(agentDir, "taskcrew/settings.json", "{");
+    await writeSettings(agentDir, "{");
 
     press(ENTER);
 
@@ -251,7 +374,7 @@ describe("the settings panel", () => {
     const agentDir = await makeTempDir();
     const { press, screen, saved, loaded } = openPanel(agentDir);
     await loaded();
-    await writeFileIn(agentDir, "taskcrew/settings.json", '{"history":{"enabled":true}}');
+    await writeSettings(agentDir, { history: { enabled: true } });
     await letOthersWrite(agentDir);
 
     press(ENTER);
@@ -274,9 +397,20 @@ describe("the settings panel", () => {
     press("j", "j", "k", KEYS.down);
     expect(screen()).toMatch(/^❯ +Visible tasks/m);
     expect(screen()).toMatch(/^k Up +j Down +Enter Change +q Back$/m);
-    press("q");
+    press("j", "j", ENTER);
+    expect(screen()).toContain("Enter a positive whole number. q keeps the previous value.");
+    press("q", "q");
     expect(onClose).toHaveBeenCalledOnce();
     expect(existsSync(settingsOf(agentDir))).toBe(false);
+  });
+
+  it("names no key to leave a number if there is none", async () => {
+    const { press, screen, loaded } = openPanel(await makeTempDir(), { bindings: { "tui.select.cancel": [] } });
+    await loaded();
+
+    press(KEYS.down, KEYS.down, KEYS.down, ENTER);
+
+    expect(screen()).toMatch(/^Enter a positive whole number\. *$/m);
   });
 
   it.each([1, 2, 3, 5, 9, 14, 18, 24, 40])(

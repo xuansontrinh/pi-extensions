@@ -3,11 +3,13 @@ import { EventEmitter } from "node:events";
 import { win32 } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { HistoryStore } from "../src/history.js";
+import { createHistoryStore, type HistoryStore } from "../src/history.js";
 import { ownedLaunch, trackOwnership } from "../src/process-ownership.js";
 import { terminateProcessTree } from "../src/process-tree.js";
 import { runAgent } from "../src/runner.js";
 import { decodedScript as decoded } from "./support/cleanup-harness.js";
+import { fakeHistorySession } from "./support/run-agent.js";
+import { makeTempDir } from "./support/temp-dir.js";
 
 const mocks = vi.hoisted(() => ({ execFile: vi.fn(), spawn: vi.fn() }));
 
@@ -878,7 +880,7 @@ describe("Windows cancellation of a run", () => {
       close(1);
       return stops;
     };
-    const session = { file: "unused.jsonl", record: "unused.record", usedBy: vi.fn(), complete: vi.fn() };
+    const session = fakeHistorySession();
     const run = startRun(child, spawnTool, "", { startSession: async () => session });
     await vi.waitFor(() => expect(memberQueries).toBeGreaterThan(0));
 
@@ -887,6 +889,23 @@ describe("Windows cancellation of a run", () => {
     expect((await run.running).status).toBe(status);
     expect(jobMembers).toEqual(stillRunning);
     expect(session.complete).toHaveBeenCalledTimes(completions);
+  });
+
+  it("ends the check of a history directory, and starts no other one and no child", async () => {
+    mocks.execFile.mockImplementation((_file, _args, { signal }, callback) =>
+      signal.addEventListener("abort", () => callback(signal.reason), { once: true }),
+    );
+    const onWarning = vi.fn();
+    const history = createHistoryStore({ agentDir: await makeTempDir(), onWarning });
+    const run = startRun({}, spawnTool, "", history);
+    await vi.waitFor(() => expect(mocks.execFile).toHaveBeenCalled());
+
+    run.cancel();
+
+    expect((await run.running).status).toBe("cancelled");
+    expect(mocks.execFile).toHaveBeenCalledOnce();
+    expect(mocks.spawn).not.toHaveBeenCalled();
+    expect(onWarning).not.toHaveBeenCalled();
   });
 });
 

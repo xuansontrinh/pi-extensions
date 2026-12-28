@@ -1,4 +1,3 @@
-import type { Theme } from "@earendil-works/pi-coding-agent";
 import { CURSOR_MARKER, Text, visibleWidth, type Component, type TUI } from "@earendil-works/pi-tui";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { createLiveArea, renderLive, type TaskStatus, type TaskView } from "../src/renderer.js";
@@ -7,7 +6,6 @@ import {
   ENTER,
   inspectFirstTask,
   inspectTasks,
-  plainTheme,
   progressOf,
   reportedProgress,
   toolEnd,
@@ -15,7 +13,7 @@ import {
 } from "./support/activity.js";
 import { failed } from "./support/delegation.js";
 import { LARGE, openPiRunning, rowsOf, scout, SMALL, type Pi } from "./support/display.js";
-import { KEYS, NOW, plain, taskView } from "./support/inspection.js";
+import { KEYS, NOW, plain, plainTheme, taskView } from "./support/inspection.js";
 import { boardRows as board, headerOf, isRule, namingTheme, styleOf, taskBlocks } from "./support/layout.js";
 
 vi.mock("../src/runner.js");
@@ -59,7 +57,7 @@ const titlesIn = (rows: string[], tasks = views) =>
   rows.flatMap((row) => titlesOf(tasks).filter((title) => row.includes(title)));
 
 /** The live area as it is without any choices, in a terminal where other components take some of the lines. */
-function liveArea(tasks: TaskView[], { lines = 40, columns = 100, otherLines = 0, theme = plainTheme as Theme } = {}) {
+function liveArea(tasks: TaskView[], { lines = 40, columns = 100, otherLines = 0, theme = plainTheme } = {}) {
   const children: Component[] = [new Text("", 0, 0)];
   const tui = { children, terminal: { columns, rows: lines }, requestRender: () => undefined };
   const area = createLiveArea(tui as unknown as TUI, theme, () => tasks);

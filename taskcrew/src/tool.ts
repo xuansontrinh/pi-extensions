@@ -325,7 +325,7 @@ async function runPrepared(
       ...(history && {
         history: {
           async startSession() {
-            const session = await history.startSession();
+            const session = await history.startSession(signal);
             // After a cancellation, no child starts that could save anything.
             if (session && !signal.aborted) track({ history: { file: session.file, startedAt: Date.now() } });
             return session;
@@ -430,10 +430,7 @@ export function createSubagentTool({
     ...SUBAGENT_TOOL,
     board,
 
-    /**
-     * For the calls from now on. The limit on concurrency applies to tasks that already wait, too. History settings that
-     * the session could not trust stay untrusted, because a later change does not prove who wrote them.
-     */
+    /** For the calls from now on. The limit on concurrency applies to tasks that already wait, too. */
     configure(next: SubagentConfig): void {
       const { problem = next.history.problem } = config.history;
       config = { ...next, history: { ...next.history, ...(problem && { problem }) } };
@@ -501,11 +498,10 @@ export function createSubagentTool({
         void turn.then(admitted);
       }
       const outputs = await Promise.all(running);
-      const tasks = views.map(({ id, tools: _tools, toolCount: _toolCount, history: _history, ...task }, index) => ({
-        ...task,
-        number: Number(id),
-        output: outputs[index]!,
-      }));
+      const tasks = views.map((view, index) => {
+        const { id, tools: _tools, toolCount: _toolCount, lastTool: _lastTool, history: _history, ...task } = view;
+        return { ...task, number: Number(id), output: outputs[index]! };
+      });
       return request.mode === "single" ? singleResult(tasks[0]!) : batchResult(tasks);
     },
   };

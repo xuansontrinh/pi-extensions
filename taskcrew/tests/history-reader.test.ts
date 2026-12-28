@@ -1,31 +1,20 @@
-import { rm } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
-import {
-  SessionManager,
-  type ExtensionFactory,
-  type ExtensionToolContext,
-  type ToolDefinition,
-} from "@earendil-works/pi-coding-agent";
+import type { ExtensionFactory, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
 import { readChildHistory, readTaskHistory } from "../src/history-reader.js";
 import type { TaskStatus } from "../src/renderer.js";
 import type { ToolActivity } from "../src/types.js";
 import { progressOf } from "./support/activity.js";
-import { delegationHome } from "./support/delegation.js";
 import { promptHeadless } from "./support/headless-pi.js";
-import { DAY_MS, writtenSession } from "./support/history.js";
-import { resultFor, type Message } from "./support/saved-child.js";
-import { writeFileIn } from "./support/temp-dir.js";
+import { DAY_MS, recordOf, warningsOfCleanup } from "./support/history.js";
+import { jsonl } from "./support/pi-events.js";
+import { resultFor, savedHistory, type Message } from "./support/saved-child.js";
+import { writeSettings } from "./support/settings.js";
 
 const read = (id: string) => fauxToolCall("read", { path: `/work/${id}.ts` }, { id });
-
-async function savedHistory(...messages: Message[]) {
-  const { agentDir } = await delegationHome();
-  const { file } = await writtenSession(agentDir);
-  const child = SessionManager.open(file);
-  messages.forEach((message) => child.appendMessage(message));
-  return { agentDir, file };
-}
 
 it("a call without a result is unfinished, next to one that has its own", async () => {
   const { file } = await savedHistory(
@@ -40,6 +29,21 @@ it("a call without a result is unfinished, next to one that has its own", async 
     { number: 1, label: "Read first.ts", state: "unfinished" },
     { number: 2, label: "Read second.ts", state: "done" },
   ]);
+});
+
+it("commands are described as they are while a task runs", async () => {
+  const commands = ["git diff | head -50", "npm test && ./publish.sh"];
+  const calls = commands.map((command) => fauxToolCall("bash", { command }, { id: command }));
+  const { file } = await savedHistory(
+    fauxAssistantMessage(calls, { stopReason: "toolUse" }),
+    ...commands.map((command) => resultFor(command, "bash")),
+  );
+
+  const [diff, unclear] = (await readChildHistory(file)).calls;
+
+  expect(diff).toMatchObject({ name: "bash", label: "View Git diff", args: "command: git diff | head -50" });
+  expect(unclear).toMatchObject({ name: "bash", args: "command: npm test && ./publish.sh" });
+  expect(unclear).not.toHaveProperty("label");
 });
 
 it.each(["error", "aborted"] as const)("the calls of a message that ended with %s never ran", async (stopReason) => {
@@ -171,12 +175,58 @@ describe("the calls that a tool made", () => {
   });
 
   it.each([
+    ["has no arguments", { arguments: undefined }, { state: "done" }],
+    ["was too long to be saved whole", { arguments: undefined, argumentsBytes: 9000 }, { state: "done" }],
+    ["had not finished", { status: "unfinished" }, { state: "unfinished", args: "pattern: a/1" }],
+  ])("make a history that claims to be complete incomplete if one %s, and stay in it", async (_what, left, shown) => {
+    const { file } = await savedHistory(request, withNested([nested("a/1", left), nested("a/2")]), resultFor("b"));
+
+    const { state, calls } = await readChildHistory(file);
+
+    expect(state).toBe("incomplete");
+    expect(calls).toMatchObject([
+      { name: "read", state: "done", result: "ok" },
+      { name: "read", state: "done", result: "ok" },
+      { name: "grep", place: "1/1", ...shown },
+      { name: "grep", place: "1/2", state: "done", args: "pattern: a/2" },
+    ]);
+  });
+
+  it("are said to have too long arguments only if Pi saved the size of these", async () => {
+    const withoutArguments = [{ argumentsBytes: 9000 }, {}, { argumentsBytes: "many" }].map((size, index) =>
+      nested(`a/${index + 1}`, { arguments: undefined, ...size }),
+    );
+    const { file } = await savedHistory(request, withNested(withoutArguments, false), resultFor("b"));
+
+    const { calls } = await readChildHistory(file);
+
+    expect(calls.slice(2).map(({ args = "" }) => args.includes("too long"))).toEqual([true, false, false]);
+  });
+
+  it.each([
     ["no list", "damaged", 2],
     ["an entry without a name", [nested("a/1", { name: undefined }), nested("a/2")], 3],
+    ["an entry with an empty ID", [nested(""), nested("a/2")], 3],
   ])("are left out as far as they are damaged, with %s", async (_damage, calls, count) => {
     const { file } = await savedHistory(request, withNested(calls), resultFor("b"));
 
-    expect((await readChildHistory(file)).calls).toHaveLength(count);
+    const history = await readChildHistory(file);
+
+    expect(history.state).toBe("incomplete");
+    expect(history.calls).toHaveLength(count);
+  });
+
+  it.each([
+    ["an unknown status", { status: "fine" }, { state: "unfinished" }],
+    ["an error that is no text", { status: "error", error: { code: 1 } }, { state: "failed" }],
+    ["arguments that are no object", { arguments: null }, { state: "done" }],
+  ])("make the history incomplete with %s, but stay in it", async (_damage, overrides, shown) => {
+    const { file } = await savedHistory(request, withNested([nested("a/1", overrides)]), resultFor("b"));
+
+    const { state, calls } = await readChildHistory(file);
+
+    expect(state).toBe("incomplete");
+    expect(calls).toMatchObject([{ state: "done" }, { state: "done" }, { name: "grep", place: "1/1", ...shown }]);
   });
 });
 
@@ -196,27 +246,142 @@ it.each<[TaskStatus, string]>([
 });
 
 describe("a history whose file is gone", () => {
-  const daysAgo = (days: number) => Date.now() - days * DAY_MS;
+  const startedAt = Date.now() - 20 * DAY_MS;
+  const completedAt = Date.now() - 4 * DAY_MS;
 
   it.each([
-    ["missing", "the task ended within the default time", {}, daysAgo(20), daysAgo(13)],
-    ["expired", "the task ended before the default time", {}, daysAgo(20), daysAgo(15)],
-    ["expired", "the task ended before the configured time", { history: { retentionDays: 3 } }, daysAgo(4), daysAgo(4)],
-    ["missing", "the configured time is longer", { history: { retentionDays: 30 } }, daysAgo(20), daysAgo(20)],
-    ["expired", "the end is unknown and the start is before that time", {}, daysAgo(15), undefined],
-    ["missing", "the end is unknown and the start is recent", {}, daysAgo(1), undefined],
-    ["missing", "the settings cannot be read", { history: "broken" }, daysAgo(13), daysAgo(13)],
-  ])("is %s if %s", async (state, _reason, settings, startedAt, endedAt) => {
+    ["expired if cleanup removed it", "expired", warningsOfCleanup],
+    ["missing if something else did, however long ago the task ended", "missing", () => undefined],
+  ])("is %s, whatever the retention is by then", async (_reason, state, cleanUp) => {
     const { agentDir, file } = await savedHistory();
-    await writeFileIn(agentDir, "taskcrew/settings.json", JSON.stringify(settings));
-    await rm(file);
+    await writeFile(recordOf(file), jsonl({ pid: process.pid }, { completedAt }));
+    await cleanUp(agentDir);
+    await rm(file, { force: true });
 
-    const history = await readTaskHistory({
-      status: "failed",
-      history: { file, startedAt },
-      ...(endedAt !== undefined && { endedAt }),
-    });
-
-    expect(history).toMatchObject({ state, calls: [], messages: [] });
+    for (const retentionDays of [1, 30]) {
+      await writeSettings(agentDir, { history: { retentionDays } });
+      const history = await readTaskHistory({ status: "failed", history: { file, startedAt } });
+      expect(history).toEqual({ state, calls: [], messages: [] });
+    }
   });
+});
+
+describe("a damaged history", () => {
+  const request = fauxAssistantMessage([read("a"), read("b")], { stopReason: "toolUse" });
+
+  /** Changes the last entry with the text, as only something else than Pi does. */
+  async function damagedHistory(messages: Message[], text: string, damage: (entry: any) => void) {
+    const { file } = await savedHistory(...messages);
+    const entries = (await readFile(file, "utf8"))
+      .trimEnd()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    damage(entries.findLast((entry) => JSON.stringify(entry).includes(text)));
+    await writeFile(file, jsonl(...entries));
+    return readChildHistory(file);
+  }
+
+  it.each<[string, (entry: any) => void]>([
+    ["has no ID", (entry) => delete entry.id],
+    ["has an empty ID", (entry) => (entry.id = "")],
+    ["has the ID of another one", (entry) => (entry.id = entry.parentId)],
+    ["has no message", (entry) => (entry.message = null)],
+    ["has a message without a role", (entry) => delete entry.message.role],
+    ["has a message with an empty role", (entry) => (entry.message.role = "")],
+    ["has no list of content", (entry) => (entry.message.content = "Done.")],
+  ])("is incomplete if its last entry %s, and keeps the calls before", async (_name, damage) => {
+    const history = await damagedHistory(
+      [request, resultFor("a"), resultFor("b"), fauxAssistantMessage("Done.")],
+      "Done.",
+      damage,
+    );
+
+    expect(history).toMatchObject({
+      state: "incomplete",
+      calls: [
+        { label: "Read a.ts", state: "done" },
+        { label: "Read b.ts", state: "done" },
+      ],
+    });
+  });
+
+  it("is incomplete if a call has no arguments, and keeps the others and the text", async () => {
+    const said = fauxAssistantMessage([fauxText("Look."), read("a"), read("b")], { stopReason: "toolUse" });
+
+    const history = await damagedHistory(
+      [said, resultFor("a"), resultFor("b")],
+      "Look.",
+      ({ message }) => (message.content[1].arguments = null),
+    );
+
+    expect(history).toMatchObject({ state: "incomplete", messages: [{ text: "Look.", after: 0 }] });
+    expect(history.calls).toMatchObject([
+      { label: "Read b.ts", state: "done" },
+      { name: "read", state: "done" },
+    ]);
+  });
+
+  it.each(["id", "name"])("is incomplete if a call has an empty %s, which its result still tells", async (field) => {
+    const history = await damagedHistory(
+      [request, resultFor("a"), resultFor("b"), fauxAssistantMessage("Done.")],
+      "/work/a.ts",
+      ({ message }) => (message.content[0][field] = ""),
+    );
+
+    expect(history).toMatchObject({ state: "incomplete", reply: { text: "Done." } });
+    expect(history.calls).toEqual([
+      expect.objectContaining({ label: "Read b.ts", state: "done" }),
+      expect.objectContaining({ name: "read", state: "done", result: "ok" }),
+    ]);
+  });
+
+  it.each<[string, Partial<ToolActivity>, (message: any) => void]>([
+    ["no role", { state: "unfinished" }, (message) => delete message.role],
+    ["an empty call ID", { state: "unfinished" }, (message) => (message.toolCallId = "")],
+    ["the ID of no call", { state: "unfinished" }, (message) => (message.toolCallId = "c")],
+    ["an empty tool name", { state: "unfinished" }, (message) => (message.toolName = "")],
+    ["a number for its text", { state: "done" }, ({ content }) => (content[0].text = 42)],
+    ["no error flag", { state: "unfinished" }, (message) => delete message.isError],
+    ["no time", { state: "done", result: "ok" }, (message) => delete message.timestamp],
+  ])("is incomplete if a result has %s, and keeps what is left of it", async (_name, left, damage) => {
+    const reply = fauxAssistantMessage("Done.");
+
+    const history = await damagedHistory(
+      [request, resultFor("a"), resultFor("b"), reply],
+      '"toolCallId":"a"',
+      ({ message }) => damage(message),
+    );
+
+    expect(history).toMatchObject({ state: "incomplete", reply: { text: "Done." } });
+    expect(history.calls).toEqual([
+      expect.objectContaining({ label: "Read a.ts", ...left }),
+      expect.objectContaining({ label: "Read b.ts", state: "done", result: "ok" }),
+    ]);
+  });
+});
+
+it("the results of calls that share an ID and a name belong to them in their order", async () => {
+  const calls = ["a", "b"].map((name) => fauxToolCall("read", { path: `/work/${name}.ts` }, { id: "same" }));
+  const result = (text: string) => resultFor("same", "read", { content: [{ type: "text", text }] });
+  const { file } = await savedHistory(
+    fauxAssistantMessage(calls, { stopReason: "toolUse" }),
+    result("First"),
+    result("Second"),
+  );
+
+  expect((await readChildHistory(file)).calls).toMatchObject([
+    { label: "Read a.ts", result: "First" },
+    { label: "Read b.ts", result: "Second" },
+  ]);
+});
+
+it.each([
+  ["whose name is not one of a session", "notes.jsonl", (path: string, content: string) => writeFile(path, content)],
+  ["that is a directory", `${randomUUID()}.jsonl`, (path: string) => mkdir(path)],
+])("nothing is read from a path in the history %s", async (_what, name, create) => {
+  const { file } = await savedHistory(fauxAssistantMessage("Done."));
+  const path = join(dirname(file), name);
+  await create(path, await readFile(file, "utf8"));
+
+  expect(await readChildHistory(path)).toEqual({ state: "missing", calls: [], messages: [] });
 });

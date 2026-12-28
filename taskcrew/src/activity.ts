@@ -1,3 +1,4 @@
+import { parse, type CommandNode, type PipelineNode, type Redirection, type Word, type WordPart } from "unbash";
 import { isRecord } from "./events.js";
 
 /** Says what a program does, given the words after its name, or nothing if they leave that unclear. */
@@ -102,9 +103,6 @@ const launcher =
 
 const packageRunner = launcher({ flags: "-y --yes --no-install --" });
 const script = named("script");
-const installPackages = unless("--package-lock-only --lockfile-only", INSTALL);
-const install = { install: installPackages, i: installPackages };
-/** The words with which each JavaScript test runner runs no tests. */
 const WITHOUT_TESTS = {
   vitest:
     "list collect init bench complete --standalone --mergeReports --merge-reports --clearCache --clear-cache " +
@@ -117,6 +115,14 @@ const WITHOUT_TESTS = {
 /** The words after the name go to the test runner of the project, which can be any. */
 const testScript = unless(Object.values(WITHOUT_TESTS).join(" "), TESTS);
 const scripts = { test: testScript, run: script, "run-script": script, exec: packageRunner };
+function packageManager(programs: Programs, options: Options): Describe {
+  const describeManager = subcommands({ ...scripts, install: INSTALL, i: INSTALL, ...programs }, options);
+  return (args) => {
+    const label = describeManager(args);
+    // These options can also come before the command.
+    return label === INSTALL && hasAny(args, "--package-lock-only --lockfile-only") ? undefined : label;
+  };
+}
 const typeCheck = unless("--listFilesOnly --init --all -v", (args) =>
   args.some((word) => /^--noemit$/i.test(word)) ? TYPES : undefined,
 );
@@ -159,7 +165,7 @@ const gitOperations = (operations: string, describeOperation: (label: string) =>
   Object.fromEntries(operations.split(" ").map((operation) => [operation, describeOperation(`Git ${operation}`)]));
 const git: Programs = {
   ...gitOperations(
-    "blame branch checkout cherry-pick clone commit describe diff fetch grep init log ls-files merge pull rebase " +
+    "blame branch checkout cherry-pick clone commit describe fetch grep init log ls-files merge pull rebase " +
       "reflog remote reset restore rev-parse revert show stash status switch tag worktree",
     (label) => label,
   ),
@@ -169,25 +175,26 @@ const git: Programs = {
     (label) => (args) => (args.some((word) => /^-[a-zA-Z]*n/.test(word)) ? undefined : label),
   ),
   ...gitOperations("apply", (label) => unless("--check --stat --numstat --summary", label)),
+  diff: unless("--output", "View Git diff"),
 };
 
 /** Add a program here to recognize it in Bash and in PowerShell. */
 const PROGRAMS: Programs = {
   git: subcommands(git, { flags: "--no-pager -P", values: "-C -c" }),
 
-  npm: subcommands(
-    { ...scripts, ...install, t: testScript, ci: installPackages },
+  npm: packageManager(
+    { t: testScript, ci: INSTALL },
     { flags: "-s --silent -ws --workspaces", values: "--prefix -C -w --workspace" },
   ),
-  pnpm: subcommands(
-    { ...scripts, ...install, dlx: packageRunner },
+  pnpm: packageManager(
+    { dlx: packageRunner },
     { flags: "-r --recursive -w -s --silent", values: "-C --dir --filter -F" },
   ),
   yarn: (args) =>
     args.length === 0
       ? INSTALL
-      : subcommands({ ...scripts, ...install, dlx: packageRunner }, { flags: "-s --silent", values: "--cwd" })(args),
-  bun: subcommands({ ...scripts, ...install, x: packageRunner, build: BUILD }, { values: "--cwd" }),
+      : packageManager({ dlx: packageRunner }, { flags: "-s --silent", values: "--cwd" })(args),
+  bun: packageManager({ x: packageRunner, build: BUILD }, { values: "--cwd" }),
   npx: packageRunner,
   bunx: packageRunner,
   deno: subcommands({
@@ -328,7 +335,7 @@ const baseName = (path: string) =>
 const onFiles = (verb: string, paths: string[]) =>
   `${verb} ${paths.length === 1 && !/[*?,]/.test(paths[0]!) ? baseName(paths[0]!) : "files"}`;
 
-/** A number is the value of an option, such as in `head -n 20`. */
+/** A number is the value of an option, such as in `mkdir -m 755`. */
 const pathsIn = (args: string[]) => args.filter((word) => !isOption(word) && !/^\+?\d+$/.test(word));
 
 const fileProgram =
@@ -348,14 +355,26 @@ const fromTo =
   };
 
 const read = fileProgram("Read");
+/** The options of `head` and `tail` whose value can have a unit, such as in `head -c 1K`. */
+const PART_OPTION = /^-(\w*[cns]|-(bytes|lines|sleep-interval))$/;
+const readPart: Describe = (args) => read(args.filter((_word, index) => !PART_OPTION.test(args[index - 1] ?? "")));
+/** Any other script or option could change a file. */
+const onlyPrintsLines = ([option, script = "", ...files]: string[]) =>
+  option === "-n" && /^[\d,$p; ]+$/.test(script) && !files.some(isOption);
+const printLines: Describe = (args) => (onlyPrintsLines(args) ? read(args.slice(2)) : undefined);
+const countLines: Describe = ([option, ...files]) =>
+  option === "-l" && !files.some(isOption) ? fileProgram("Count lines in")(files) : undefined;
 const ripgrep = unless("-h -V --type-list", (args) => (args.includes("--files") ? LIST : SEARCH));
 
 const BASH_PROGRAMS: Programs = {
   ls: LIST,
   pwd: LOCATION,
   cat: read,
-  head: read,
-  tail: read,
+  head: readPart,
+  tail: readPart,
+  sed: printLines,
+  wc: countLines,
+  node: ([option]) => (option === "-e" || option === "--eval" ? "Run Node.js" : undefined),
   grep: SEARCH,
   egrep: SEARCH,
   fgrep: SEARCH,
@@ -407,21 +426,109 @@ function describeProgram(path: string, args: string[], programs: Programs): stri
   return lookUp(programs, name, args);
 }
 
+/** The words that are neither one of these flags nor an option with its value, such as files and unknown options. */
+function otherWords(args: string[], flag: RegExp, optionWithValue: RegExp): string[] {
+  const others: string[] = [];
+  for (let index = 0; index < args.length; index++) {
+    const word = args[index]!;
+    if (optionWithValue.test(word)) index++;
+    else if (!flag.test(word)) others.push(word);
+  }
+  return others;
+}
+
+const isInput = (word: string) => word === "-";
+
+const PART_FLAG =
+  /^-(\d*[fFqrvz]*|[fFqrvz]*[cns][+-]?[\d.]+\w*|-(bytes|lines|sleep-interval)=.+|-(follow|quiet|silent|verbose))$/;
+const showsPart = (args: string[]) => otherWords(args, PART_FLAG, PART_OPTION).every(isInput);
+
+/** Without the options that make `grep` read files, such as -r and -f. */
+const MATCH_FLAG =
+  /^-([abcEFGhHiIlLnoPqsTUvwxyzZ]*([ABCm]?\d+)?|-(count|extended-regexp|fixed-strings|ignore-case|invert-match|line-number|only-matching|quiet|word-regexp)|-colou?r(=\w+)?|-(max-count|((after|before)-)?context)=\d+)$/;
+const MATCH_OPTION = /^-([abcEFGhHiIlLnoPqsTUvwxyzZ]*[ABCme]|-(max-count|((after|before)-)?context))$/;
+const showsMatches = (args: string[]) => {
+  const words = otherWords(args, MATCH_FLAG, MATCH_OPTION);
+  if (args.some((word) => /^-\w*e$/.test(word))) return words.every(isInput);
+  const [pattern = "-", ...files] = words;
+  return !isOption(pattern) && files.every(isInput);
+};
+
+/** Tells for each program whether it only shows a part of what is piped to it, given the words after its name. */
+const OUTPUT_FILTERS: Record<string, (args: string[]) => boolean> = {
+  head: showsPart,
+  // It can also start at a line, as in `tail +5`.
+  tail: (args) => showsPart(/^\+\d+$/.test(args[0] ?? "") ? args.slice(1) : args),
+  wc: (args) => args.every((word) => /^-([clmLw]*|-(bytes|chars|lines|max-line-length|words))$/.test(word)),
+  grep: showsMatches,
+  egrep: showsMatches,
+  fgrep: showsMatches,
+  sed: (args) => args.length === 2 && onlyPrintsLines(args),
+  // With other words, these two can write to a file.
+  sort: (args) => args.every((word) => /^-[bdfghMnrRuV]+$/.test(word)),
+  uniq: (args) => args.every((word) => /^-[cdiu]+$/.test(word)),
+};
+
+/** Whether the program gets this text, except that Bash can replace a pattern by the names of files. */
+function isFixed(part: WordPart): boolean {
+  if (part.type === "Literal") return !part.text.includes("\\");
+  if (part.type === "DoubleQuoted") return part.parts.every(({ type }) => type === "Literal");
+  return part.type === "SingleQuoted" || (part.type === "Glob" && (part.parts ?? []).every(isFixed));
+}
+
+const isFixedWord = ({ parts, text }: Word) => (parts ? parts.every(isFixed) : !text.includes("\\"));
+
+/** Such as `2>&1` or `2>/dev/null`. */
+function savesNothing(redirection: Redirection): boolean {
+  if (redirection.type !== "Redirect") return false;
+  const { operator, target } = redirection;
+  return target?.text === "/dev/null" || (operator === ">&" && /^[12]$/.test(target?.text ?? ""));
+}
+
+/** The words of a command that only runs one program, unless some of them are only known once it runs. */
+function wordsOf(command: CommandNode): string[] | undefined {
+  if (command.type !== "Command" || !command.name || !command.redirects.every(savesNothing)) return undefined;
+  if (command.prefix.some(({ type }) => type === "Assignment")) return undefined;
+  const words = [command.name, ...command.args];
+  const fixed = words.flatMap((word) => (word.type === "Word" && isFixedWord(word) ? [word.value] : []));
+  return fixed.length === words.length ? fixed : undefined;
+}
+
+/** Commands that run one after the other, or nothing if some run only after a failure or in the background. */
+function stepsOf(source: string): PipelineNode[] | undefined {
+  const { commands, errors } = parse(source);
+  if (errors?.length || commands.some(({ background }) => background)) return undefined;
+  const lists = commands.map(({ command }) => command);
+  if (lists.some((list) => list.type === "AndOr" && list.operators.includes("||"))) return undefined;
+  return lists.flatMap((list) => (list.type === "AndOr" ? list.commands : [list]));
+}
+
+/** The command can change the directory first and filter its output, but has to do only one other thing. */
+function describeBash(source: string): string | undefined {
+  const steps = stepsOf(source) ?? [];
+  const action = steps.pop();
+  if (!action || !steps.every((step) => step.type !== "Pipeline" && wordsOf(step)?.[0] === "cd")) return undefined;
+  if (action.type === "Pipeline" && action.prefixes.length > 0) return undefined;
+  const [program, ...filters] = (action.type === "Pipeline" ? action.commands : [action]).map(wordsOf);
+  const areFilters = filters.every(
+    ([name = "", ...args] = []) => Object.hasOwn(OUTPUT_FILTERS, name) && OUTPUT_FILTERS[name]!(args),
+  );
+  if (!program || !areFilters) return undefined;
+  const [name = "", ...args] = program;
+  return describeProgram(name, args, { ...PROGRAMS, ...BASH_PROGRAMS });
+}
+
 /** Words of a command that only runs one program. Operators, substitutions and variables match none of them. */
-const BASH_WORD = /(?:[^\s'"`$;&|<>(){}\\]|'[^']*'|"(?:[^"`$\\]|\\[^"`$\\\n])*")+/g;
 const POWERSHELL_WORD = /(?:[^\s'"`$;&|<>(){}]|'[^']*'|"[^"`$]*")+/g;
 
-function describeCommand(command: string, isPowerShell: boolean): string | undefined {
+function describePowerShell(command: string): string | undefined {
   const text = command.trim();
-  const word = isPowerShell ? POWERSHELL_WORD : BASH_WORD;
   // A line break outside quotes starts another command.
-  if (/[^ \t]/.test(text.replace(word, ""))) return undefined;
-  const words = (text.match(word) ?? []).map((quoted) => quoted.replace(/'([^']*)'|"([^"]*)"/g, "$1$2"));
+  if (/[^ \t]/.test(text.replace(POWERSHELL_WORD, ""))) return undefined;
+  const words = (text.match(POWERSHELL_WORD) ?? []).map((quoted) => quoted.replace(/'([^']*)'|"([^"]*)"/g, "$1$2"));
   const [name = "", ...args] = words;
   // PowerShell ignores the case of a name.
-  return isPowerShell
-    ? describeProgram(name.toLowerCase(), args, { ...PROGRAMS, ...POWERSHELL_PROGRAMS })
-    : describeProgram(name, args, { ...PROGRAMS, ...BASH_PROGRAMS });
+  return describeProgram(name.toLowerCase(), args, { ...PROGRAMS, ...POWERSHELL_PROGRAMS });
 }
 
 const FILE_TOOLS: Record<string, string> = {
@@ -440,8 +547,9 @@ export function describeTool(tool: string, args: unknown): string | undefined {
   if (Object.hasOwn(FILE_TOOLS, tool)) {
     return typeof path === "string" && path ? `${FILE_TOOLS[tool]} ${baseName(path)}` : undefined;
   }
-  if ((tool !== "bash" && tool !== "powershell") || typeof command !== "string") return undefined;
-  return describeCommand(command, tool === "powershell");
+  if (typeof command !== "string") return undefined;
+  if (tool === "bash") return describeBash(command);
+  return tool === "powershell" ? describePowerShell(command) : undefined;
 }
 
 /** One line per argument, with texts as they are, so that a long command or file stays readable. */
