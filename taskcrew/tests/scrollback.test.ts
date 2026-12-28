@@ -21,6 +21,8 @@ import { KEYS, scoutHome } from "./support/inspection.js";
 vi.mock("../src/runner.js");
 
 const BACKSPACE = "\x7f";
+/** The last one has room for two rows per task on the board. */
+const SIZES = [LARGE, SMALL, { columns: 40, rows: 30 }];
 const answers = tasks.map(answerTo);
 const lines = Array.from({ length: 80 }, (_, index) => `Earlier line ${index + 10}`);
 
@@ -47,7 +49,7 @@ async function expectGroupedAnswers(pi: Pi) {
 }
 
 describe("terminal scrollback in regular mode", { timeout: 20_000 }, () => {
-  it.each([LARGE, SMALL])("survives overlapping calls that are never inspected at $columns×$rows", async (size) => {
+  it.each(SIZES)("survives overlapping calls that are never inspected at $columns×$rows", async (size) => {
     const pi = await delegateMidConversation(size);
     await finishOutOfOrder(pi);
     await pi.ask("Carry on.");
@@ -57,15 +59,16 @@ describe("terminal scrollback in regular mode", { timeout: 20_000 }, () => {
     await expectGroupedAnswers(pi);
   });
 
-  it.each([LARGE, SMALL])("survives inspecting the tasks while they finish at $columns×$rows", async (size) => {
+  it.each(SIZES)("survives inspecting the tasks while they finish at $columns×$rows", async (size) => {
     const pi = await delegateMidConversation(size);
     const close = await inspectFirstTask(pi);
-    expect(pi.screen()).toMatch(/Esc\s+Back/);
+    const backHint = size === LARGE ? "Esc/Ctrl+C Back" : "Esc Back";
+    expect(pi.screen()).toContain(backHint);
 
     for (const key of [KEYS.right, KEYS.pageUp, KEYS.pageDown, KEYS.left]) pi.press(key);
     await finishOutOfOrder(pi);
     await close();
-    expect(pi.screen()).not.toMatch(/Esc\s+Back/);
+    expect(pi.screen()).not.toContain(backHint);
     await pi.ask("Carry on.");
 
     expect(pi.scrollbackClears()).toBe(0);

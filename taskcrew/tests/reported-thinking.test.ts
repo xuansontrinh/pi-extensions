@@ -29,10 +29,10 @@ async function runChild(pi: Pi, index: number) {
 async function inspectedLevels(pi: Pi) {
   await pi.settle();
   const first = levelsIn(pi.screen());
-  pi.press(KEYS.right);
+  pi.press(KEYS.left);
   await pi.settle();
   const second = levelsIn(pi.screen());
-  pi.press(KEYS.left);
+  pi.press(KEYS.right);
   return [...first, ...second];
 }
 

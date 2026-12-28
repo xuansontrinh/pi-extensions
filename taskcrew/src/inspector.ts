@@ -1,21 +1,30 @@
 import {
   CURSOR_MARKER,
-  Key,
+  KeybindingsManager,
   matchesKey,
   stripTerminalSequences,
   truncateToWidth,
+  TUI_KEYBINDINGS,
   visibleWidth,
   wrapTextWithAnsi,
   type Component,
 } from "@earendil-works/pi-tui";
 import {
-  callsText,
-  colorSymbol,
+  brand,
+  capitalize,
   countCalls,
-  ICONS,
-  metaLine,
+  cutText,
+  drawStatus,
+  drawTask,
+  elapsedTime,
+  fitColumns,
+  formatThinkingLevel,
+  formatUsage,
+  NO_COLORS,
+  padText,
   printable,
-  renderProgress,
+  rule,
+  spread,
   toolLine,
   type Colors,
   type TaskStatus,
@@ -26,24 +35,67 @@ import type { ToolActivity } from "./types.js";
 /** Older output is dropped, so a long-running task cannot make every repaint slow. */
 const MAX_OUTPUT_CHARS = 100_000;
 const RECENT_CALLS = 4;
-const HINTS =
-  "←/→ Switch task · ↑/↓ Select · Enter Details · H History · P Instructions · PgUp/PgDn Scroll · L List · Esc Back";
-/** Fits on one line of a 40-column terminal. */
-const NARROW_HINTS = "↑↓ Select · Enter Details · Esc Back";
-const LIST_HINTS = "↑/↓ Select · Enter Inspect · Tab Run/Session · F Filter · PgUp/PgDn Scroll · Esc Back";
-const NARROW_LIST_HINTS = "↑↓ Select · Enter Inspect · Esc Back";
+/** Pi's shortcuts that the user can configure. */
+const SELECT_ACTIONS = [
+  "tui.select.up",
+  "tui.select.down",
+  "tui.select.pageUp",
+  "tui.select.pageDown",
+  "tui.select.confirm",
+  "tui.select.cancel",
+] as const;
+type SelectAction = (typeof SELECT_ACTIONS)[number];
+type OwnKey = "left" | "right" | "tab" | "f" | "h" | "l" | "p";
+type Hint = [use: string, ...shortcuts: (SelectAction | OwnKey)[]];
+const SELECT_HINT: Hint = ["Select", "tui.select.up", "tui.select.down"];
+const SCROLL_HINT: Hint = ["Scroll", "tui.select.pageUp", "tui.select.pageDown"];
+const BACK_HINT: Hint = ["Back", "tui.select.cancel"];
+const HINTS: Hint[] = [
+  ["Switch task", "left", "right"],
+  SELECT_HINT,
+  ["Details", "tui.select.confirm"],
+  ["History", "h"],
+  ["Instructions", "p"],
+  SCROLL_HINT,
+  ["List", "l"],
+  BACK_HINT,
+];
+const LIST_HINTS: Hint[] = [
+  SELECT_HINT,
+  ["Inspect", "tui.select.confirm"],
+  ["Run/Session", "tab"],
+  ["Filter", "f"],
+  SCROLL_HINT,
+  BACK_HINT,
+];
+/** With Pi's default keys, these fit on one line of a 40-column terminal. */
+const NARROW_USES = ["Select", "Details", "Inspect", "Back"];
+const KEY_NAMES: Record<string, string> = {
+  up: "↑",
+  down: "↓",
+  left: "←",
+  right: "→",
+  escape: "Esc",
+  return: "Enter",
+  pageup: "PgUp",
+  pagedown: "PgDn",
+};
 /** A narrower view names only the most important keys. */
 const MIN_HINTS_WIDTH = 60;
-/** The heading, title, metadata and separator. */
-const FULL_HEADER_ROWS = 4;
+/** The title, the metadata, the headings of both sections, and the line above the hints. */
+const FULL_LAYOUT_ROWS = 5;
 /** The layout is compact when the full one could leave the output fewer rows than this. */
 const MIN_OUTPUT_ROWS = 5;
-const INSTRUCTIONS_LEAD = "Instructions:\n";
+/** A view this high says where Escape leads, and has space between its sections. */
+const ROOMY_ROWS = 20;
+/** The time and the position give way to this much of a longer title. */
+const MIN_NAME_WIDTH = 8;
 const FILTERS = ["all", "running", "queued", "completed", "failed", "cancelled"] as const;
 
 /**
  * The positions of the rows above the output, which has those from 0 on. The error is just before it, at positions that
- * depend on its length. Each call has its own range, so that a row keeps its position as calls come, go and open.
+ * depend on its length, below the heading at `CALLS_END`. Each call has its own range, so that a row keeps its position
+ * as calls come, go and open.
  */
 const DETAILS_START = Number.MIN_SAFE_INTEGER;
 const CALLS_START = -(2 ** 50);
@@ -56,6 +108,8 @@ export interface InspectorOptions {
   height: number | (() => number);
   onClose(): void;
   theme?: Colors;
+  /** Pi's own, with the shortcuts that the user configured. Without it, Pi's defaults apply. */
+  keybindings?: KeybindingsManager;
   /** The IDs of the tasks of the current run. */
   currentRun?(): string[];
 }
@@ -160,37 +214,44 @@ function selectedIndex(calls: Call[], { selectedCall = Infinity }: InspectedTask
   );
 }
 
-function summarizeCalls({ view, showsHistory }: InspectedTask, shown: number): string {
-  const total = countCalls(view);
-  const earlier = showsHistory ? 0 : view.tools.length - shown;
-  const unavailable = total - view.tools.length;
-  return [
-    shown < total ? `${shown} of ${callsText(total)}` : callsText(total),
-    ...(earlier > 0 ? [`${earlier} earlier (H)`] : []),
-    ...(unavailable > 0 ? [`${unavailable} unavailable`] : []),
-  ].join(" · ");
-}
-
-function callDetails({ args, result, state, number }: Call, width: number): Row[] {
+function callDetails({ args, result, state, number }: Call, width: number, theme: Colors): Row[] {
+  const outcome = result || (state === "running" ? "Still running. No result yet." : "");
   const sections = [
     ...(args ? [`Arguments\n${args}`] : []),
-    ...(result ? [`${state === "failed" ? "Error" : "Result"}\n${result}`] : []),
+    ...(outcome ? [`${state === "failed" ? "Error" : "Result"}\n${outcome}`] : []),
   ];
   const text = stripTerminalSequences(sections.join("\n") || "No arguments or result");
-  return wrapBody("", text, Math.max(1, width - 4)).map(({ row, start }) => ({
-    row: `    ${row}`,
+  const indent = `     ${theme.fg("borderMuted", "│")} `;
+  return wrapBody("", text, Math.max(1, width - visibleWidth(indent))).map(({ row, start }) => ({
+    row: indent + row,
     start: callStart(number) + 1 + start,
   }));
 }
 
-const matchesLetter = (data: string, letter: "f" | "h" | "l" | "p") =>
-  matchesKey(data, letter) || matchesKey(data, `shift+${letter}`);
+/** As many of the items on each line as fit. */
+function flow(items: string[], width: number, separator: string): string[] {
+  const lines: string[] = [];
+  for (const item of items) {
+    const joined = [...lines.slice(-1), item].join(separator);
+    if (lines.length > 0 && visibleWidth(joined) <= width) lines[lines.length - 1] = joined;
+    else lines.push(item);
+  }
+  return lines;
+}
+
+/** A letter stays lowercase unless it has a modifier, because an uppercase one would need Shift. */
+const nameKey = (key: string) =>
+  key
+    .split(/\+(?=.)/)
+    .map((part) => KEY_NAMES[part.toLowerCase()] ?? (key.length === 1 ? part : capitalize(part)))
+    .join("+");
 
 export function createInspector({
   now,
   height,
   onClose,
-  theme = { fg: (_color, text) => text },
+  theme = NO_COLORS,
+  keybindings = new KeybindingsManager(TUI_KEYBINDINGS),
   currentRun = () => [],
 }: InspectorOptions): Inspector {
   const tasks = new Map<string, InspectedTask>();
@@ -205,128 +266,268 @@ export function createInspector({
   /** Not after the page keys, which move the list alone. */
   let listFollowsSelection = true;
 
-  const marker = (isSelected: boolean) => (isSelected ? theme.fg("accent", "› ") : "  ");
-  const wrapDimmed = (text: string, width: number) => wrapTextWithAnsi(text, width).map((row) => theme.fg("dim", row));
+  const accent = (text: string) => theme.fg("accent", text);
+  const muted = (text: string) => theme.fg("muted", text);
+  const marker = (isSelected: boolean) => (isSelected ? accent("› ") : "  ");
+  const highlight = (row: string, isSelected: boolean) => (isSelected ? theme.bg("selectedBg", row) : row);
+  const newestFirst = () => [...tasks.values()].reverse();
 
-  function chooseLayout(width: number, hints: string, narrowHints: string) {
+  /** The user can configure one of the view's own keys for something else, which then wins. */
+  const matchesOwn = (data: string, key: OwnKey) =>
+    (matchesKey(data, key) || (key.length === 1 && matchesKey(data, `shift+${key}`))) &&
+    !SELECT_ACTIONS.some((action) => keybindings.matches(data, action));
+
+  function keyNames(shortcut: SelectAction | OwnKey): string[] {
+    const configured = SELECT_ACTIONS.find((action) => action === shortcut);
+    if (configured) return keybindings.getKeys(configured).map(nameKey);
+    const isTaken = SELECT_ACTIONS.some((action) => keybindings.getKeys(action).some((key) => key === shortcut));
+    return isTaken ? [] : [capitalize(nameKey(shortcut))];
+  }
+
+  /** Leaves out what has no key. A brief hint names only the first of several keys. */
+  function drawHints(hints: Hint[], width: number, isBrief: boolean): string[] {
+    const drawn = hints.flatMap(([use, ...shortcuts]) => {
+      const names = shortcuts.map(keyNames);
+      const count = isBrief ? 1 : Math.max(...names.map(({ length }) => length));
+      const keys = Array.from({ length: count }, (_, index) => {
+        const together = names.flatMap((name) => name[index] ?? []).join("/");
+        return together === "↑/↓" ? "↑↓" : together;
+      });
+      const joined = keys.join(shortcuts.length > 1 ? " / " : "/");
+      return joined ? [accent(joined) + muted(` ${use}`)] : [];
+    });
+    return flow(drawn, width, muted(" · "));
+  }
+
+  function chooseLayout(width: number, hints: Hint[]) {
     const rows = typeof height === "number" ? height : height();
+    const [full, brief] = [false, true].map((isBrief) => drawHints(hints, width, isBrief)) as [string[], string[]];
+    const allHints = full.length > brief.length ? brief : full;
     // Not the current header's length: the layout would flip as metadata appears.
-    const compact = rows < FULL_HEADER_ROWS + MIN_OUTPUT_ROWS + wrapTextWithAnsi(hints, width).length;
-    const shownHints = compact || width < MIN_HINTS_WIDTH ? narrowHints : hints;
-    const separator = compact ? [] : [theme.fg("dim", "─".repeat(width))];
-    return { rows, compact, hints: wrapDimmed(shownHints, width), separator };
+    const compact = rows < FULL_LAYOUT_ROWS + MIN_OUTPUT_ROWS + allHints.length;
+    const narrowHints = hints.filter(([use]) => NARROW_USES.includes(use));
+    const shown = compact || width < MIN_HINTS_WIDTH ? drawHints(narrowHints, width, true) : allHints;
+    const last = shown.at(-1) ?? "";
+    return {
+      rows,
+      compact,
+      gap: rows >= ROOMY_ROWS ? [""] : [],
+      footer: compact
+        ? shown
+        : [rule(width, theme), ...shown.slice(0, -1), spread(last, muted("Read-only"), width) ?? last],
+    };
+  }
+
+  /** The name opposite the first of the texts that leaves enough room for it. */
+  function drawTitle(name: string, texts: string[], width: number) {
+    const roomNextTo = (text: string) => width - visibleWidth(text) - 2;
+    const least = Math.min(MIN_NAME_WIDTH, visibleWidth(name));
+    const right = texts.find((text) => roomNextTo(text) >= least) ?? texts.at(-1)!;
+    const shown = cutText(name, roomNextTo(right));
+    return { line: padText(theme.bold(shown), width - visibleWidth(right)) + right, right, isCut: shown !== name };
+  }
+
+  function drawHeading(label: string, width: number, { count = "", note = "" } = {}): string | undefined {
+    const left = `${accent(label)} ${count && `${muted(count)} `}`;
+    const right = note && ` ${accent(note)}`;
+    const room = width - visibleWidth(left) - visibleWidth(right);
+    return room > 0 ? left + rule(room, theme) + right : undefined;
+  }
+
+  function activityHeading({ view, showsHistory }: InspectedTask, shown: number, width: number): string[] {
+    const total = countCalls(view);
+    const unavailable = total - view.tools.length;
+    const earlier = view.tools.length - shown;
+    const toggles = showsHistory
+      ? ["Show recent only ▴", "Recent ▴"]
+      : earlier > 0
+        ? [`Show ${earlier} earlier ▾`, `${earlier} earlier ▾`]
+        : [""];
+    const notes = toggles.map((toggle) =>
+      [unavailable > 0 && `${unavailable} unavailable`, toggle && [...keyNames("h"), toggle].join(" ")]
+        .filter(Boolean)
+        .join(" · "),
+    );
+    const label = showsHistory ? "ACTIVITY LOG" : "RECENT ACTIVITY";
+    const count = `${shown} of ${total}`;
+    const heading = notes.map((note) => drawHeading(label, width, { count, note })).find(Boolean);
+    if (heading) return [heading];
+    const shortNote = notes.at(-1)!;
+    return [
+      drawHeading(label, width, { count }) ?? `${accent(label)} ${muted(count)}`,
+      ...(shortNote ? wrapTextWithAnsi(shortNote, width).map(accent) : []),
+    ];
   }
 
   function layoutTask(task: InspectedTask, width: number) {
-    const { rows, compact, hints, separator } = chooseLayout(width, HINTS, NARROW_HINTS);
+    const { rows, compact, gap, footer } = chooseLayout(width, HINTS);
     const { view, anchors } = task;
     const { id, agent, title, error, output, status } = view;
-    const position = `Task ${[...tasks.keys()].indexOf(id) + 1}/${tasks.size} · `;
-    // The position changes as older tasks are dropped, unlike the number, which the live area shows in the same way.
-    const identity = ` · ${status} #${id}`;
-    // Only the name is cut, so that the status stays in sight. The compact line goes on after it, and is cut itself.
-    const rest = compact ? "..." : "";
-    const agentWidth = Math.max(0, width - position.length - identity.length - rest.length);
-    const heading = printable(position + truncateToWidth(printable(agent), agentWidth) + identity);
-    const meta = printable(metaLine(view, now()));
-    const metaLines = wrapTextWithAnsi(`${ICONS[status]} ${meta || status}`, width);
+    const place = `${newestFirst().indexOf(task) + 1} of ${tasks.size}`;
+    const symbol = drawStatus(status, theme);
+    const time = elapsedTime(view, now());
+    const withTime = symbol + (time && ` · ${time}`);
+    const number = muted(` · #${id}`);
+    const name = printable(title || agent);
+    const titleLine = drawTitle(
+      name,
+      compact ? [withTime + muted(` · ${place}`) + number, withTime + number, symbol + number] : [withTime, symbol],
+      width,
+    );
+    // The place changes as tasks come and go, unlike the number, which the list shows in the same way. A compact title
+    // always has the number, and the place if there is room.
+    const position = `Task ${place}${compact ? "" : ` · #${id}`}`;
+    const isInTitle = compact && titleLine.right.includes(place);
+    const origin = accent(cameFromList ? "← Task list" : "← Conversation");
+    const isLive = status === "queued" || status === "running";
+    const nav =
+      gap.length > 0
+        ? [spread(origin, muted(`${isLive ? "Live" : "Finished"} · Read-only`), width) ?? origin, rule(width, theme)]
+        : [];
     // A long model identifier takes further rows, as long as some output stays in sight. The rest scrolls with it.
-    const metaRows = compact ? 0 : Math.max(1, rows - hints.length - FULL_HEADER_ROWS - 1);
-    const compactLead = `${heading} · `;
-    const compactRest = printable(`${ICONS[status]} ${[title, meta].filter(Boolean).join(" · ")}`);
-    const compactLine = truncateToWidth(compactLead + compactRest, width);
-    const header = compact
-      ? [compactLine.slice(0, compactLead.length) + colorSymbol(compactLine.slice(compactLead.length), theme)]
-      : [
-          truncateToWidth(heading, width),
-          ...(title ? [truncateToWidth(printable(title), width)] : []),
-          ...metaLines.slice(0, metaRows).map((line) => colorSymbol(line, theme)),
-          ...separator,
-        ];
-
-    const isCut = (text: string, room: number) => visibleWidth(printable(text)) > room;
-    const isLineCut = compact && isCut(compactLead + compactRest, width);
-    const titleWidth = compact
-      ? width - visibleWidth(`${compactLead}${ICONS[status]} `) - (isLineCut ? "...".length : 0)
-      : width;
+    const metaRows = compact ? 0 : Math.max(1, rows - footer.length - nav.length - 3);
+    const meta = [title && agent, view.model, formatThinkingLevel(view), formatUsage(view.usage)];
+    const metaParts = meta.flatMap((part) => (part ? [printable(part)] : []));
+    const wrapped = flow(metaParts, width, " · ").flatMap((line) => wrapTextWithAnsi(line, width));
+    const lastWithPosition = spread(wrapped.at(-1) ?? "", position, width);
+    const withPosition = lastWithPosition
+      ? [...wrapped.slice(0, -1), lastWithPosition]
+      : [...wrapped, position.padStart(width)];
+    const fits = compact || withPosition.length <= metaRows;
+    const metaLines = isInTitle ? wrapped : fits ? withPosition : [position, ...wrapped];
+    const header = [...nav, titleLine.line, ...metaLines.slice(0, metaRows).map(muted)];
     const details = [
-      ...(isCut(agent, agentWidth) ? wrapTextWithAnsi(printable(`Agent: ${agent}`), width) : []),
-      ...(title && isCut(title, titleWidth) ? wrapTextWithAnsi(printable(`Title: ${title}`), width) : []),
-      ...metaLines.slice(metaRows),
+      ...(titleLine.isCut ? wrapTextWithAnsi(`${title ? "Title" : "Agent"}: ${name}`, width) : []),
+      ...metaLines.slice(metaRows).map(muted),
     ].map((row, index) => ({ row, start: DETAILS_START + index }));
 
     const level = levelOf(task);
     const calls = shownCalls(task);
     const selectedRow = selectedIndex(calls, task);
-    const summary = countCalls(view) > 0 ? wrapDimmed(summarizeCalls(task, calls.length), width) : [];
-    const callRows = calls.map((call, index) => ({
-      row: marker(index === selectedRow) + toolLine(call, width - 2, theme, now()),
-      start: callStart(call.number),
-    }));
+    const callsHeading = countCalls(view) > 0 ? [...gap, ...activityHeading(task, calls.length, width)] : [];
+    const numberWidth = String(calls.at(-1)?.number).length;
+    const callRows = calls.map((call, index) => {
+      const number = muted(`${String(call.number).padStart(numberWidth)}.`);
+      const lead = `${marker(index === selectedRow)}${number} ${accent(task.openCalls.has(call.number) ? "▾" : "▸")} `;
+      const row = padText(lead + toolLine(call, width - visibleWidth(lead), theme, now()), width);
+      return { row: highlight(row, index === selectedRow), start: callStart(call.number) };
+    });
 
     const lead = error ? stripTerminalSequences(`Error: ${error}`) + (output ? "\n\n" : "") : "";
     const reply = lead || output ? wrapBody(lead, output, width) : [];
+    const replyLabel = status === "completed" || status === "failed" ? "FINAL RESULT" : "LATEST AGENT MESSAGE";
+    const headingOf = (label: string) => [...gap, drawHeading(label, width) ?? accent(label)];
+    const replyHeading = reply.length > 0 ? headingOf(replyLabel) : [];
 
     // The recent calls stay above the output if there is room for both. All other rows scroll with it.
-    const room = rows - header.length - hints.length;
+    const room = rows - header.length - footer.length;
     const outputRows = Math.min(MIN_OUTPUT_ROWS, details.length + reply.length);
-    const pinnedRows = Math.min(calls.length, room - summary.length - separator.length - outputRows);
+    const roomForCalls = room - callsHeading.length - replyHeading.length - outputRows;
+    const pinnedRows = Math.min(calls.length, roomForCalls);
     // The counts are pinned without any calls if none of these is left.
     const isPinned = !compact && level === "recent" && pinnedRows >= Math.min(1, calls.length);
     const firstPinned = Math.min(Math.max(0, selectedRow - pinnedRows + 1), calls.length - pinnedRows);
-    const pinned =
-      isPinned && summary.length > 0
-        ? [...summary, ...callRows.slice(firstPinned, firstPinned + pinnedRows).map(({ row }) => row), ...separator]
+    const pinnedCalls =
+      isPinned && callsHeading.length > 0
+        ? [...callsHeading, ...callRows.slice(firstPinned, firstPinned + pinnedRows).map(({ row }) => row)]
         : [];
     const activity =
-      isPinned || summary.length === 0
+      isPinned || level === "instructions" || callsHeading.length === 0
         ? []
         : [
-            ...summary.map((row, index) => ({ row, start: CALLS_START + index })),
+            ...callsHeading.map((row, index) => ({ row, start: CALLS_START + index })),
             ...callRows.flatMap((row, index) => {
               const call = calls[index]!;
-              return task.openCalls.has(call.number) ? [row, ...callDetails(call, width)] : [row];
+              return task.openCalls.has(call.number) ? [row, ...callDetails(call, width, theme)] : [row];
             }),
-            ...(reply.length > 0 ? [{ row: theme.fg("dim", "─".repeat(width)), start: CALLS_END }] : []),
           ];
 
-    const content =
-      level === "instructions"
-        ? wrapBody(INSTRUCTIONS_LEAD, stripTerminalSequences(view.task), width)
-        : [...activity, ...reply];
-    const body = [...details, ...content];
+    const content = level === "instructions" ? wrapBody("", stripTerminalSequences(view.task), width) : reply;
+    const heading = level === "instructions" ? headingOf("ORIGINAL INSTRUCTIONS") : replyHeading;
+    // The heading is always in sight unless there is something else to scroll to above the text.
+    const isHeadingPinned = !compact && details.length + activity.length === 0;
+    const pinned = [...pinnedCalls, ...(isHeadingPinned ? heading : [])];
+    const body = [
+      ...details,
+      ...activity,
+      ...(isHeadingPinned ? [] : heading.map((row) => ({ row, start: CALLS_END }))),
+      ...content,
+    ];
     const visible = Math.max(0, room - pinned.length);
     const bottom = Math.max(0, body.length - visible);
     const anchor = anchors.get(level);
     const anchored = anchor === undefined ? bottom : body.findLastIndex(({ start }) => start <= anchor);
     const top = Math.min(bottom, Math.max(0, anchored));
-    return { rows, hints, header: [...header, ...pinned], body, visible, top, bottom, level };
+    return { rows, footer, header: [...header, ...pinned], body, visible, top, bottom, level };
   }
 
-  const isListed = ({ view }: InspectedTask) =>
-    (scope === "session" || currentRun().includes(view.id)) && (filter === "all" || view.status === filter);
-  const listedTasks = () => [...tasks.values()].filter(isListed).map(({ view }) => view);
+  const inScope = (listScope: typeof scope) => {
+    const run = currentRun();
+    return newestFirst().filter(({ view }) => listScope === "session" || run.includes(view.id));
+  };
+  const matchesFilter = ({ view }: InspectedTask) => filter === "all" || view.status === filter;
+  const listedTasks = () =>
+    inScope(scope)
+      .filter(matchesFilter)
+      .map(({ view }) => view);
+
+  const drawChip = (label: string, isSelected: boolean, padding = " ") =>
+    isSelected ? highlight(theme.fg("text", theme.bold(`[${label}]`)), true) : muted(padding + label + padding);
+
+  function listHeader(width: number): string[] {
+    const tabs = [
+      drawChip(`Current run · ${inScope("run").length}`, scope === "run", ""),
+      drawChip(`Session · ${tasks.size}`, scope === "session", ""),
+    ];
+    const name = brand(theme);
+    const origin = padText(accent("← Conversation"), Math.floor((width - visibleWidth(name)) / 2));
+    const statuses = inScope(scope).map(({ view }) => view.status);
+    const chips = FILTERS.flatMap((status) => {
+      const count = status === "all" ? statuses.length : statuses.filter((counted) => counted === status).length;
+      const isShown = count > 0 || status === "all" || status === filter;
+      return isShown ? [drawChip(`${capitalize(status)} ${count}`, status === filter)] : [];
+    });
+    const heading = spread(origin + name, tabs.join(" "), width);
+    return [
+      ...(heading ? [heading] : flow([name, ...tabs], width, " ")),
+      rule(width, theme),
+      ...flow(chips, width, " "),
+    ];
+  }
 
   function layoutList(width: number) {
-    const { rows, hints, separator } = chooseLayout(width, LIST_HINTS, NARROW_LIST_HINTS);
+    const { rows, compact, gap, footer } = chooseLayout(width, LIST_HINTS);
     const listed = listedTasks();
     const index = Math.max(
       0,
       listed.findIndex(({ id }) => id === selected),
     );
-    const heading = [
-      "TaskCrew tasks",
-      scope === "run" ? "Current run" : "Session",
-      `${filter[0]!.toUpperCase()}${filter.slice(1)} (${listed.length})`,
-    ].join(" · ");
-    const header = [truncateToWidth(heading, width), ...separator];
-    const visible = Math.max(0, rows - header.length - hints.length);
+    // A newer task would otherwise take over the highlight from the one that replaced a task no longer listed.
+    selected = listed[index]?.id ?? selected;
+    const place = `${Math.min(index + 1, listed.length)} of ${listed.length}`;
+    const earlier = tasks.size - inScope("run").length;
+    const order = muted(`${place} · Newest first`);
+    const range = muted(scope === "run" ? "This run only" : `Includes ${earlier} from earlier runs`);
+    const shownScope = muted(`${scope === "run" ? "Current run" : "Session"} · ${capitalize(filter)}`);
+    const header = compact
+      ? [spread(`${brand(theme)}  ${shownScope}`, muted(place), width) ?? shownScope]
+      : [...listHeader(width), ...gap];
+    const below = compact ? footer : [...gap, spread(order, range, width) ?? order, ...footer];
+
+    const numberWidth = Math.max(0, ...listed.map(({ id }) => id.length)) + 1;
+    const lead = 2 + numberWidth + 2;
+    const columns = fitColumns(listed, { width: width - lead, now: now(), isShort: compact });
+    const visible = Math.max(0, Math.floor((rows - header.length - below.length) / columns.length));
     if (listFollowsSelection) listTop = Math.min(index, Math.max(listTop, index - visible + 1));
     listTop = Math.min(listTop, Math.max(0, listed.length - visible));
-    const rowWidth = Math.max(0, width - 2);
-    const lines = renderProgress(listed, { now: now(), width: rowWidth, numbered: listed });
-    const body = lines.map((line, row) => marker(row === index) + colorSymbol(truncateToWidth(line, rowWidth), theme));
-    return { rows, hints, header, body, visible, listed, index };
+    const body = listed.slice(listTop, listTop + visible).flatMap((view, row) => {
+      const isSelected = listTop + row === index;
+      const number = marker(isSelected) + muted(`#${view.id}`.padEnd(numberWidth + 2));
+      return drawTask(view, columns, { now: now(), theme }).map((line, part) =>
+        highlight((part === 0 ? number : " ".repeat(lead)) + line, isSelected),
+      );
+    });
+    return { rows, footer: below, header, body, visible, listed, index };
   }
 
   function selectTask(id: string | undefined) {
@@ -336,7 +537,7 @@ export function createInspector({
   }
 
   function switchTask(step: number) {
-    const ids = [...tasks.keys()];
+    const ids = newestFirst().map(({ view }) => view.id);
     const index = selected === undefined ? 0 : ids.indexOf(selected);
     selectTask(ids[Math.min(ids.length - 1, Math.max(0, index + step))]);
   }
@@ -345,9 +546,9 @@ export function createInspector({
   function showList() {
     showsList = true;
     const task = selected === undefined ? undefined : tasks.get(selected);
-    if (!task || isListed(task)) return;
+    if (!task || (inScope(scope).includes(task) && matchesFilter(task))) return;
     filter = "all";
-    if (!isListed(task)) scope = "session";
+    if (!inScope(scope).includes(task)) scope = "session";
   }
 
   function leaveLevel(task: InspectedTask, level: Level) {
@@ -390,24 +591,27 @@ export function createInspector({
     revealCall(task);
   }
 
+  const pageStep = (data: string) =>
+    keybindings.matches(data, "tui.select.pageUp") ? -1 : keybindings.matches(data, "tui.select.pageDown") ? 1 : 0;
+
   function handleListInput(data: string) {
-    const { body, visible, listed, index } = layoutList(lastWidth);
+    const { visible, listed, index } = layoutList(lastWidth);
     const page = Math.max(1, visible - 1);
-    if (matchesKey(data, Key.escape)) onClose();
-    else if (matchesKey(data, Key.up)) selectTask(listed[Math.max(0, index - 1)]?.id);
-    else if (matchesKey(data, Key.down)) selectTask(listed[Math.min(listed.length - 1, index + 1)]?.id);
-    else if (matchesKey(data, Key.enter) && listed[index]) {
-      selected = listed[index].id;
+    const pages = pageStep(data);
+    if (keybindings.matches(data, "tui.select.cancel")) onClose();
+    else if (keybindings.matches(data, "tui.select.up")) selectTask(listed[Math.max(0, index - 1)]?.id);
+    else if (keybindings.matches(data, "tui.select.down")) {
+      selectTask(listed[Math.min(listed.length - 1, index + 1)]?.id);
+    } else if (keybindings.matches(data, "tui.select.confirm") && listed.length > 0) {
       showsList = false;
       cameFromList = true;
-    } else if (matchesKey(data, Key.pageUp) || matchesKey(data, Key.pageDown)) {
+    } else if (pages !== 0) {
       listFollowsSelection = false;
-      const next = listTop + (matchesKey(data, Key.pageUp) ? -page : page);
-      listTop = Math.min(Math.max(0, body.length - visible), Math.max(0, next));
-    } else if (matchesKey(data, Key.tab)) {
+      listTop = Math.min(Math.max(0, listed.length - visible), Math.max(0, listTop + pages * page));
+    } else if (matchesOwn(data, "tab")) {
       scope = scope === "run" ? "session" : "run";
       listFollowsSelection = true;
-    } else if (matchesLetter(data, "f")) {
+    } else if (matchesOwn(data, "f")) {
       filter = FILTERS[(FILTERS.indexOf(filter) + 1) % FILTERS.length]!;
       listFollowsSelection = true;
     }
@@ -416,26 +620,27 @@ export function createInspector({
   function handleTaskInput(data: string) {
     const task = selected === undefined ? undefined : tasks.get(selected);
     const level = task ? levelOf(task) : "recent";
-    if (matchesKey(data, Key.escape)) {
+    if (keybindings.matches(data, "tui.select.cancel")) {
       if (task && level !== "recent") leaveLevel(task, level);
       else if (cameFromList) showList();
       else onClose();
       return;
     }
-    if (matchesLetter(data, "l")) return showList();
-    if (matchesKey(data, Key.left)) return switchTask(-1);
-    if (matchesKey(data, Key.right)) return switchTask(1);
+    if (matchesOwn(data, "l")) return showList();
+    if (matchesOwn(data, "left")) return switchTask(-1);
+    if (matchesOwn(data, "right")) return switchTask(1);
     if (!task) return;
-    if (matchesLetter(data, "p")) {
+    if (matchesOwn(data, "p")) {
       if (level === "instructions") return leaveLevel(task, level);
       task.showsInstructions = true;
-      task.anchors.set("instructions", -INSTRUCTIONS_LEAD.length);
+      task.anchors.set("instructions", CALLS_END);
       return;
     }
-    if (matchesKey(data, Key.pageUp) || matchesKey(data, Key.pageDown)) {
+    const pages = pageStep(data);
+    if (pages !== 0) {
       const { body, visible, top, bottom } = layoutTask(task, lastWidth);
       const page = Math.max(1, visible - 1);
-      const next = Math.min(bottom, Math.max(0, top + (matchesKey(data, Key.pageUp) ? -page : page)));
+      const next = Math.min(bottom, Math.max(0, top + pages * page));
       if (body[next] && (next < bottom || level === "instructions")) task.anchors.set(level, body[next].start);
       else task.anchors.delete(level);
       return;
@@ -443,9 +648,9 @@ export function createInspector({
 
     const calls = shownCalls(task);
     if (level === "instructions" || calls.length === 0) return;
-    if (matchesKey(data, Key.enter)) return toggleDetails(task);
-    if (matchesLetter(data, "h")) return toggleHistory(task);
-    const step = matchesKey(data, Key.up) ? -1 : matchesKey(data, Key.down) ? 1 : 0;
+    if (keybindings.matches(data, "tui.select.confirm")) return toggleDetails(task);
+    if (matchesOwn(data, "h")) return toggleHistory(task);
+    const step = keybindings.matches(data, "tui.select.up") ? -1 : keybindings.matches(data, "tui.select.down") ? 1 : 0;
     if (step === 0) return;
     const next = Math.min(calls.length - 1, Math.max(0, selectedIndex(calls, task) + step));
     task.selectedCall = calls[next]!.number;
@@ -455,20 +660,18 @@ export function createInspector({
   function renderTask(width: number) {
     const task = selected === undefined ? undefined : tasks.get(selected);
     if (!task) {
-      const { rows, hints, separator } = chooseLayout(width, HINTS, NARROW_HINTS);
-      const header = [truncateToWidth("No subagent tasks yet.", width), ...separator];
-      return { rows, hints, header, shown: [] };
+      const { rows, footer } = chooseLayout(width, HINTS);
+      return { rows, footer, header: ["No subagent tasks yet."], body: [] };
     }
-    const { rows, hints, header, body, visible, top, bottom, level } = layoutTask(task, width);
+    const { rows, footer, header, body, visible, top, bottom, level } = layoutTask(task, width);
     // A resize can bring the end into view without a key press.
     if (level === "recent" && top === bottom) task.anchors.delete(level);
-    return { rows, hints, header, shown: body.slice(top, top + visible).map(({ row }) => row) };
+    return { rows, footer, header, body: body.slice(top, top + visible).map(({ row }) => row) };
   }
 
   function renderList(width: number) {
-    const { body, visible, ...layout } = layoutList(width);
-    const empty = body.length === 0 ? [truncateToWidth("No tasks to list here.", width)] : [];
-    return { ...layout, shown: [...empty, ...body.slice(listTop, listTop + visible)] };
+    const { listed, body, ...layout } = layoutList(width);
+    return { ...layout, body: listed.length === 0 ? ["No tasks to list here."] : body };
   }
 
   return {
@@ -493,9 +696,9 @@ export function createInspector({
     },
 
     remove(id) {
-      const index = [...tasks.keys()].indexOf(id);
+      const index = newestFirst().findIndex(({ view }) => view.id === id);
       tasks.delete(id);
-      if (selected === id) selected = [...tasks.keys()][Math.min(index, tasks.size - 1)];
+      if (selected === id) selected = newestFirst()[Math.min(index, tasks.size - 1)]?.view.id;
     },
 
     select(id) {
@@ -509,14 +712,17 @@ export function createInspector({
 
     render(width) {
       lastWidth = width;
-      const { rows, hints, header, shown } = showsList ? renderList(width) : renderTask(width);
-      const room = Math.max(0, rows - hints.length);
-      const padding = Array<string>(Math.max(0, room - header.length - shown.length)).fill("");
+      const { rows, footer, header, body } = showsList ? renderList(width) : renderTask(width);
+      const room = Math.max(0, rows - footer.length);
+      const padding = Array<string>(Math.max(0, room - header.length - body.length)).fill("");
       // A very short view loses header lines rather than the key hints.
-      const lines = [...[...header, ...shown, ...padding].slice(0, room), ...hints].slice(0, rows);
+      const lines = [...[...header, ...body, ...padding].slice(0, room), ...footer].slice(0, rows);
       // Other widgets or footer lines can leave fullscreen less room than `rows`. It clips around the cursor
       // marker, so marking the last hint keeps the hints on screen.
-      return lines.map((line, index) => (index === lines.length - 1 ? line + CURSOR_MARKER : line));
+      return lines.map((line, index) => {
+        const shown = truncateToWidth(line, width, "");
+        return index === lines.length - 1 ? shown + CURSOR_MARKER : shown;
+      });
     },
 
     handleInput(data) {

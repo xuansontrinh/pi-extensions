@@ -5,6 +5,7 @@ import {
   Text,
   TuiAltScreen,
   TuiMainScreen,
+  visibleWidth,
   VStack,
   type Component,
   type OverlayHandle,
@@ -14,30 +15,33 @@ import {
 } from "@earendil-works/pi-tui";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { describeCall, type TaskView } from "../src/renderer.js";
-import { plainTheme, TO_FIRST_TASK } from "./support/activity.js";
+import { ENTER, inspectTasks, plainTheme, TO_FIRST_TASK } from "./support/activity.js";
 import { LARGE, SMALL } from "./support/display.js";
 import {
   interactiveContext,
   KEYS,
+  NOW,
   patient,
   plain,
   runningReviews,
   scoutSession,
   taskView,
 } from "./support/inspection.js";
+import { isRule, namingTheme, styleOf } from "./support/layout.js";
 
 type Session = Pick<Awaited<ReturnType<typeof scoutSession>>, "children" | "pi">;
 
 const SIZES = [LARGE, { rows: 18, columns: 64 }, SMALL, { rows: 45, columns: 110 }];
+const BACK_HINT = /Esc\/Ctrl\+C\s+Back/;
 const HINTS = [
   /←\/→\s+Switch\s+task/,
-  /↑\/↓\s+Select/,
+  /↑↓\s+Select/,
   /Enter\s+Details/,
   /H\s+History/,
   /P\s+Instructions/,
   /PgUp\/PgDn\s+Scroll/,
   /L\s+List/,
-  /Esc\s+Back/,
+  BACK_HINT,
 ];
 const COMPACT_HINTS = [/↑↓ Select · Enter Details · Esc Back/];
 const hintsAt = (size: typeof LARGE) => (size === SMALL ? COMPACT_HINTS : HINTS);
@@ -191,6 +195,120 @@ async function openRegular(session: Session, { popupRows = 0 } = {}) {
   };
 }
 
+describe("the sections of the inspector", () => {
+  const step = (number: number, state: "done" | "running" = "done") => ({
+    name: "read",
+    label: `Read step-${number}.ts`,
+    args: `path: step-${number}.ts`,
+    state,
+    startedAt: NOW - 3_000,
+    ...(state === "done" && { endedAt: NOW - 1_000, result: `result-${number}` }),
+  });
+  const task = taskView({
+    id: "7",
+    title: "Review auth",
+    agent: "reviewer",
+    startedAt: NOW - 581_000,
+    model: "acme/fast",
+    thinkingLevel: "high",
+    usage: { input: 1234, output: 567, cacheRead: 0, cacheWrite: 0, cost: 0.0421, turns: 1 },
+    tools: [1, 2, 3, 4, 5].map((number) => step(number)).concat(step(6, "running")),
+    output: "Checking the narrow layout next.",
+  });
+  const newer = taskView({ id: "8", title: "Check types" });
+
+  function inspect(view = task) {
+    const { inspector, press } = inspectTasks([view, newer], { theme: namingTheme });
+    return {
+      rows: (...keys: string[]) =>
+        press(...keys)
+          .split("\n")
+          .map((row) => row.trimEnd()),
+      written: () => inspector.render(100).join("\n"),
+    };
+  }
+  const indexOf = (rows: string[], pattern: RegExp) => rows.findIndex((row) => pattern.test(row));
+
+  it("are the title opposite the status and time, then the agent, model, usage and position", () => {
+    const rows = inspect().rows();
+
+    const title = indexOf(rows, /^Review auth +▶ Running · 9m 41s$/);
+    const activity = indexOf(rows, /^RECENT ACTIVITY\b/);
+    expect(title).toBeGreaterThanOrEqual(0);
+    expect(visibleWidth(rows[title]!)).toBe(100);
+    expect(rows[title + 1]).toMatch(/^reviewer\b.* Task 2 of 2 · #7$/);
+    expect(visibleWidth(rows[title + 1]!)).toBe(100);
+    const secondary = rows.slice(title + 1, activity).join("\n");
+    for (const text of ["acme/fast", "thinking high", "↑1.2k ↓567", "$0.0421"]) expect(secondary).toContain(text);
+  });
+
+  it("have the numbered actions with their durations below a heading that counts them", () => {
+    const { rows } = inspect();
+    const recent = rows();
+
+    const heading = indexOf(recent, /^RECENT ACTIVITY +4 of 6 ─+ .*\b2 earlier\b/);
+    expect(heading).toBeGreaterThan(0);
+    expect(recent.slice(heading + 1, heading + 5)).toEqual([
+      expect.stringMatching(/^ {2}3\. ▸ ✓ Read step-3\.ts +2s$/),
+      expect.stringMatching(/^ {2}4\. ▸ ✓ Read step-4\.ts +2s$/),
+      expect.stringMatching(/^ {2}5\. ▸ ✓ Read step-5\.ts +2s$/),
+      expect.stringMatching(/^› 6\. ▸ ▶ Read step-6\.ts +3s$/),
+    ]);
+
+    const all = rows("h");
+    expect(indexOf(all, /^› 6\. /) - indexOf(all, /^ACTIVITY LOG\b.*─/)).toBe(6);
+  });
+
+  it("number the actions by their place among all of them, also those no longer available", () => {
+    const tools = [98, 99, 100].map((number) => ({ ...step(number), number }));
+
+    const rows = inspect({ ...task, tools, toolCount: 100 }).rows();
+
+    const shown = rows.join("\n");
+    for (const number of [98, 99, 100]) expect(shown).toContain(` ${number}. ▸ ✓ Read step-${number}.ts`);
+  });
+
+  it("have the details of an action right below it, and above the message", () => {
+    const rows = inspect().rows(KEYS.up, ENTER);
+
+    const order = [
+      /^› 5\. ▾ ✓ Read step-5\.ts/,
+      /path: step-5\.ts/,
+      /result-5/,
+      /^ {2}6\. ▸ ▶ Read step-6\.ts/,
+      /^LATEST AGENT MESSAGE ─+$/,
+      /^Checking the narrow layout next\.$/,
+    ].map((pattern) => indexOf(rows, pattern));
+    expect(order).not.toContain(-1);
+    expect(order).toEqual(order.toSorted((a, b) => a - b));
+  });
+
+  it("end with the final result once the task has completed", () => {
+    const rows = inspect({ ...task, status: "completed", endedAt: NOW, output: "All checks pass." }).rows();
+
+    const heading = indexOf(rows, /^FINAL RESULT ─+$/);
+    expect(visibleWidth(rows[heading] ?? "")).toBe(100);
+    expect(rows[heading + 1]).toBe("All checks pass.");
+    expect(rows.join("\n")).not.toContain("LATEST AGENT MESSAGE");
+  });
+
+  it("are told apart by weight and color, with a background for the selected action only", () => {
+    const { rows, written } = inspect();
+    expect(rows().some(isRule)).toBe(true);
+    const shown = written();
+
+    expect(styleOf("Review auth", shown)?.bold).toBe(true);
+    for (const text of ["reviewer", "acme/fast", "Task 2 of 2"]) {
+      expect(styleOf(text, shown)).toMatchObject({ bold: false, color: expect.stringMatching(/^(?:muted|dim)$/) });
+    }
+    for (const heading of ["RECENT ACTIVITY", "LATEST AGENT MESSAGE"]) {
+      expect(styleOf(heading, shown)?.color).toBe("accent");
+    }
+    expect(styleOf("Read step-6.ts", shown)?.background).toBeDefined();
+    expect(styleOf("Read step-5.ts", shown)?.background).toBeUndefined();
+  });
+});
+
 it("opens no view and sends no notification in RPC mode, before or after a task has run", async () => {
   const { home, pi } = await scoutSession({ released: true });
   const ui = { custom: vi.fn(), notify: vi.fn() };
@@ -210,7 +328,7 @@ describe("the inspector in Pi's fullscreen layout", { timeout: 20_000 }, () => {
 
     for (const size of SIZES) {
       const screen = await resize(size);
-      for (const text of [/Task 1\/2/, ...hintsAt(size)]) expect(screen).toMatch(text);
+      for (const text of [/\b2 of 2\b/, ...hintsAt(size)]) expect(screen).toMatch(text);
     }
   });
 
@@ -234,7 +352,7 @@ describe("the inspector in Pi's fullscreen layout", { timeout: 20_000 }, () => {
     await vi.waitFor(() => expect(screen()).toContain("row-200"), patient);
 
     const grown = await resize(LARGE);
-    for (const text of [/^Task 1\/1/m, /row-200/, ...HINTS]) expect(grown).toMatch(text);
+    for (const text of [/\bTask 1 of 1\b/, /row-200/, ...HINTS]) expect(grown).toMatch(text);
     press("p");
     await vi.waitFor(() => expect(screen()).toContain("Review auth"), patient);
   });
@@ -299,7 +417,7 @@ describe("the inspector in Pi's regular layout", { timeout: 20_000 }, () => {
     const lines = Array.from({ length: 80 }, (_, index) => `reply-${index + 1}`);
     lines.forEach((_, index) => stream(lines.slice(0, index + 1).join("\n")));
 
-    expect(screen()).toMatch(/Task 1\/2/);
+    expect(screen()).toMatch(/\bTask 2 of 2\b/);
     expect(screen()).not.toContain("reply-");
     toParent.forEach(press);
     expect(screen()).toContain("reply-80");
@@ -309,10 +427,10 @@ describe("the inspector in Pi's regular layout", { timeout: 20_000 }, () => {
   it("keeps the scrollback when Pi's content got shorter before it opened", async () => {
     const { press, screen, scrollbackClears } = await openRegular(await runningReviews(), { popupRows: 6 });
 
-    for (const text of [/Task 1\/2/, ...HINTS]) expect(screen()).toMatch(text);
+    for (const text of [/\bTask 2 of 2\b/, ...HINTS]) expect(screen()).toMatch(text);
     toParent.forEach(press);
 
-    expect(screen()).not.toMatch(/Esc\s+Back/);
+    expect(screen()).not.toMatch(BACK_HINT);
     expect(scrollbackClears()).toBe(0);
   });
 
@@ -321,9 +439,9 @@ describe("the inspector in Pi's regular layout", { timeout: 20_000 }, () => {
 
     show(new Text("Run project agent?", 0, 0));
     expect(screen()).toContain("Run project agent?");
-    expect(screen()).not.toMatch(/Task 1\/2/);
+    expect(screen()).not.toMatch(/\bTask 2 of 2\b/);
 
     show(prompt);
-    expect(screen()).toMatch(/Task 1\/2/);
+    expect(screen()).toMatch(/\bTask 2 of 2\b/);
   });
 });

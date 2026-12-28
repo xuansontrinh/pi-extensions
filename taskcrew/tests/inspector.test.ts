@@ -39,7 +39,7 @@ describe("inspector contents", () => {
     const text = screen();
 
     expect(text).toContain("scout");
-    expect(text).toContain("running");
+    expect(text).toContain("Running");
     expect(text).toContain("read");
     expect(text).toContain("grep");
     expect(text).toContain("Found two callers");
@@ -64,7 +64,7 @@ describe("inspector contents", () => {
     inspector.update(taskView({ status: "completed", output: "final answer" }));
 
     expect(screen()).toContain("final answer");
-    expect(screen()).toContain("completed");
+    expect(screen()).toContain("Completed");
     expect(screen()).not.toContain("first draft");
   });
 });
@@ -84,26 +84,26 @@ describe("selecting and switching tasks", () => {
     expect(press("p")).toContain("Review the billing module");
   });
 
-  it("switches to the next and previous task with the arrow keys", () => {
+  it("switches to newer tasks with the left arrow and to older ones with the right arrow", () => {
     const third = taskView({ id: "run-3", task: "Review the search module", output: "SEARCH-NOTES" });
     const { screen, press } = inspectTasks([authRun, billingRun, third]);
 
     expect(screen()).toContain("AUTH-NOTES");
-    expect(press(KEYS.right)).toContain("BILLING-NOTES");
-    expect(press(KEYS.right)).toContain("SEARCH-NOTES");
     expect(press(KEYS.left)).toContain("BILLING-NOTES");
+    expect(press(KEYS.left)).toContain("SEARCH-NOTES");
+    expect(press(KEYS.right)).toContain("BILLING-NOTES");
     expect(screen()).not.toContain("SEARCH-NOTES");
   });
 
   it("keeps updates of another task out of the selected view and shows them once selected", () => {
     const { inspector, screen, press } = inspectTasks([authRun, billingRun]);
-    press(KEYS.right);
+    press(KEYS.left);
 
     inspector.update({ ...authRun, output: "AUTH-NEWER" });
 
     expect(screen()).toContain("BILLING-NOTES");
     expect(screen()).not.toContain("AUTH-NEWER");
-    press(KEYS.left);
+    press(KEYS.right);
     expect(screen()).toContain("AUTH-NEWER");
     expect(screen()).not.toContain("BILLING-NOTES");
   });
@@ -140,8 +140,8 @@ describe("scrolling", () => {
   it("scrolls the output of the selected task only", () => {
     const { press } = inspectTasks([longOutput, taskView({ id: "run-2", output: "SHORT-NOTES" })], small);
 
-    expect(press(KEYS.right, KEYS.pageUp, KEYS.pageUp)).toContain("SHORT-NOTES");
-    expect(press(KEYS.left)).toContain("row-100");
+    expect(press(KEYS.left, KEYS.pageUp, KEYS.pageUp)).toContain("SHORT-NOTES");
+    expect(press(KEYS.right)).toContain("row-100");
   });
 });
 

@@ -49,7 +49,10 @@ function afterOptions(args: string[], { flags = "", values = "" }: Options): str
   for (; index < args.length && isOption(args[index]!); index++) {
     const option = args[index]!;
     if (values.split(" ").includes(option)) index++;
-    else if (!option.includes("=") && !flags.split(" ").includes(option)) return [];
+    else if (flags.split(" ").includes(option)) {
+      // Some flags take a number if there is one, as in `make -j 4`.
+      if (/^\d+$/.test(args[index + 1] ?? "")) index++;
+    } else if (!option.includes("=")) return [];
   }
   return args.slice(index);
 }
@@ -82,11 +85,11 @@ const named =
     /^\w[\w:.-]*$/.test(name) ? `Run ${kind} ${name}` : undefined;
 
 const targets =
-  (withoutTarget?: string): Describe =>
+  (options: Options, withoutTarget?: string): Describe =>
   (args) => {
-    const words = afterOptions(args, { flags: "-k -s -B -j --silent", values: "-C -f" });
+    const words = afterOptions(args, options);
     if (words.length === 1) return named("target")(words);
-    return args.length === 0 || args.every((word) => /^-j\d*$/.test(word)) ? withoutTarget : undefined;
+    return /^(-j ?\d*)?$/.test(args.join(" ")) ? withoutTarget : undefined;
   };
 
 const launcher =
@@ -282,7 +285,7 @@ const PROGRAMS: Programs = {
   rspec: unless("--init -v", TESTS),
   rubocop: unless("-L --list-target-files --show-cops --init -v -V", LINT),
   rails: subcommands({ test: TESTS }),
-  rake: targets(),
+  rake: targets({ flags: "-s -B --silent", values: "-C -f -j" }),
 
   composer: subcommands({ install: unless("--download-only", INSTALL), run: script, "run-script": script }),
   phpunit: phpTests,
@@ -304,9 +307,9 @@ const PROGRAMS: Programs = {
   cmake: unless("-n --just-print", (args) =>
     args[0] === "--build" && !args.some((word) => /^(-t|--target)\b/.test(word)) ? BUILD : undefined,
   ),
-  make: targets(BUILD),
-  ninja: targets(BUILD),
-  just: targets(),
+  make: targets({ flags: "-k -s -B -j --silent", values: "-C -f" }, BUILD),
+  ninja: targets({ values: "-C -f -j -k" }, BUILD),
+  just: targets({ values: "-f -j" }),
   "clang-tidy": unless(
     "--list-checks -list-checks --dump-config -dump-config --explain-config -explain-config --verify-config " +
       "-verify-config",

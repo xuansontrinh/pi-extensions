@@ -1,5 +1,5 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import { CURSOR_MARKER, Text, truncateToWidth, visibleWidth, type Component, type TUI } from "@earendil-works/pi-tui";
+import { CURSOR_MARKER, Text, visibleWidth, type Component, type TUI } from "@earendil-works/pi-tui";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { createLiveArea, renderLive, type TaskStatus, type TaskView } from "../src/renderer.js";
 import type { Progress } from "../src/types.js";
@@ -16,18 +16,13 @@ import {
 import { failed } from "./support/delegation.js";
 import { LARGE, openPiRunning, rowsOf, scout, SMALL, type Pi } from "./support/display.js";
 import { KEYS, NOW, plain, taskView } from "./support/inspection.js";
+import { boardRows as board, headerOf, isRule, namingTheme, styleOf, taskBlocks } from "./support/layout.js";
 
 vi.mock("../src/runner.js");
 
 const read = (id: string, path = "/work/session.ts") => [toolStart(id, "read", { path }), toolEnd(id, "read", "text")];
 const sixReads = () => Array.from({ length: 6 }, (_, index) => read(`call-${index}`, `/work/part-${index}.ts`)).flat();
 const callCount = (count: number) => new RegExp(`\\b${count} (?:tool )?(?:calls?|tools?)\\b`);
-
-function board(views: TaskView[], options: Partial<Parameters<typeof renderLive>[1]> = {}) {
-  const { width = 100 } = options;
-  const rows = renderLive(views, { now: NOW, rows: 10, width, ...options });
-  return plain(rows.map((row) => truncateToWidth(row, width, ""))).split("\n");
-}
 
 const running = taskView({
   id: "2",
@@ -54,19 +49,73 @@ const cancelled = ended("6", "Slow queries", "cancelled");
 const active = [running, failure, queued];
 const inactive = [links, exported, cancelled];
 const views = [links, ...active, exported, cancelled];
-const COUNTS = ["1 running", "1 queued", "1 failed", "2 completed", "1 cancelled"];
+const parts = Array.from({ length: 12 }, (_, index) =>
+  taskView({ id: `${index + 10}`, title: `Part ${String.fromCharCode(65 + index)}` }),
+);
+const COUNTS = ["1 running", "1 failed", "1 queued", "2 completed", "1 cancelled"];
 
 const titlesOf = (tasks: readonly TaskView[]) => tasks.map(({ title }) => title!);
 const titlesIn = (rows: string[], tasks = views) =>
   rows.flatMap((row) => titlesOf(tasks).filter((title) => row.includes(title)));
 
-describe("the compact board", () => {
-  it("starts with the counts and the way to inspect, then lists only the active and failed tasks", () => {
-    const [header, ...rows] = board(views);
+/** The live area as it is without any choices, in a terminal where other components take some of the lines. */
+function liveArea(tasks: TaskView[], { lines = 40, columns = 100, otherLines = 0, theme = plainTheme as Theme } = {}) {
+  const children: Component[] = [new Text("", 0, 0)];
+  const tui = { children, terminal: { columns, rows: lines }, requestRender: () => undefined };
+  const area = createLiveArea(tui as unknown as TUI, theme, () => tasks);
+  onTestFinished(() => area.dispose());
+  children.push(area, new Text(Array<string>(otherLines).fill("other").join("\n"), 0, 0));
+  return area.render(columns);
+}
 
-    for (const text of [...COUNTS, "/taskcrew"]) expect(header).toContain(text);
-    expect(rows).toHaveLength(3);
-    expect(titlesIn(rows).toSorted()).toEqual(titlesOf(active).toSorted());
+describe("the compact board", () => {
+  it("has its name and the counts on the left, and the way to inspect on the right", () => {
+    const header = headerOf(board(views));
+
+    expect(header).toMatch(new RegExp(`^TASKCREW +${COUNTS.join(" · ")} +/taskcrew to inspect$`));
+    expect(visibleWidth(header)).toBe(100);
+  });
+
+  it("lists only the active and failed tasks", () => {
+    const blocks = taskBlocks(board(views));
+
+    expect(blocks).toHaveLength(3);
+    expect(titlesIn(blocks.flat()).toSorted()).toEqual(titlesOf(active).toSorted());
+  });
+
+  it("is set apart by a line above it, and by another one above the count of the other tasks", () => {
+    const shown = board([...views, ...parts]);
+
+    const more = shown.findIndex((row) => /\d more\b/.test(row));
+    expect(shown.flatMap((row, index) => (isRule(row) ? [index] : []))).toEqual([0, more - 1]);
+    for (const row of [shown[0]!, shown[more - 1]!]) expect(visibleWidth(row)).toBe(100);
+  });
+
+  it("gives up these lines before it leaves out a task", () => {
+    expect(titlesIn(board(active, { rows: 4 }))).toHaveLength(3);
+    expect(titlesIn(board(parts, { rows: 7, maxRows: 5 }), parts)).toHaveLength(5);
+  });
+
+  it("has its name and the titles in bold, the rest muted, and a color for each status", () => {
+    const written = liveArea(views, { theme: namingTheme }).join("\n");
+
+    expect(styleOf("TASKCREW", written)).toMatchObject({ bold: true, color: "accent" });
+    for (const { title } of active) expect(styleOf(title!, written)?.bold).toBe(true);
+    for (const text of ["1 running", "2 completed", running.agent]) {
+      expect(styleOf(text, written)).toMatchObject({ bold: false, color: expect.stringMatching(/^(?:muted|dim)$/) });
+    }
+    expect(styleOf("───", written)?.color).toMatch(/^(?:muted|dim|border|borderMuted)$/);
+    const colors = ["▶ Running", "✗ Failed", "Queued"].map((status) => styleOf(status, written)?.color);
+    expect(new Set([...colors, undefined]).size).toBe(4);
+  });
+
+  it("numbers only the tasks that have no title or share it with another one", () => {
+    const untitled = taskView({ id: "7" });
+    const same = ["8", "9"].map((id) => ({ ...running, id, title: "Stale tokens" }));
+
+    const shown = board([running, untitled, ...same]).join("\n");
+
+    expect(shown.match(/#\d+/g)?.toSorted()).toEqual(["#7", "#8", "#9"]);
   });
 
   it("shows the tool calls and the elapsed time of each task, which stands still once the task has failed", () => {
@@ -81,33 +130,34 @@ describe("the compact board", () => {
   it("is only a header once every task has succeeded or was cancelled", () => {
     const shown = board(inactive);
 
-    expect(shown).toHaveLength(1);
-    for (const text of ["2 completed", "1 cancelled", "/taskcrew"]) expect(shown[0]).toContain(text);
+    expect(shown.filter((row) => !isRule(row))).toHaveLength(1);
+    for (const text of ["2 completed", "1 cancelled", "/taskcrew"]) expect(headerOf(shown)).toContain(text);
   });
 
   it("counts every task in its header when there is no room to list them", () => {
     for (const rows of [1, 2, 3]) {
       const shown = board(views, { rows });
       expect(shown.length).toBeLessThanOrEqual(rows);
-      for (const text of COUNTS) expect(shown[0]).toContain(text);
+      for (const text of COUNTS) expect(headerOf(shown)).toContain(text);
     }
   });
 
   it("keeps the counts, the command and the status of each task in 40 columns", () => {
-    const [header, ...rows] = board([running, failure], { width: 40 });
+    const shown = board([running, failure], { width: 40 });
 
-    for (const text of ["1 running", "1 failed", "/taskcrew"]) expect(header).toContain(text);
-    expect(rows).toContainEqual(expect.stringMatching(/▶.*running/));
-    expect(rows).toContainEqual(expect.stringMatching(/✗.*failed/));
+    for (const text of [/1 running|▶1/, /1 failed|✗1/, /\/taskcrew/]) expect(headerOf(shown)).toMatch(text);
+    const rows = taskBlocks(shown).flat();
+    expect(rows).toContainEqual(expect.stringMatching(/▶ Running/));
+    expect(rows).toContainEqual(expect.stringMatching(/✗ Failed/));
   });
 });
 
 describe("the choices for the board", () => {
   it("include a full mode, which lists every status, active and failed tasks first", () => {
-    const [header, ...rows] = board(views, { mode: "full" });
+    const shown = board(views, { mode: "full" });
 
-    for (const text of COUNTS) expect(header).toContain(text);
-    const listed = titlesIn(rows);
+    for (const text of COUNTS) expect(headerOf(shown)).toContain(text);
+    const listed = titlesIn(shown);
     expect(listed.slice(0, 3).toSorted()).toEqual(titlesOf(active).toSorted());
     expect(listed.slice(3).toSorted()).toEqual(titlesOf(inactive).toSorted());
   });
@@ -116,14 +166,16 @@ describe("the choices for the board", () => {
     ["compact", active],
     ["full", views],
   ] as const)("include the newest tasks first in %s mode", (mode, listed) => {
-    const [, ...rows] = board(views, { mode, order: "newest" });
-
-    expect(titlesIn(rows)).toEqual(titlesOf(listed.toReversed()));
+    expect(titlesIn(board(views, { mode, order: "newest" }))).toEqual(titlesOf(listed.toReversed()));
   });
 
-  const parts = Array.from({ length: 12 }, (_, index) =>
-    taskView({ id: `${index + 10}`, title: `Part ${String.fromCharCode(65 + index)}` }),
-  );
+  it("list running, failed and queued tasks in turn otherwise, with the newest first in each status", () => {
+    const statuses: TaskStatus[] = ["running", "queued", "failed", "running", "queued", "failed"];
+    const mixed = statuses.map((status, index) => ({ ...parts[index]!, status }));
+
+    const expected = [3, 0, 5, 2, 4, 1].map((index) => mixed[index]!);
+    expect(titlesIn(board(mixed), mixed)).toEqual(titlesOf(expected));
+  });
 
   /** Returns how many tasks the board lists, once it counts the others. */
   function listedNextToCount(shown: string[]) {
@@ -138,10 +190,19 @@ describe("the choices for the board", () => {
       const shown = board([...parts, links, exported], { rows: 20, maxRows });
 
       expect(listedNextToCount(shown)).toBe(maxRows);
-      expect(shown).toHaveLength(maxRows + 2);
-      expect(board(parts.slice(0, maxRows), { rows: 20, maxRows })).toHaveLength(maxRows + 1);
+      const allListed = board(parts.slice(0, maxRows), { rows: 20, maxRows });
+      expect(titlesIn(allListed, parts)).toHaveLength(maxRows);
+      expect(allListed.join("\n")).not.toMatch(/\bmore\b/);
     },
   );
+
+  it("say how many of the other tasks have which status", () => {
+    const waiting = parts.slice(0, 6).map((view) => ({ ...view, status: "queued" as const }));
+
+    const shown = board([...waiting, ...parts.slice(6)], { maxRows: 3 });
+
+    expect(shown.at(-1)).toMatch(/\b9 more · 3 running · 6 queued\b/);
+  });
 
   it("never make the board higher than the room there is", () => {
     const shown = board(parts, { rows: 4, maxRows: 8 });
@@ -149,16 +210,6 @@ describe("the choices for the board", () => {
     expect(shown.length).toBeLessThanOrEqual(4);
     expect(listedNextToCount(shown)).toBeGreaterThan(0);
   });
-
-  /** The live area as it is without any choices, in a terminal where other components take some of the lines. */
-  function liveArea(lines: number, otherLines = 0) {
-    const children: Component[] = [new Text("", 0, 0)];
-    const tui = { children, terminal: { columns: 100, rows: lines }, requestRender: () => undefined };
-    const area = createLiveArea(tui as unknown as TUI, plainTheme as Theme, () => parts);
-    onTestFinished(() => area.dispose());
-    children.push(area, new Text(Array<string>(otherLines).fill("other").join("\n"), 0, 0));
-    return plain(area.render(100)).split("\n");
-  }
 
   it.each([
     [14, 2],
@@ -170,17 +221,18 @@ describe("the choices for the board", () => {
     [59, 6],
     [60, 10],
   ])("default to an automatic limit, which in a terminal of %i lines is %i tasks", (lines, expected) => {
-    const shown = liveArea(lines);
+    for (const columns of [100, 40]) {
+      const shown = plain(liveArea(parts, { lines, columns })).split("\n");
 
-    expect(listedNextToCount(shown)).toBe(expected);
-    expect(shown).toHaveLength(expected + 2);
+      expect(listedNextToCount(shown)).toBe(expected);
+    }
   });
 
   it("list fewer tasks automatically when the editor leaves less room", () => {
-    const shown = liveArea(40, 33);
+    const shown = plain(liveArea(parts, { otherLines: 33 })).split("\n");
 
     expect(shown.length).toBeLessThanOrEqual(7);
-    expect(shown[0]).toContain("12 running");
+    expect(headerOf(shown)).toContain("12 running");
     expect(listedNextToCount(shown)).toBeGreaterThan(0);
   });
 
@@ -239,18 +291,7 @@ describe("the board in Pi", { timeout: 20_000 }, () => {
 const SYMBOLS = { running: "▶", failed: "✗" } satisfies Partial<Record<TaskStatus, string>>;
 type Shown = keyof typeof SYMBOLS;
 
-/** The color in effect where the text was last written. */
-function colorOf(text: string, written: string): string | undefined {
-  const codes = written.slice(0, Math.max(0, written.lastIndexOf(text))).matchAll(/\x1b\[([\d;]*)m/g);
-  let color: string | undefined;
-  for (const [, code = ""] of codes) {
-    if (/^(?:0|39)?$/.test(code)) color = undefined;
-    else if (/^(?:3[0-7]|9[0-7]|38;.+)$/.test(code)) color = code;
-  }
-  return color;
-}
-
-const statusColor = (status: Shown, written: string) => colorOf(SYMBOLS[status], written) ?? colorOf(status, written);
+const statusColor = (status: Shown, written: string) => styleOf(SYMBOLS[status], written)?.color;
 
 describe("status cues in Pi", { timeout: 20_000 }, () => {
   async function openWithFailure() {
@@ -271,8 +312,21 @@ describe("status cues in Pi", { timeout: 20_000 }, () => {
 
   function expectCue(pi: Pi, status: Shown) {
     expect(pi.screen()).toContain(SYMBOLS[status]);
-    expect(pi.screen()).toContain(status);
+    expect(pi.screen()).toMatch(new RegExp(status, "i"));
   }
+
+  it("come with a background for what is selected in the list and in the inspector", async () => {
+    const pi = await openPiRunning(calls);
+    pi.theme("dark");
+    await report(pi, 0, progressOf(toolStart("a", "grep"), toolStart("b", "find")));
+
+    const list = await writtenBy(pi, () => pi.command("/taskcrew"));
+    expect(styleOf("#2", list)?.background).toBeDefined();
+    expect(styleOf("#1", list)?.background).toBeUndefined();
+    const inspected = await writtenBy(pi, () => [ENTER, KEYS.right].forEach((key) => pi.press(key)));
+    expect(styleOf("find", inspected)?.background).toBeDefined();
+    expect(styleOf("grep", inspected)?.background).toBeUndefined();
+  });
 
   it.each<[string, (pi: Pi) => unknown, RegExp]>([
     ["on the board", () => undefined, /\/taskcrew/],
@@ -297,9 +351,9 @@ describe("status cues in Pi", { timeout: 20_000 }, () => {
   it("have their own theme colors in the inspector, and stay legible after a resize and a change of theme", async () => {
     const pi = await openWithFailure();
     await inspectFirstTask(pi);
-    const runningDark = statusColor("running", await writtenBy(pi, () => pi.press(KEYS.right)));
+    const runningDark = statusColor("running", await writtenBy(pi, () => pi.press(KEYS.left)));
     expectCue(pi, "running");
-    const failedDark = statusColor("failed", await writtenBy(pi, () => pi.press(KEYS.left)));
+    const failedDark = statusColor("failed", await writtenBy(pi, () => pi.press(KEYS.right)));
     expectCue(pi, "failed");
     const failedLight = statusColor("failed", await writtenBy(pi, () => pi.theme("light")));
 
@@ -309,7 +363,7 @@ describe("status cues in Pi", { timeout: 20_000 }, () => {
 
     await writtenBy(pi, () => pi.resize(SMALL));
     expectCue(pi, "failed");
-    pi.press(KEYS.right);
+    pi.press(KEYS.left);
     await pi.settle();
     expectCue(pi, "running");
   });
@@ -340,7 +394,7 @@ it("a narrow inspector hints at the main keys, and the other keys still work", (
 
   expect(press("h", ...Array<string>(10).fill(KEYS.up))).toContain("part-0");
   expect(press("p")).toContain("Original wording");
-  expect(press("p", KEYS.right)).toContain("#2");
+  expect(press("p", KEYS.left)).toContain("#2");
   const list = press("l");
   for (const number of ["#1", "#2"]) expect(list).toContain(number);
 });

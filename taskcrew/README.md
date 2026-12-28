@@ -189,10 +189,11 @@ resolves or installs its required extensions, and none launches.
 
 ## Watch and inspect
 
-While tasks run, an area above the editor shows each one as queued, running, completed, failed or cancelled, with its
-live tool activity, elapsed time, token usage, cost, thinking level and model. On a small screen it lists the running
-tasks first, counts the rest and shortens long agent names. The thinking level shows what the child Pi process reports.
-Until it reports a level, the display shows the requested level.
+While tasks run, a board above the editor counts the tasks of the run by status and lists the running, failed and queued
+ones, newest first within each status, with their live tool activity, number of tool calls and elapsed time. In a narrow
+or short terminal it leaves out the agent, then uses two rows or a shorter one for each task, and counts the tasks that
+do not fit. Token usage, cost, thinking level and model are in `/taskcrew`. The thinking level shows what the child Pi
+process reports. Until it reports a level, the display shows the requested level.
 
 The conversation keeps a label for each call, with the agent and the title of each task, or its number if it has no
 title. A task that needs a number gets its label, and the calls after it theirs, once it is certain to run, for example
@@ -237,18 +238,37 @@ inspecting tasks does not, with one exception: if the parent calls another tool 
 the label cannot wait and shows the expected number. If that task then does not run, correcting a label that has scrolled
 off clears the scrollback.
 
-Run `/taskcrew` in the interactive terminal to open a read-only view of one task:
+Run `/taskcrew` in the interactive terminal to open a read-only list of the tasks, or the task itself if there is only
+one. In the list, Up and Down select, Enter inspects, Tab switches between the current run and the session, and F filters
+by status. In the view of a task, with Pi's default shortcuts:
 
-| Key          | Action                              |
-| ------------ | ----------------------------------- |
-| Left / Right | Switch to the previous or next task |
-| Up / Down    | Scroll the output by a line         |
-| PgUp / PgDn  | Scroll the output by a page         |
-| P            | Show or hide the instructions       |
-| Escape       | Return to the parent                |
+| Key             | Action                                                 |
+| --------------- | ------------------------------------------------------ |
+| Left / Right    | Switch to the next newer or older task                 |
+| Up / Down       | Select a tool call                                     |
+| Enter           | Show or hide the arguments and result of the tool call |
+| H               | Show all available tool calls or only the recent ones  |
+| PgUp / PgDn     | Scroll by a page                                       |
+| P               | Show or hide the instructions                          |
+| L               | Open the list                                          |
+| Escape / Ctrl+C | Go back one step, and in the end to the parent         |
 
-The heading, such as `Task 2/100 · scout · completed #7`, starts with the task's position among the tasks that are still kept
-and ends with its number. The view keeps the latest 100 tasks and drops the oldest finished ones first, so the position
+Going back never stops a task. The keys to select, confirm, scroll and go back are Pi's own, in the list as well as in the
+view of a task. To change them, set `tui.select.up`, `tui.select.down`, `tui.select.confirm`, `tui.select.pageUp`,
+`tui.select.pageDown` or `tui.select.cancel` in `keybindings.json` in the Pi agent directory, then run `/reload`:
+
+```json
+{ "tui.select.up": ["up", "k"], "tui.select.down": ["down", "j"] }
+```
+
+This also changes Pi's other lists. The keys you set replace the default ones, so list those you want to keep: with
+`"tui.select.cancel": "q"`, neither Escape nor Ctrl+C goes back. TaskCrew's own keys (Left, Right, Tab, F, H, P and L)
+are fixed. If you set one of them for a `tui.select.*` action, that action wins, and the key hints no longer name the key
+for TaskCrew's action. The hints show the keys you set. In a narrow or short terminal they name only the most important
+actions, with one key or pair for each, but all keys work.
+
+A line such as `Task 2 of 100 · #7` has the task's position among the tasks that are still kept, from the newest one, and
+its number. The view keeps the latest 100 tasks and drops the oldest finished ones first, so the position
 can change. The number does not, and later tasks continue the numbering, also in a resumed session. The area above the
 editor adds it to tasks that have no title or would otherwise look alike.
 

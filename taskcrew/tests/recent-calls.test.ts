@@ -11,7 +11,7 @@ const withCalls = (count: number, view: Partial<TaskView> = {}) =>
   });
 const lines = (count: number) => Array.from({ length: count }, (_, index) => `note-${index + 1}`).join("\n");
 const toolsIn = (screen: string) => screen.match(/tool\d+/g) ?? [];
-const selectedIn = (screen: string) => screen.match(/^› (tool\d+)/m)?.[1];
+const selectedIn = (screen: string) => screen.match(/^› +\d+\. [▸▾] ✓ (tool\d+)/m)?.[1];
 
 describe("the recent calls", () => {
   it.each([
@@ -46,12 +46,12 @@ describe("a task without any call that can be inspected", () => {
     const { screen, press } = inspectTasks([view], { width: 80, height: 20 });
     const before = screen();
 
-    expect(before).toContain("0 of 1 call · 1 unavailable");
+    expect(before).toMatch(/^RECENT ACTIVITY +0 of 1 ─+ .*\b1 unavailable\b/m);
     expect(press("h", ENTER, KEYS.up, KEYS.down)).toBe(before);
   });
 
   it("shows no count if it made none", () => {
-    expect(inspectTasks([withCalls(0)]).screen()).not.toMatch(/\bcalls?\b/);
+    expect(inspectTasks([withCalls(0)]).screen()).not.toMatch(/\b0 (?:of|calls?)\b|\bunavailable\b/);
   });
 });
 

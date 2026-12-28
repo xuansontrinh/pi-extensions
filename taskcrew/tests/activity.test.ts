@@ -1,10 +1,10 @@
 import { expect, it, vi } from "vitest";
 import { argumentsText, describeTool } from "../src/activity.js";
-import { renderLive } from "../src/renderer.js";
 import type { ToolProgress } from "../src/tool.js";
 import { ENTER, inspectTasks, progressOf, toolEnd, toolStart } from "./support/activity.js";
 import type { ToolResult } from "./support/delegation.js";
-import { NOW, patient, plain, runningReviews, taskView } from "./support/inspection.js";
+import { patient, runningReviews, taskView } from "./support/inspection.js";
+import { boardRows, taskBlocks } from "./support/layout.js";
 
 const bash = (command: string) => describeTool("bash", { command });
 const powershell = (command: string) => describeTool("powershell", { command });
@@ -136,10 +136,10 @@ const commandsWithoutAction = Object.entries(WITHOUT_ACTION).flatMap(([tool, com
 );
 
 it.each(commandsWithoutAction)("shows only the name of a %s call on both surfaces for %j", (tool, command) => {
-  const view = taskView(progressOf(toolStart("a", tool, { command })));
+  const view = taskView({ title: "Token expiry", ...progressOf(toolStart("a", tool, { command })) });
 
-  expect(plain(renderLive([view], { now: NOW, rows: 10, width: 100 }))).toContain(`(${tool})`);
-  expect(inspectTasks([view]).screen()).toContain(`› ${tool} …`);
+  expect(taskBlocks(boardRows([view]))).toEqual([[expect.stringMatching(new RegExp(` scout +${tool} +1 call$`))]]);
+  expect(inspectTasks([view]).screen()).toMatch(new RegExp(`^› 1\\. ▸ ▶ ${tool} *$`, "m"));
 });
 
 it.each([
@@ -223,7 +223,7 @@ it("reports the arguments and time of a call to the inspector only, not in the u
   inspector.press(ENTER);
 
   expect(inspector.screen()).toContain("TODO");
-  expect(inspector.screen()).toMatch(/… \d+s$/m);
+  expect(inspector.screen()).toMatch(/^› 1\. ▾ ▶ grep +\d+s *$/m);
   expect(JSON.stringify(updates)).not.toContain("TODO");
   const reported = updates.flatMap(({ details }) => (details as ToolProgress["details"]).tasks);
   for (const tool of reported.flatMap(({ tools }) => tools)) expect(Object.keys(tool)).toEqual(["name", "state"]);

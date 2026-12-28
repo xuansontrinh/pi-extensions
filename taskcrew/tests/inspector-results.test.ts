@@ -33,7 +33,7 @@ const outcomes = [
   priced({ ...failed("Model overloaded"), partialOutput: "Half an answer" }),
   priced(completed("Keys may collide")),
 ];
-const statuses = ["completed", "failed", "completed"];
+const statuses = ["Completed", "Failed", "Completed"];
 const batch = [{ tasks: overlappingCalls }];
 
 const replaceWith =
@@ -80,12 +80,13 @@ async function finishAll(pi: Pi, results = outcomes) {
 async function inspectedTasks(pi: Pi, count: number) {
   const screens: string[] = [];
   for (let index = 1; index <= count; index++) {
-    expect(pi.screen()).toMatch(new RegExp(`^Task ${index}/${count} · scout · \\w+ #${index}\\b`));
+    expect(pi.screen()).toContain("scout");
+    expect(pi.screen()).toContain(`Task ${count - index + 1} of ${count} · #${index}`);
     screens.push(pi.screen());
     pi.press("p");
     await pi.settle();
     expect(pi.screen()).toContain(tasks[index - 1]);
-    for (const key of ["p", KEYS.right]) pi.press(key);
+    for (const key of ["p", KEYS.left]) pi.press(key);
     await pi.settle();
   }
   return screens;
@@ -190,7 +191,7 @@ describe("the inspector after Pi has finalized the results", { timeout: 20_000 }
 
     await finishAll(pi, outcomes.slice(0, 1));
 
-    expect(pi.screen()).toMatch(/^Task 1\/1 · scout · completed/);
+    expect(pi.screen()).toMatch(/scout(?: #1)? +✓ Completed/);
     expect(pi.screen()).toContain(REPLACEMENT);
     expect(pi.screen()).not.toMatch(ORIGINALS);
   });
@@ -244,14 +245,14 @@ describe.each(["regular", "fullscreen"] as const)("the inspector during a turn i
     if (!isSequential) await pi.finish("Review billing", outcomes[2]);
     close ??= await inspectFirstTask(pi);
 
-    expect(pi.screen()).toContain("scout · completed");
+    expect(pi.screen()).toMatch(/scout(?: #1)? +✓ Completed/);
     expect(pi.screen()).toContain(REPLACEMENT);
     expect(pi.screen()).not.toMatch(ORIGINALS);
     if (isSequential) {
-      pi.press(KEYS.right);
+      pi.press(KEYS.left);
       await pi.report("Review billing", "grep", "Halfway there");
-      expect(pi.screen()).toContain("Task 2/2 · scout · running");
-      for (const text of ["grep", "Halfway there"]) expect(pi.screen()).toContain(text);
+      expect(pi.screen()).toMatch(/scout(?: #2)? +▶ Running/);
+      for (const text of ["Task 1 of 2 · #2", "grep", "Halfway there"]) expect(pi.screen()).toContain(text);
     }
     await close();
     expect(await shownIn(pi, [REPLACEMENT])).toEqual([]);

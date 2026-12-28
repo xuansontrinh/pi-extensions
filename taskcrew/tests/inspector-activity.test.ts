@@ -174,11 +174,11 @@ describe("moving through the tasks", () => {
     const first = press(KEYS.pageUp);
     expect(first).not.toBe(opened);
 
-    const second = press(KEYS.right);
+    const second = press(KEYS.left);
     expect(second).toContain("#2");
     expect(resultsIn(second)).toEqual([]);
 
-    expect(press(KEYS.left)).toBe(first);
+    expect(press(KEYS.right)).toBe(first);
     expect(resultsIn(press(ENTER))).toEqual([]);
   });
 
@@ -222,7 +222,7 @@ describe("moving through the tasks", () => {
 });
 
 describe("the list of tasks", () => {
-  const toFirstTask = times(10, KEYS.up);
+  const toTop = times(10, KEYS.up);
   const statuses: TaskStatus[] = ["running", "completed", "failed", "queued", "cancelled", "completed"];
   const mixed = statuses.map((status, index) => taskView({ id: `${index + 1}`, status }));
   const forty = Array.from({ length: 40 }, (_, index) => taskView({ id: `${index + 1}` }));
@@ -239,13 +239,14 @@ describe("the list of tasks", () => {
     const listed = numbersIn(list);
     expect(listed).toHaveLength(mixed.length);
     for (const { id, status } of mixed) {
-      expect(list.split("\n").find((row) => row.includes(`#${id}`))).toContain(status);
+      expect(list.split("\n").find((row) => row.includes(`#${id}`))).toMatch(new RegExp(status, "i"));
     }
 
-    const inspected = press(...toFirstTask, KEYS.down, KEYS.down, ENTER);
+    const inspected = press(...toTop, KEYS.down, KEYS.down, ENTER);
 
     const { id, status } = mixed.find((view) => listed[2] === `#${view.id}`)!;
-    expect(inspected).toMatch(new RegExp(`^Task \\d/6 · scout · ${status} #${id}\\b`));
+    expect(inspected).toMatch(new RegExp(status, "i"));
+    expect(inspected).toContain(`Task 3 of 6 · #${id}`);
   });
 
   it.each(["f", "F"])("shows running, queued, completed, failed, cancelled and all tasks in turn after %s", (key) => {
@@ -259,7 +260,7 @@ describe("the list of tasks", () => {
   it("hints at its keys", () => {
     const list = openList().screen();
 
-    for (const hint of [/↑\/?↓/, /\bEnter\b/, /\bTab\b/, /\bF\b/, /PgUp\/PgDn/, /\bEsc\s+Back\b/]) {
+    for (const hint of [/↑↓ Select/, /\bEnter\b/, /\bTab\b/, /\bF\b/, /PgUp\/PgDn/, /\bEsc\/Ctrl\+C Back\b/]) {
       expect(list).toMatch(hint);
     }
   });
@@ -276,7 +277,7 @@ describe("the list of tasks", () => {
   it("keeps the same task selected while others finish and new ones start", () => {
     const { inspector, screen, press } = openList();
     const [first, second] = numbersIn(screen()) as [string, string];
-    press(...toFirstTask, KEYS.down);
+    press(...toTop, KEYS.down);
 
     inspector.update(taskView({ id: first.slice(1), status: "failed" }));
     inspector.update(taskView({ id: "7" }));
@@ -328,7 +329,7 @@ async function openCommand(pi: Pi) {
 }
 
 describe("/taskcrew", { timeout: 20_000 }, () => {
-  const INSPECTED = /^Task \d\/\d/;
+  const INSPECTED = /\bTask \d of \d\b/;
 
   it("opens the list of several tasks, to which Escape returns from a task before it returns to the parent", async () => {
     const pi = await openPiRunning([scout("Review auth"), scout("Review billing")]);
@@ -372,7 +373,7 @@ it("reading a running call and the list through /taskcrew changes neither the ta
   inspector.press(ENTER);
   expect(inspector.screen()).toContain("TODO");
   inspector.press("h", KEYS.up, KEYS.down, KEYS.pageUp, KEYS.pageDown);
-  inspector.press("l", KEYS.down, ENTER, KEYS.right, "p");
+  inspector.press("l", KEYS.up, ENTER, KEYS.left, "p");
   expect(inspector.screen()).toContain("Review billing");
   expect(inspector.screen()).not.toMatch(/PRIVATE-THOUGHT|Do the work/);
   for (let presses = 0; presses < 8 && !inspector.closed(); presses++) inspector.press(KEYS.escape);

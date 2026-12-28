@@ -68,7 +68,7 @@ async function expectInspectable(home: Home, { pi, run }: Awaited<ReturnType<typ
   await vi.waitFor(() => expect(home.childRequests(task)).toHaveLength(1), patient);
   const inspector = await pi.openInspector(home);
   await inspector.view();
-  expect(inspector.screen()).toMatch(/running/);
+  expect(inspector.screen()).toContain("▶ Running");
   release();
   expect(textOf(await running)).toBe(replyTo(task));
   expect(inspector.screen()).toContain(replyTo(task));

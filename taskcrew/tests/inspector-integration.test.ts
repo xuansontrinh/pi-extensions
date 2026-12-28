@@ -21,10 +21,10 @@ async function inspectFirstReview() {
 }
 
 describe("the read-only inspector in the interactive parent", { timeout: 20_000 }, () => {
-  it("has TaskCrew in the heading of its list", async () => {
+  it("has TASKCREW in the heading of its list", async () => {
     const { list } = await inspectFirstReview();
 
-    expect(list.split("\n")[0]).toMatch(/^TaskCrew\b/);
+    expect(list).toMatch(/\bTASKCREW\b/);
   });
 
   it("opens with /taskcrew while tasks run and shows their live activity without private reasoning", async () => {
@@ -34,7 +34,7 @@ describe("the read-only inspector in the interactive parent", { timeout: 20_000 
       const screen = inspector.screen();
       expect(screen).toContain("scout");
       expect(screen).toContain("Review auth");
-      expect(screen).toContain("running");
+      expect(screen).toContain("Running");
       expect(screen).toContain("grep");
       expect(screen).toContain("Notes for Review auth");
       expect(screen).toMatch(/\$0\.04/);
@@ -46,24 +46,24 @@ describe("the read-only inspector in the interactive parent", { timeout: 20_000 
     const { inspector } = await inspectFirstReview();
     await vi.waitFor(() => expect(inspector.screen()).toContain("Notes for Review auth"), patient);
 
-    inspector.press(KEYS.right);
+    inspector.press(KEYS.left);
 
     await vi.waitFor(() => expect(inspector.screen()).toContain("Notes for Review billing"), patient);
     expect(inspector.screen()).not.toContain("Notes for Review auth");
-    inspector.press(KEYS.left);
+    inspector.press(KEYS.right);
     expect(inspector.screen()).toContain("Notes for Review auth");
     expect(inspector.screen()).not.toContain("Notes for Review billing");
   });
 
   it("shows tasks finishing while it is open and repaints, without changing the call's reply", async () => {
     const { children, call, inspector } = await inspectFirstReview();
-    await vi.waitFor(() => expect(inspector.screen()).toContain("running"), patient);
+    await vi.waitFor(() => expect(inspector.screen()).toContain("Running"), patient);
     const rendersBefore = inspector.requestRender.mock.calls.length;
 
     await children.release();
 
     await vi.waitFor(() => {
-      expect(inspector.screen()).toContain("completed");
+      expect(inspector.screen()).toContain("Completed");
       expect(inspector.screen()).toContain("Final notes for Review auth");
     }, patient);
     expect(inspector.requestRender.mock.calls.length).toBeGreaterThan(rendersBefore);

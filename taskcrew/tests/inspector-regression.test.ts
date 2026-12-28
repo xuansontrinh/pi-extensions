@@ -83,7 +83,7 @@ describe("reading position while output arrives", () => {
     write(lines(501, 600), "task-2");
     press(KEYS.pageUp, 2);
     const first = shown();
-    press(KEYS.right);
+    press(KEYS.left);
     press(KEYS.pageUp, 3);
     const second = shown();
 
@@ -91,7 +91,7 @@ describe("reading position while output arrives", () => {
     write(lines(501, 650), "task-2");
 
     expect(shown()).toEqual(second);
-    press(KEYS.left);
+    press(KEYS.right);
     expect(shown()).toEqual(first);
   });
 
@@ -219,7 +219,7 @@ describe("tasks dropped from the session history", () => {
 
     press(KEYS.pageUp, 100);
 
-    expect(screen(80)[0]).toBe("Task 1/100 · scout · completed #run-31");
+    expect(screen(80).join("\n")).toMatch(/scout(?: #run-31)? +✓ Completed[^]*\bTask 100 of 100 · #run-31\b/);
     expect(screen(80)).toContain("notes 31");
   });
 
@@ -230,7 +230,7 @@ describe("tasks dropped from the session history", () => {
 
     board.set(taskView({ id: "run-101", status: "completed" }));
     board.set(taskView({ id: "run-1", status: "completed", output: lines(1, 50) }));
-    press(KEYS.right, 100);
+    press(KEYS.left, 100);
 
     expect(screen(80)).toContain("line-00050");
   });
@@ -261,10 +261,9 @@ describe("full layout in a narrow terminal", () => {
       }),
     );
 
-    const rows = screen(64);
-    const meta = rows.find((row) => row.includes("12s"));
-    for (const text of ["↑1.2k ↓567", "$0.0421", "thinking high"]) expect(meta).toContain(text);
-    for (const tool of ["read ✓", "edit ✗", "grep …"]) expect(rows.join("\n")).toContain(tool);
+    const shown = screen(64).join("\n");
+    for (const text of ["12s", "↑1.2k ↓567", "$0.0421", "thinking high"]) expect(shown).toContain(text);
+    for (const tool of ["✓ read", "✗ edit", "▶ grep"]) expect(shown).toContain(tool);
   });
 
   it.each([
@@ -301,7 +300,7 @@ describe("full layout in a narrow terminal", () => {
 
     view.press("p");
     const first = readable(view, 80);
-    for (const key of ["p", KEYS.right, "p"]) view.press(key);
+    for (const key of ["p", KEYS.left, "p"]) view.press(key);
     const second = readable(view, 80);
 
     expect(first).toContain("module named AUTH");
@@ -314,7 +313,8 @@ describe("full layout in a narrow terminal", () => {
     const { inspector, screen, press } = reading("", 18);
     const tools = Array.from({ length: 51 }, (_, index) => ({ name: `read-${index}`, state: "running" as const }));
     inspector.update(taskView({ tools, output: lines(1, 30) }));
-    const listed = (frame: string[]) => tools.filter(({ name }) => frame.some((row) => row.includes(`${name} …`)));
+    const listed = (frame: string[]) =>
+      tools.filter(({ name }) => frame.some((row) => new RegExp(`▶ ${name}\\b`).test(row)));
     expect(listed(screen(100))).toEqual(tools.slice(-4));
 
     press("h");
@@ -333,9 +333,9 @@ describe("full layout in a narrow terminal", () => {
     const agent = `${"reviewer-".repeat(7)}end`;
     view.inspector.update(taskView({ agent, status: "failed", output: lines(1, 30) }));
 
-    const title = view.screen(64)[0];
+    const title = view.screen(64).find((row) => row.startsWith("reviewer-")) ?? "";
 
-    expect(title).toMatch(/^Task 1\/1 · reviewer-.*\.\.\. · failed #task-1$/);
+    expect(title).toMatch(/^reviewer-\S*(?:…|\.{3})(?: #task-1)? +✗ Failed$/);
     expect(title).toHaveLength(64);
     expect(readable(view, 64).replaceAll(" ", "")).toContain(agent);
   });
@@ -402,7 +402,7 @@ describe("compact layout", () => {
 
     const rows = screen(40);
     expect(rows).toHaveLength(height);
-    expect(rows[0]).toMatch(/^Task 1\/1 · scout · running #task-1/);
+    expect(rows.slice(0, 2).join(" ")).toMatch(/scout.*▶.*#task-1\b/);
     expect(rows.at(-1)).toMatch(/Esc Back$/);
     const end = shown(40);
     expect(end.length).toBeGreaterThanOrEqual(height / 2);
@@ -425,7 +425,7 @@ describe("compact layout", () => {
     height = 26;
 
     const rows = screen(100);
-    expect(rows[0]).toBe("Task 1/1 · scout · running #task-1");
+    expect(rows.join("\n")).toMatch(/^scout(?: #task-1)? +▶ Running\n.*\bTask 1 of 1 · #task-1$/m);
     expect(rows.join(" ")).toContain("Switch task");
     expect(shown(100)[0]).toBe(top);
   });
@@ -435,7 +435,7 @@ describe("compact layout", () => {
 
     inspector.update(taskView({ agent: "reviewer-".repeat(7), status: "cancelled" }));
 
-    expect(screen(40)[0]).toMatch(/^Task 1\/1 · rev\S*\.\.\. · cancelled #task-1/);
+    expect(screen(40).slice(0, 2).join(" ")).toMatch(/rev\S*(?:…|\.{3}).*⊘.*#task-1\b/);
   });
 
   it.each(["Review auth", "Review asia"])("gives access to the whole task %s and its running tool", (task) => {
@@ -446,10 +446,10 @@ describe("compact layout", () => {
     ["Review docs", task, "Review code"].forEach((name, index) =>
       inspector.update(taskView({ id: `${index + 1}`, task: name, tools, output: lines(1, 20) })),
     );
-    press(KEYS.right);
-    expect(screen(40)[0]).toMatch(/^Task 2\/3 · scout · running #2/);
+    press(KEYS.left);
+    expect(screen(40).slice(0, 2).join(" ")).toMatch(/scout.*▶.*#2\b/);
 
-    expect(readable(view, 40)).toContain("grep …");
+    expect(readable(view, 40)).toContain("▶ grep");
 
     press("p");
     expect(readable(view, 40)).toContain(task);

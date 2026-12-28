@@ -127,6 +127,22 @@ describe.each(Object.entries(surfaces))("the activity on the %s", (_surface, sho
   });
 
   it.each([
+    ["bash", "make -j 4"],
+    ["bash", "ninja -j 8"],
+    ["bash", "ninja -C out -j 8"],
+    ["bash", "ninja -k 0"],
+    ["bash", "just -j 4"],
+    ["bash", "rake -j 4"],
+    ["powershell", "make.exe -j 4"],
+    ["powershell", "ninja.exe -j 8"],
+  ])("does not take an option value for a target in the %s command %j", (tool, command) => {
+    const shown = show(toolStart("call-1", tool, { command }));
+
+    expect(shown).toMatch(new RegExp(`${ACTIONS.build.source}|\\b${tool}\\b`, "i"));
+    expect(shown).not.toMatch(/\btarget\b|\b[048]\b/i);
+  });
+
+  it.each([
     ["bash", { command: "npm test && ./publish.sh production" }],
     ["bash", { command: "npm test; ./publish.sh production" }],
     ["bash", { command: "npm test\n./publish.sh production" }],

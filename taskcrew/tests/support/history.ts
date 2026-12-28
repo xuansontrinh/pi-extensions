@@ -15,7 +15,7 @@ import { powershellPath } from "../../src/process-ownership.js";
 import { textOf, writeAgent, type ToolResult } from "./delegation.js";
 import { patient } from "./inspection.js";
 import { localPi, localReply, messageText, type ModelRequest } from "./local-pi.js";
-import { stopOnFinish } from "./processes.js";
+import { expectGone, stopOnFinish } from "./processes.js";
 import { writeFileIn } from "./temp-dir.js";
 
 const extensionFile = join(import.meta.dirname, "..", "..", "index.ts");
@@ -117,15 +117,24 @@ export async function writtenSession(agentDir: string) {
 }
 
 /**
- * Owns the processes that connect to it until the test finishes. Each one ends itself when its connection ends, and its
- * exit closes the connection, so stopping them signals no pid, which another process could have by then. Tests may
- * signal the pids it reports, so it takes them only from complete lines with the key that its own processes inherit.
+ * Owns the processes that connect to it until the test finishes. Each one ends itself when its connection ends, so
+ * stopping them ends no process by its pid, which another one could have by then. Tests may signal the pids it reports,
+ * so it takes them only from complete lines with the key that its own processes inherit.
  */
 async function processOwner() {
   const key = randomUUID();
   const connected = new Map<Socket, number | undefined>();
+  const exits: Promise<void>[] = [];
+  /** An ending process closes its connection shortly before it has exited, and can hold its directory until then. */
+  async function exitOf(socket: Socket) {
+    await new Promise((resolve) => socket.once("close", resolve));
+    const pid = connected.get(socket);
+    if (pid !== undefined) await expectGone(pid);
+    connected.delete(socket);
+  }
   const server = createServer((socket) => {
     connected.set(socket, undefined);
+    exits.push(exitOf(socket));
     // A connection that never identifies itself could otherwise keep `stop` waiting.
     socket.setTimeout(5000, () => socket.destroy());
     let received = "";
@@ -142,10 +151,8 @@ async function processOwner() {
     });
     // A killed process can reset its connection, which then closes all the same.
     socket.on("error", () => undefined);
-    socket.on("close", () => connected.delete(socket));
   });
   async function stop() {
-    const exits = [...connected.keys()].map((socket) => new Promise((resolve) => socket.once("close", resolve)));
     for (const socket of connected.keys()) socket.end();
     await Promise.all(exits);
   }

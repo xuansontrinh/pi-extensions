@@ -404,7 +404,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
       const { sessionManager } = ctx;
       const open = (overlay: boolean) =>
         ctx.ui.custom<"needs overlay" | void>(
-          (tui, theme, _keybindings, done) => {
+          (tui, theme, keybindings, done) => {
             const regular = tui instanceof TuiMainScreen ? tui : undefined;
             if (regular && !overlay) {
               done("needs overlay");
@@ -415,6 +415,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
               height: () => (regular ? coverableRows(regular) : Math.max(1, tui.terminal.rows - RESERVED_ROWS)),
               onClose: () => done(),
               theme,
+              keybindings,
               currentRun: () => currentRun.flatMap(({ tasks }) => tasks.map(({ id }) => id)),
             });
             const views = board.list();

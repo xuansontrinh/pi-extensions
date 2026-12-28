@@ -1,3 +1,4 @@
+import type { Theme } from "@earendil-works/pi-coding-agent";
 import { vi } from "vitest";
 import { createExecutionState } from "../../src/execution-state.js";
 import { createInspector } from "../../src/inspector.js";
@@ -43,10 +44,18 @@ export async function reportedProgress(...records: unknown[]): Promise<Progress>
   return reported.at(-1)!;
 }
 
-export function inspectTasks(views: TaskView[], { height = 40, width = 100 } = {}) {
+interface InspectOptions {
+  height?: number;
+  width?: number;
+  theme?: Theme;
+}
+
+/** Inspects the first of the views, which is the oldest task. */
+export function inspectTasks(views: TaskView[], { height = 40, width = 100, theme }: InspectOptions = {}) {
   const onClose = vi.fn();
-  const inspector = createInspector({ now: () => NOW, height, onClose });
+  const inspector = createInspector({ now: () => NOW, height, onClose, ...(theme && { theme }) });
   views.forEach((view) => inspector.update(view));
+  inspector.select(views[0]!.id);
   const screen = () => plain(inspector.render(width));
   return {
     inspector,
@@ -62,8 +71,8 @@ export function inspectTasks(views: TaskView[], { height = 40, width = 100 } = {
   };
 }
 
-/** From the list, where /taskcrew opens if there are several tasks. */
-export const TO_FIRST_TASK = [ENTER, ...Array<string>(10).fill(KEYS.left)];
+/** From the list, where /taskcrew opens if there are several tasks. The first task comes after all newer ones. */
+export const TO_FIRST_TASK = [ENTER, ...Array<string>(10).fill(KEYS.right)];
 
 /** Runs /taskcrew, goes on to the first task, and returns what leads back to the parent. */
 export async function inspectFirstTask(pi: Pi) {

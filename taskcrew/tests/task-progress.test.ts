@@ -261,7 +261,7 @@ describe("the live area", { timeout: 20_000 }, () => {
     const pi = await openPiRunning([{ tasks: similarTasks.map(scout) }], { size: SMALL, started: 4 });
     for (const task of similarTasks) await pi.report(task, "grep");
 
-    for (const [index, task] of similarTasks.entries()) {
+    for (const [index, task] of [...similarTasks.entries()].toReversed()) {
       expect(rowsOf(task, (await pi.panes()).live, index + 1)).toMatch(/(running|▶)[^]*grep/);
       await pi.finish(task);
     }
@@ -303,9 +303,9 @@ describe("the live area", { timeout: 20_000 }, () => {
       pi.press(key);
       await pi.settle();
     }
-    await pi.report("Review auth", "grep");
+    await pi.report("Review cache", "grep");
 
-    expect(pi.screen()).toMatch(/(running|▶)[^]*grep/);
+    expect(rowsOf("Review cache", pi.screen())).toMatch(/▶[^]*grep/);
     expect(pi.screen()).toContain("→ taskcrew");
     expect(pi.scrollbackClears()).toBe(0);
   });
@@ -408,8 +408,8 @@ describe("the results of a saved session", { timeout: 20_000 }, () => {
     expect(JSON.stringify(sessionManager.getEntries())).not.toMatch(/read-notes|fetch-notes/);
     pi.command("/taskcrew");
     await pi.settle();
-    expect(pi.screen()).toMatch(/scout · cancelled/);
-    expect(pi.screen()).toContain("read-notes ✓");
+    expect(pi.screen()).toMatch(/^scout +⊘ Cancelled\b/m);
+    expect(pi.screen()).toContain("✓ read-notes");
     expect(pi.screen()).not.toContain("fetch-notes");
   });
 });
@@ -683,7 +683,8 @@ describe("a result that another extension", { timeout: 20_000 }, () => {
     });
     await pi.report("Review auth", "grep");
     const { conversation, live } = await pi.panes();
-    expect(live).toContain("$0.0421");
+    expect(rowsOf("Review auth", live)).toMatch(/▶[^]*grep/);
+    expect(live).not.toContain("$");
     expect(conversation).not.toContain("running");
 
     await pi.finish("Review auth", { ...completed("Done"), usage: { ...completed("").usage, cost: 0.0421 } });

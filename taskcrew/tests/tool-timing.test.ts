@@ -29,13 +29,15 @@ describe("the elapsed time of a tool call in the inspector", () => {
     const start = NOW - 200_000;
     const tools = toolsAfter([toolStart("a", "deploy"), start], [toolEnd("a", "deploy", "", isError), start + 65_000]);
 
-    expect(rowOf("deploy", tools)).toBe(`› deploy ${mark} 1m 5s`);
+    const row = rowOf("deploy", tools);
+    expect(row).toMatch(new RegExp(`^› 1\\. ▸ ${mark} deploy +1m 5s$`));
+    expect(visibleWidth(row!)).toBeGreaterThanOrEqual(99);
   });
 
   it("grows while the call runs", () => {
     const tools = toolsAfter([toolStart("a", "deploy"), NOW - 12_000]);
 
-    expect(rowOf("deploy", tools)).toBe("› deploy … 12s");
+    expect(rowOf("deploy", tools)).toMatch(/^› 1\. ▸ ▶ deploy +12s$/);
   });
 
   it("is measured for each of the calls that run at once", () => {
@@ -45,22 +47,22 @@ describe("the elapsed time of a tool call in the inspector", () => {
       [toolEnd("b", "publish"), NOW - 15_000],
     );
 
-    expect(rowOf("deploy", tools)).toMatch(/… 30s$/);
-    expect(rowOf("publish", tools)).toMatch(/✓ 5s$/);
+    expect(rowOf("deploy", tools)).toMatch(/1\. ▸ ▶ deploy +30s$/);
+    expect(rowOf("publish", tools)).toMatch(/2\. ▸ ✓ publish +5s$/);
   });
 
   it.each<[string, Parameters<typeof toolsAfter>]>([
     ["its start was not observed", [[toolEnd("a", "deploy"), NOW]]],
     ["it is not known when the events were observed", [[toolStart("a", "deploy")], [toolEnd("a", "deploy")]]],
   ])("is left out when %s", (_reason, observed) => {
-    expect(rowOf("deploy", toolsAfter(...observed))).toBe("› deploy ✓");
+    expect(rowOf("deploy", toolsAfter(...observed))).toBe("› 1. ▸ ✓ deploy");
   });
 
   it("stays in sight next to a long name, but makes way for the name in a very narrow terminal", () => {
     const tools = toolsAfter([toolStart("a", "deploy".repeat(20)), NOW - 125_000]);
 
-    expect(rowOf("deploy", tools, 40)).toMatch(/… 2m 5s$/);
-    expect(rowOf("dep", tools, 12)).toMatch(/^› dep.*…$/);
+    expect(rowOf("deploy", tools, 40)).toMatch(/▶ deploydeploy.* 2m 5s$/);
+    expect(rowOf("dep", tools, 14)).toMatch(/▶ dep(?!.*\ds$)/);
     for (let width = 5; width <= 40; width++) {
       const { inspector } = inspectTasks([taskView({ tools })], { width });
       for (const row of inspector.render(width)) expect(visibleWidth(row)).toBeLessThanOrEqual(width);

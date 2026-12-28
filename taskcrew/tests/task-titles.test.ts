@@ -53,11 +53,12 @@ describe("the title of a task", { timeout: 20_000 }, () => {
     const pi = await openPiRunning(singleAndBatch, { started: 3 });
 
     const { conversation, live } = await pi.panes();
-    for (const text of [conversation, live]) expect(sequence(text, titlesAndInstructions)).toEqual(titles);
+    expect(sequence(conversation, titlesAndInstructions)).toEqual(titles);
+    expect(sequence(live, titlesAndInstructions)).toEqual(titles.toReversed());
     await inspectFirstTask(pi);
     for (const title of titles) {
       expect(new Set(sequence(pi.screen(), titlesAndInstructions))).toEqual(new Set([title]));
-      pi.press(KEYS.right);
+      pi.press(KEYS.left);
       await pi.settle();
     }
   });
@@ -107,33 +108,35 @@ describe("the title of a task", { timeout: 20_000 }, () => {
     const { live } = await pi.panes();
 
     expect(sequence(live, [auth.title])).toHaveLength(2);
-    expect(sequence(live, ["#\\d+"])).toEqual(["#1", "#2"]);
+    expect(sequence(live, ["#\\d+"])).toEqual(["#2", "#1"]);
   });
 });
 
 describe("tasks without a title", { timeout: 20_000 }, () => {
   const labels = (...numbers: number[]) => numbers.flatMap((number) => ["scout", `#${number}`]);
   const labelsIn = (text: string) => sequence(text, ["scout", "#\\d+", ...tasks]);
+  /** The inspector can repeat the agent and the number, as the title and next to the model. */
+  const inspectedIn = (screen: string) => [...new Set(labelsIn(screen))];
 
   it.each([40, 100])("are listed on the board by agent and number in %i columns", (width) => {
     const views = tasks.map((task, index) => taskView({ id: String(index + 1), task }));
     const rows = renderLive(views, { now: NOW, rows: 10, width }).map((row) => row.slice(0, width));
 
-    expect(labelsIn(plain(rows))).toEqual(labels(1, 2, 3, 4));
+    expect(labelsIn(plain(rows))).toEqual(labels(4, 3, 2, 1));
   });
 
   it("keep their agent and number everywhere, through single calls, a later batch and a resumed session", async () => {
     const { pi, resume } = await openSavedPi();
     const [first, second, third, fourth] = tasks.map(scout);
     const turns = [
-      { calls: [first!, second!], numbered: labels(1, 2) },
-      { calls: [{ tasks: [third!, fourth!] }], numbered: labels(3, 4) },
+      { calls: [first!, second!], numbered: labels(1, 2), newestFirst: labels(2, 1) },
+      { calls: [{ tasks: [third!, fourth!] }], numbered: labels(3, 4), newestFirst: labels(4, 3) },
     ];
     const shown: string[] = [];
-    for (const { calls, numbered } of turns) {
+    for (const { calls, numbered, newestFirst } of turns) {
       await pi.delegate(calls, pi.runs.length + 2);
       const { conversation, live } = await pi.panes();
-      expect(labelsIn(live)).toEqual(numbered);
+      expect(labelsIn(live)).toEqual(newestFirst);
       expect(labelsIn(conversation)).toEqual([...shown, ...numbered]);
       for (const run of pi.runs.slice(-2)) run.finish(completed("Done"));
       await pi.parentReplied();
@@ -147,8 +150,8 @@ describe("tasks without a title", { timeout: 20_000 }, () => {
     for (const key of TO_FIRST_TASK) pi.press(key);
     await pi.settle();
     for (const number of [1, 2, 3, 4]) {
-      expect(labelsIn(pi.screen())).toEqual(labels(number));
-      pi.press(KEYS.right);
+      expect(inspectedIn(pi.screen())).toEqual(labels(number));
+      pi.press(KEYS.left);
       await pi.settle();
     }
     for (const key of [KEYS.escape, KEYS.escape]) pi.press(key);
@@ -160,7 +163,7 @@ describe("tasks without a title", { timeout: 20_000 }, () => {
     expect(labelsIn((await resumed.panes()).live)).toEqual(labels(5));
     resumed.command("/taskcrew");
     await resumed.settle();
-    expect(labelsIn(resumed.screen())).toEqual(labels(5));
+    expect(inspectedIn(resumed.screen())).toEqual(labels(5));
     resumed.press(KEYS.escape);
     resumed.runs[0]!.finish(completed("Done"));
     await resumed.parentReplied();
@@ -173,7 +176,7 @@ describe("tasks without a title", { timeout: 20_000 }, () => {
     inspector.update(taskView({ id: "1", task: lines.join("\n"), output: "Notes\n".repeat(50) }));
     const screen = () => plain(inspector.render(100));
 
-    expect(labelsIn(screen())).toEqual(labels(1));
+    expect(inspectedIn(screen())).toEqual(labels(1));
     expect(screen()).not.toContain("Check rule");
 
     inspector.handleInput("p");

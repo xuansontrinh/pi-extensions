@@ -65,7 +65,7 @@ describe("the number of a task", { timeout: 20_000 }, () => {
       expect(labelsIn(conversation)).toEqual([skipped.agent, ...ran]);
       // A small terminal has no room for all three tasks, so any of them may be left out, but not all.
       if (options.size === SMALL) expect(labelsIn(live).join(" ")).toMatch(/^(?:(scout #[1-3])(?!.*\1)(?: |$))+$/);
-      else expect(labelsIn(live)).toEqual(ran);
+      else expect(labelsIn(live)).toEqual(["scout", "#3", "scout", "#2", "scout", "#1"]);
 
       const clears = pi.scrollbackClears();
       await finishAll(pi);
@@ -162,7 +162,7 @@ describe("the number of a task", { timeout: 20_000 }, () => {
 
     const { conversation, live } = await pi.panes();
     expect(labelsIn(conversation)).toEqual(numbered);
-    expect(labelsIn(live)).toEqual(numbered);
+    expect(labelsIn(live)).toEqual(["scout", "#2", "scout", "#1"]);
   });
 
   it("is that of its own call in a resumed session although the calls share an ID", async () => {
@@ -233,9 +233,9 @@ describe("the instructions in the inspector", () => {
     const { press } = inspect();
     const first = press("p", KEYS.pageDown);
 
-    expect(press(KEYS.right)).toContain("line-60");
+    expect(press(KEYS.left)).toContain("line-60");
     expect(press("p")[0]).toBe("check-1");
-    expect(press(KEYS.left)).toEqual(first);
+    expect(press(KEYS.right)).toEqual(first);
   });
 });
 
