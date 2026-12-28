@@ -267,10 +267,15 @@ are fixed. If you set one of them for a `tui.select.*` action, that action wins,
 for TaskCrew's action. The hints show the keys you set. In a narrow or short terminal they name only the most important
 actions, with one key or pair for each, but all keys work.
 
-A line such as `Task 2 of 100 · #7` has the task's position among the tasks that are still kept, from the newest one, and
-its number. The view keeps the latest 100 tasks and drops the oldest finished ones first, so the position
-can change. The number does not, and later tasks continue the numbering, also in a resumed session. The area above the
-editor adds it to tasks that have no title or would otherwise look alike.
+A line such as `Task 2 of 120 · #7` has the task's position among the tasks in the view, from the newest one, and its
+number. The position can change. The number does not, and later tasks continue the numbering, also in a resumed session.
+The area above the editor adds it to tasks that have no title or would otherwise look alike.
+
+TaskCrew keeps up to 100 tasks in memory, plus any others that are still queued or running, and drops the oldest finished
+ones first. A dropped task stays in `/taskcrew` only if its history was saved, which is off by default. The session part of
+the list has all tasks with saved history on the current branch of the conversation, however many there are, also after a
+resume. Once the history of a task expires, its detailed activity is removed. The task then shows "History expired", and
+keeps its instructions and final result.
 
 The view shows only the user-visible output, never private reasoning, and tasks keep running while it is open. It
 cannot steer, message, cancel or take over a task. It has no keyboard shortcut of its own. Without an interactive

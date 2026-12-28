@@ -49,11 +49,18 @@ export interface Usage {
 
 export interface ToolActivity {
   name: string;
-  state: "running" | "done" | "failed";
+  /** `unfinished` is a call in a saved history that has no result. */
+  state: "running" | "done" | "failed" | "unfinished";
   /** What a recognized call does, such as "Read session.ts". */
   label?: string;
   /** Its place among all calls of the task, unless that is its place in the list. */
   number?: number;
+  /**
+   * Which call this is, in memory and in the saved session alike, whose orders can differ: its place among the calls of
+   * the model, such as "3", or for a call by another tool, "3/1" for the first one that call 3 made. Left out if it is
+   * the same as the number.
+   */
+  place?: string;
   /** Shown only on demand, like the result. */
   args?: string;
   result?: string;

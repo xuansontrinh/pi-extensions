@@ -1,11 +1,14 @@
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { isRecord } from "./events.js";
-import { SUBAGENT_TOOL } from "./tool.js";
+import type { TaskView } from "./renderer.js";
+import { emptyUsage, MAX_VIEW_CHARS, REPLY_WITHHELD, SUBAGENT_TOOL } from "./tool.js";
 import {
   digestOf,
+  finalizedCall,
   listIn,
   outcomesOf,
   readCall,
+  readStartedTask,
   valueIn,
   verifyCall,
   type CallDetails,
@@ -24,6 +27,14 @@ export const GROUP_ENTRY = "subagent-results";
  */
 export const OUTCOMES_ENTRY = "subagent-outcomes";
 
+/**
+ * The entry that links a task to the file in which its child saves its session. It is saved before the child starts, so
+ * that it is there even if Pi is killed while the task runs.
+ */
+export const HISTORY_ENTRY = "subagent-history";
+
+const NOT_RECORDED = "How this task ended was not recorded. Pi may have stopped before it could save the outcome.";
+
 /** Which call this is. Its own ID does not tell, because a provider can repeat it even within a turn. */
 export interface CallPlace {
   /** The entry in which Pi saved the parent's reply that made the call. */
@@ -32,8 +43,9 @@ export interface CallPlace {
   position: number;
 }
 
-export interface CallOutcomes {
-  place: CallPlace;
+/** A call by another tool has no place, because it has no result in the conversation. */
+export interface CallOutcomes<Place extends CallPlace | undefined = CallPlace> {
+  place: Place;
   outcomes: CallDetails;
   /** Tells whether the entry is still as it was saved. */
   digest: string;
@@ -75,7 +87,10 @@ const resultsIn = ({ calls, entries }: Turn) =>
     .map((result, position) => ({ ...result, position }))
     .filter(({ position }) => calls[position]?.name === SUBAGENT_TOOL.name);
 
-export const describeOutcomes = (place: CallPlace, outcomes: CallDetails): CallOutcomes => ({
+export const describeOutcomes = <Place extends CallPlace | undefined>(
+  place: Place,
+  outcomes: CallDetails,
+): CallOutcomes<Place> => ({
   place,
   outcomes,
   digest: digestOf([place, outcomesOf(outcomes)]),
@@ -85,6 +100,26 @@ const isPlace = (value: unknown, { replyId, position }: CallPlace) =>
   valueIn(value, "replyId") === replyId && valueIn(value, "position") === position;
 
 const isRecordEntry = (entry: SessionEntry) => entry.type === "custom" && entry.customType === OUTCOMES_ENTRY;
+
+const recordedTasks = (entries: SessionEntry[]) =>
+  entries.filter(isRecordEntry).flatMap((entry) => readCall(valueIn(valueIn(entry, "data"), "outcomes"))?.tasks ?? []);
+
+export const describeStart = ({ id, agent, title, task, model, thinkingLevel, history }: TaskView) => ({
+  number: Number(id),
+  agent,
+  title,
+  task,
+  model,
+  thinkingLevel,
+  history,
+});
+
+const startedTasks = (entries: SessionEntry[]) =>
+  entries.flatMap((entry) =>
+    entry.type === "custom" && entry.customType === HISTORY_ENTRY
+      ? (readStartedTask(valueIn(entry, "data")) ?? [])
+      : [],
+  );
 
 const recordsOf = (entries: SessionEntry[], ownPlace: CallPlace): CallDetails[] =>
   entries.filter(isRecordEntry).flatMap((entry) => {
@@ -104,12 +139,13 @@ export const recordedNumbers = (session: Session) =>
   );
 
 /** Counts the tasks of every branch, so that no two tasks of a session share a number. */
-export const lastTaskNumber = (session: Session): number =>
-  session
-    .getEntries()
-    .filter(isRecordEntry)
-    .flatMap((entry) => readCall(valueIn(valueIn(entry, "data"), "outcomes"))?.tasks ?? [])
-    .reduce((last, { number = 0 }) => Math.max(last, number), 0);
+export function lastTaskNumber(session: Session): number {
+  const entries = session.getEntries();
+  return [...recordedTasks(entries), ...startedTasks(entries)].reduce(
+    (last, { number = 0 }) => Math.max(last, number),
+    0,
+  );
+}
 
 /** How many of the turns the groups among the entries show. */
 function countShown(turns: Turn[], entries: SessionEntry[]): number {
@@ -150,6 +186,23 @@ export const savedResults = (turn: Turn): CallResult[] =>
 /** The results of the subagent calls of the parent's latest reply, in the order of the calls. */
 export const latestResults = (session: Session): CallResult[] =>
   turnsOf(session.getBranch()).slice(-1).flatMap(savedResults);
+
+/** The tasks of the current branch whose children saved their sessions, with what the parent's session tells of them. */
+export function savedTasks(session: Session): TaskView[] {
+  const branch = session.getBranch();
+  const recorded = recordedTasks(branch);
+  const replied = turnsOf(branch)
+    .flatMap(savedResults)
+    .flatMap((result) => finalizedCall(result).tasks);
+  return startedTasks(branch).map(({ number, ...started }): TaskView => {
+    const view = { ...started, id: String(number), tools: [], isRestored: true as const };
+    const outcome = [...replied, ...recorded].find((task) => task.number === number);
+    if (!outcome) return { ...view, status: "unknown", usage: emptyUsage, output: NOT_RECORDED };
+    // Only a cancelled task can have ended without a reply and an error.
+    const isWithheld = outcome.status !== "cancelled" && !outcome.output && !outcome.error;
+    return { ...outcome, ...view, output: isWithheld ? REPLY_WITHHELD : outcome.output.slice(-MAX_VIEW_CHARS) };
+  });
+}
 
 export function sharesIdWithOtherTool({ calls }: Turn): boolean {
   const otherIds = calls.flatMap(({ id, name }) => (name === SUBAGENT_TOOL.name ? [] : [id]));

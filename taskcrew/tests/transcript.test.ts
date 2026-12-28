@@ -1,8 +1,20 @@
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { expect, it } from "vitest";
-import { GROUP_ENTRY, isSavedRun, shownTurns, ungroupedTurns } from "../src/transcript.js";
-import { NOW } from "./support/inspection.js";
+import { describe, expect, it } from "vitest";
+import { describeCall, type TaskResult } from "../src/renderer.js";
+import {
+  describeOutcomes,
+  describeStart,
+  GROUP_ENTRY,
+  HISTORY_ENTRY,
+  isSavedRun,
+  lastTaskNumber,
+  OUTCOMES_ENTRY,
+  savedTasks,
+  shownTurns,
+  ungroupedTurns,
+} from "../src/transcript.js";
+import { NOW, taskView } from "./support/inspection.js";
 import { unreadable } from "./support/outcomes.js";
 
 const requests = ["Review auth", "Review billing"].map((task) => ({ agent: "scout", task }));
@@ -40,4 +52,70 @@ it("a saved call is recognized by its arguments next to one whose arguments cann
 
   expect(isSavedRun(session, intact)).toBe(true);
   expect(isSavedRun(session, damaged)).toBe(false);
+});
+
+describe("the tasks with a saved history", () => {
+  const history = { file: "/history/child.jsonl", startedAt: NOW };
+  const start = (id: string) => describeStart(taskView({ id, history }));
+
+  function sessionWith(...entries: [type: string, data: unknown][]) {
+    const session = SessionManager.inMemory("/project");
+    entries.forEach(([type, data]) => session.appendCustomEntry(type, data));
+    return session;
+  }
+
+  /** Without a place, as for a call by another tool. */
+  function outcomeOf(number: number, overrides: Partial<TaskResult>): [string, unknown] {
+    const { id: _id, tools: _tools, ...view } = taskView({ status: "completed" });
+    const task: TaskResult = { ...view, number, ...overrides };
+    const content = [{ type: "text" as const, text: "Done" }];
+    return [OUTCOMES_ENTRY, describeOutcomes(undefined, describeCall("single", [task], { content, isError: false }))];
+  }
+
+  it("have an unknown outcome without an error if their end was not recorded, and keep their number", () => {
+    const session = sessionWith([HISTORY_ENTRY, start("7")]);
+
+    const [task] = savedTasks(session);
+
+    expect(task).toMatchObject({ id: "7", status: "unknown", history });
+    expect(task!.output).toContain("not recorded");
+    expect(task).not.toHaveProperty("error");
+    expect(lastTaskNumber(session)).toBe(7);
+  });
+
+  it("have failed only if that was recorded", () => {
+    const starts = ["1", "2"].map((id): [string, unknown] => [HISTORY_ENTRY, start(id)]);
+    const session = sessionWith(...starts, outcomeOf(1, { status: "failed" }));
+
+    expect(savedTasks(session)).toMatchObject([
+      { id: "1", status: "failed" },
+      { id: "2", status: "unknown" },
+    ]);
+  });
+
+  it("have the recorded outcome of a call by another tool, but do not make up its reply", () => {
+    const session = sessionWith(
+      [HISTORY_ENTRY, start("1")],
+      [HISTORY_ENTRY, start("2")],
+      outcomeOf(1, { startedAt: NOW, endedAt: NOW + 5000 }),
+      outcomeOf(2, { status: "cancelled" }),
+    );
+
+    expect(savedTasks(session)).toMatchObject([
+      { id: "1", status: "completed", endedAt: NOW + 5000, output: expect.stringContaining("does not tell reliably") },
+      { id: "2", status: "cancelled", output: "" },
+    ]);
+  });
+
+  it.each([
+    ["no data", undefined],
+    ["no number", { ...start("1"), number: undefined }],
+    ["no file", { ...start("1"), history: { startedAt: NOW } }],
+    ["no time", { ...start("1"), history: { file: history.file } }],
+    ["no instructions", { ...start("1"), task: undefined }],
+  ])("leave out an entry with %s", (_, damaged) => {
+    const session = sessionWith([HISTORY_ENTRY, damaged], [HISTORY_ENTRY, start("2")]);
+
+    expect(savedTasks(session)).toMatchObject([{ id: "2" }]);
+  });
 });

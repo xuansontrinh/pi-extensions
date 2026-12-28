@@ -25,6 +25,7 @@ import {
 import { createScheduler } from "./src/scheduler.js";
 import {
   createSubagentTool,
+  REPLY_WITHHELD,
   SUBAGENT_TOOL,
   warnUser,
   type ToolContext,
@@ -33,7 +34,9 @@ import {
 } from "./src/tool.js";
 import {
   describeOutcomes,
+  describeStart,
   GROUP_ENTRY,
+  HISTORY_ENTRY,
   isSavedRun,
   lastTaskNumber,
   latestReplyId,
@@ -41,6 +44,7 @@ import {
   OUTCOMES_ENTRY,
   recordedNumbers,
   savedResults,
+  savedTasks,
   sharesIdWithOtherTool,
   shownTurns,
   ungroupedTurns,
@@ -118,12 +122,19 @@ export default function subagentExtension(pi: ExtensionAPI): void {
   let startedCalls: StartedCall[] = [];
   /** The calls of the latest turn that ran a task, also once it has ended. */
   let currentRun: StartedCall[] = [];
-  /** By arguments, because Pi passes the same object to the tool_call event of a call and to its execution. */
-  const callsByInput = new WeakMap<object, StartedCall>();
+  /** The calls by other tools that still run. The session gets the outcomes of a batch only once all of it has ended. */
+  const nestedCalls = new Set<Pick<StartedCall, "tasks">>();
+  /**
+   * By arguments, because Pi passes the same object to the tool_call event of a call and to its execution. A call by
+   * another tool has an entry without a value.
+   */
+  const callsByInput = new WeakMap<object, StartedCall | undefined>();
   /** What the label of a call shows, by the arguments that Pi draws its row with. */
   const labelsByArgs = new WeakMap<object, CallLabel>();
   /** The number of the last task of the session so far. */
   let lastNumber = 0;
+  /** The latest entry of the session when each task had ended, by task ID. Only branches with it have the task. */
+  const lastEntries = new Map<string, string>();
   /** All tool calls of the parent's latest reply, as Pi draws them. */
   let repliedCalls: RepliedCall[] = [];
   let hasLiveArea = false;
@@ -180,6 +191,29 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 
   const currentBoard = () => session?.tool.then(({ board }) => board).catch(() => undefined);
 
+  /** The tasks of the board that ended on another branch than the current one. */
+  function abandonedTasks(views: TaskView[]): Set<string> {
+    const branch = new Set(shownSession?.getBranch().map(({ id }) => id));
+    const isAbandoned = (entry: string | undefined) => entry !== undefined && !branch.has(entry);
+    return new Set(views.flatMap(({ id }) => (isAbandoned(lastEntries.get(id)) ? [id] : [])));
+  }
+
+  /**
+   * The tasks of the current branch that saved their history. Until Pi has saved the result of a call, the call itself
+   * tells more of its tasks than the session does. What the tasks of another tool replied is never saved.
+   */
+  function sessionTasks(): TaskView[] {
+    const unsaved = startedCalls.flatMap(({ isFinalized, tasks }) => (isFinalized ? [] : tasks));
+    const nested = [...nestedCalls]
+      .flatMap(({ tasks }) => tasks)
+      .map(({ error: _error, ...task }) => ({
+        ...task,
+        output: task.status === "cancelled" ? "" : REPLY_WITHHELD,
+      }));
+    const saved = shownSession ? savedTasks(shownSession) : [];
+    return saved.map((task) => [...unsaved, ...nested].find(({ id }) => id === task.id) ?? task);
+  }
+
   /**
    * Pi has no event for a saved result, and other extensions can change it until then. But Pi saves it before the redraw
    * that it requests for the result, so the inspector calls this whenever it is drawn.
@@ -207,18 +241,30 @@ export default function subagentExtension(pi: ExtensionAPI): void {
       session ??= openSession();
       const { tool, calls } = session;
       const started = callsByInput.get(params);
+      // Pi announces every call that it runs. Any other one belongs to no session that could hold entries.
+      const isAnnounced = callsByInput.has(params);
+      const nested: Pick<StartedCall, "tasks"> = { tasks: [] };
+      if (!started) nestedCalls.add(nested);
+      let taskIds: string[] = [];
+      const savedIds = new Set<string>();
       // Other extensions can change what they get in place, so they get copies.
       const reportProgress: ToolUpdate = (update) => {
         const { tasks } = update.details;
-        const numbers = tasks.map(({ id }) => Number(id));
+        taskIds = tasks.map(({ id }) => id);
+        const numbers = taskIds.map(Number);
         lastNumber = Math.max(lastNumber, ...numbers);
         if (started) {
           if (started.tasks.length === 0) settleNumbers(started.place.position, numbers);
           started.tasks = tasks;
           currentRun = startedCalls;
+        } else nested.tasks = tasks;
+        for (const task of tasks) {
+          if (!isAnnounced || !task.history || savedIds.has(task.id)) continue;
+          savedIds.add(task.id);
+          pi.appendEntry(HISTORY_ENTRY, describeStart(task));
         }
         // The parent's conversation gets no more of the activity than its row shows.
-        const reported = tasks.map((task) => ({
+        const reported = tasks.map(({ history: _history, ...task }) => ({
           ...task,
           tools: task.tools.map(({ name, state }) => ({ name, state })),
         }));
@@ -227,10 +273,13 @@ export default function subagentExtension(pi: ExtensionAPI): void {
       const call = tool
         .then((ready) => ready.execute(toolCallId, params, signal, reportProgress, ctx))
         .then((result) => {
-          if (started) {
-            started.isRecorded = true;
-            pi.appendEntry(OUTCOMES_ENTRY, describeOutcomes(started.place, outcomesOf(result.details)));
+          if (started) started.isRecorded = true;
+          // The conversation has no result of a call by another tool, but its tasks can have a saved history.
+          if (started || savedIds.size > 0) {
+            pi.appendEntry(OUTCOMES_ENTRY, describeOutcomes(started?.place, outcomesOf(result.details)));
           }
+          const leaf = shownSession?.getLeafId();
+          if (leaf) taskIds.forEach((id) => lastEntries.set(id, leaf));
           return structuredClone({ ...result, details: { ...result.details, place: started?.place } });
         });
       calls.add(call);
@@ -238,6 +287,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
         return await call;
       } finally {
         calls.delete(call);
+        nestedCalls.delete(nested);
         if (started?.tasks.length === 0) settleNumbers(started.place.position);
       }
     },
@@ -319,11 +369,11 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 
   // Calls start in submission order. One made by another tool has no result in the conversation.
   pi.on("tool_execution_start", ({ toolName, parentToolCallId }, ctx) => {
+    const isSubagent = toolName === SUBAGENT_TOOL.name;
+    if (isSubagent && !session) lastNumber = lastTaskNumber(ctx.sessionManager);
     if (parentToolCallId) return;
     const place = { replyId: latestReplyId(ctx.sessionManager), position: startedCalls.length };
-    const isSubagent = toolName === SUBAGENT_TOOL.name;
     startedCalls.push({ place, isSubagent, tasks: [], isRecorded: false, hasResult: false, isFinalized: false });
-    if (isSubagent && !session) lastNumber = lastTaskNumber(ctx.sessionManager);
     if (ctx.mode !== "tui" || !isSubagent || hasLiveArea) return;
     hasLiveArea = true;
     ctx.ui.setWidget(LIVE_AREA, (tui, theme) =>
@@ -332,8 +382,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
   });
   // Pi emits this for one call before it starts the next.
   pi.on("tool_call", ({ toolName, input, parentToolCallId }) => {
-    const started = startedCalls.at(-1);
-    if (started && toolName === SUBAGENT_TOOL.name && !parentToolCallId) callsByInput.set(input, started);
+    if (toolName === SUBAGENT_TOOL.name) callsByInput.set(input, parentToolCallId ? undefined : startedCalls.at(-1));
   });
   // Pi ends a call that it does not run, which has no duration, before it starts the next. The results of all calls
   // follow only once the others have run.
@@ -396,12 +445,19 @@ export default function subagentExtension(pi: ExtensionAPI): void {
     description: "Inspect the tasks of the subagent tool, read-only. Escape returns.",
     async handler(_args, ctx) {
       if (ctx.mode !== "tui") return;
-      const board = await currentBoard();
-      if (!board || board.list().length === 0) {
+      const { sessionManager } = ctx;
+      const boardTasks = (await currentBoard())?.list() ?? [];
+      const abandoned = abandonedTasks(boardTasks);
+      const restored = sessionTasks().filter(
+        ({ id }) => abandoned.has(id) || !boardTasks.some((view) => view.id === id),
+      );
+      if (restored.length === 0 && boardTasks.length === abandoned.size) {
         ctx.ui.notify("No subagent tasks have run in this session.", "info");
         return;
       }
-      const { sessionManager } = ctx;
+      // After a resume, the inspector also has to follow the first task that starts while it is open.
+      session ??= openSession();
+      const board = await currentBoard();
       const open = (overlay: boolean) =>
         ctx.ui.custom<"needs overlay" | void>(
           (tui, theme, keybindings, done) => {
@@ -416,14 +472,23 @@ export default function subagentExtension(pi: ExtensionAPI): void {
               onClose: () => done(),
               theme,
               keybindings,
-              currentRun: () => currentRun.flatMap(({ tasks }) => tasks.map(({ id }) => id)),
+              currentRun: () =>
+                currentRun.flatMap(({ tasks }) => tasks.map(({ id }) => id)).filter((id) => !abandoned.has(id)),
+              onChange: () => tui.requestRender(),
             });
-            const views = board.list();
+            const shown = board?.list().filter(({ id }) => !abandoned.has(id)) ?? [];
+            const views = [...restored, ...shown].toSorted((a, b) => Number(a.id) - Number(b.id));
             views.forEach((view) => inspector.update(view));
             if (views.length > 1) inspector.openList();
-            const unsubscribe = board.subscribe((view, removed) => {
+            const unsubscribe = board?.subscribe((view, removed) => {
               inspector.update(view);
-              removed.forEach((id) => inspector.remove(id));
+              const saved = removed.length > 0 ? sessionTasks() : [];
+              for (const id of removed.filter((id) => !abandoned.has(id))) {
+                const task = saved.find((view) => view.id === id);
+                if (!task) inspector.remove(id);
+                // Until the outcome and the result are saved, the inspector already shows all that is known.
+                else if (task.isRestored && task.status !== "unknown") inspector.restore(task);
+              }
               tui.requestRender();
             });
             const stopRefresh = refreshElapsedTimes(tui);
@@ -434,7 +499,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
               // A dialog that takes the focus is drawn below the overlay, so the overlay makes way for it.
               render(width) {
                 if (regular && regular.getFocusedComponent() !== component) return [];
-                finalizeSavedCalls(board, sessionManager);
+                if (board) finalizeSavedCalls(board, sessionManager);
                 return inspector.render(width);
               },
               handleInput(data) {
@@ -444,7 +509,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
               invalidate() {},
               dispose() {
                 stopRefresh();
-                unsubscribe();
+                unsubscribe?.();
                 closeInspector = undefined;
               },
             };

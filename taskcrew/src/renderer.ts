@@ -21,7 +21,8 @@ export {
   type CallDetails,
 } from "./verification.js";
 
-export type TaskStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
+/** `unknown` is only for a task that is restored from the parent's session without its outcome. */
+export type TaskStatus = "queued" | "running" | "completed" | "failed" | "cancelled" | "unknown";
 
 export interface TaskView {
   /** The number of the task in its session. */
@@ -41,10 +42,14 @@ export interface TaskView {
   toolCount?: number;
   output: string;
   error?: string;
+  /** The file in which the child saves its session, and since when, if it does. */
+  history?: { file: string; startedAt: number };
+  /** Set if the view comes from the parent's session, which does not tell the tool calls. */
+  isRestored?: true;
 }
 
 /** What is saved of a finished task, without its progress. Sessions saved by older versions have no numbers. */
-export type TaskResult = Omit<TaskView, "id" | "tools" | "toolCount"> & { number?: number };
+export type TaskResult = Omit<TaskView, "id" | "tools" | "toolCount" | "history" | "isRestored"> & { number?: number };
 
 export type Colors = Pick<Theme, "fg" | "bg" | "bold">;
 export const NO_COLORS: Colors = { fg: (_color, text) => text, bg: (_color, text) => text, bold: (text) => text };
@@ -55,6 +60,7 @@ export const ICONS: Record<TaskStatus, string> = {
   completed: "✓",
   failed: "✗",
   cancelled: "⊘",
+  unknown: "?",
 };
 const STATUS_COLORS: Record<TaskStatus, ThemeColor> = {
   queued: "warning",
@@ -62,9 +68,15 @@ const STATUS_COLORS: Record<TaskStatus, ThemeColor> = {
   completed: "success",
   failed: "error",
   cancelled: "muted",
+  unknown: "warning",
 };
-const TOOL_MARKS: Record<ToolActivity["state"], string> = { running: "▶", done: "✓", failed: "✗" };
-const TOOL_COLORS: Record<ToolActivity["state"], ThemeColor> = { running: "accent", done: "success", failed: "error" };
+const TOOL_MARKS: Record<ToolActivity["state"], string> = { running: "▶", done: "✓", failed: "✗", unfinished: "⊘" };
+const TOOL_COLORS: Record<ToolActivity["state"], ThemeColor> = {
+  running: "accent",
+  done: "success",
+  failed: "error",
+  unfinished: "muted",
+};
 const PREVIEW_LINES = 2;
 /** What a tool call does is not cut shorter than this to show its time. */
 const MIN_ACTION_WIDTH = 8;
@@ -161,7 +173,10 @@ const numberPart = (number: string | number | undefined) => (number === undefine
 const runningTools = ({ tools }: TaskView) =>
   tools.flatMap((tool) => (tool.state === "running" ? [actionOf(tool)] : [])).join(", ");
 
-const callsOf = (view: TaskView) => (view.status === "queued" ? "" : callsText(countCalls(view)));
+function callsOf(view: TaskView): string {
+  const isUncounted = view.isRestored && view.toolCount === undefined;
+  return view.status === "queued" || isUncounted ? "" : callsText(countCalls(view));
+}
 
 export function renderProgress(views: readonly TaskView[], { now }: { now: number }): string[] {
   return views.map((view) => {
@@ -181,6 +196,7 @@ function activityOf(view: TaskView): string {
   if (view.status === "running") return runningTools(view);
   if (view.status === "queued") return "Waiting for a slot";
   if (view.status === "completed") return "Finished";
+  if (view.status === "unknown") return "Outcome not recorded";
   return oneLine(printable(view.error ?? ""), 200);
 }
 

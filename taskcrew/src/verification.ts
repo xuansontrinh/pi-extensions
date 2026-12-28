@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { isCount, isOptionalString, isRecord } from "./events.js";
-import type { TaskResult, TaskStatus } from "./renderer.js";
+import type { TaskResult, TaskStatus, TaskView } from "./renderer.js";
 import { THINKING_LEVELS, type Usage } from "./types.js";
 
 /** What a call saves of itself. The digests tell whether another extension has changed its result since. */
@@ -108,12 +108,19 @@ export const outcomesOf = ({ mode, tasks, digest }: CallDetails): CallDetails =>
 
 const isDigest = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 
+const isOptionalLevel = (level: any) => [undefined, ...THINKING_LEVELS].includes(level);
+
+const hasIdentity = ({ agent, task, title, model, thinkingLevel, number }: Record<string, unknown>) =>
+  [agent, task].every((text) => typeof text === "string") &&
+  [title, model].every(isOptionalString) &&
+  isOptionalLevel(thinkingLevel) &&
+  isCount(number);
+
 const isTask = (task: unknown): task is TaskResult =>
   isRecord(task) &&
-  [task.agent, task.task].every((text) => typeof text === "string") &&
-  [task.title, task.model].every(isOptionalString) &&
-  [task.thinkingLevel, task.reportedThinkingLevel].every((level) => [undefined, ...THINKING_LEVELS].includes(level)) &&
-  [task.number, task.startedAt, task.endedAt].every(isCount) &&
+  hasIdentity(task) &&
+  isOptionalLevel(task.reportedThinkingLevel) &&
+  [task.startedAt, task.endedAt].every(isCount) &&
   FINAL_STATUSES.includes(task.status) &&
   isRecord(task.usage) &&
   USAGE_FIELDS.every((field) => task.usage[field] !== undefined && isCount(task.usage[field]));
@@ -136,6 +143,19 @@ export function listIn(saved: unknown, key: string): unknown[] | undefined {
   if (!Array.isArray(list)) return undefined;
   return Array.from({ length: list.length }, (_, index) => tryRead(() => list[index]));
 }
+
+/** What is saved of a task when its child is about to save its session. */
+export type StartedTask = Pick<TaskView, "agent" | "title" | "task" | "model" | "thinkingLevel"> &
+  Required<Pick<TaskView, "history">> & { number: number };
+
+export const readStartedTask = (saved: unknown): StartedTask | undefined =>
+  tryRead(() => {
+    if (!isRecord(saved) || !hasIdentity(saved) || !isRecord(saved.history)) return undefined;
+    const { number, agent, title, task, model, thinkingLevel } = saved;
+    const { file, startedAt } = saved.history;
+    if (!number || typeof file !== "string" || typeof startedAt !== "number") return undefined;
+    return { number, agent, title, task, model, thinkingLevel, history: { file, startedAt } };
+  });
 
 /** Each part is read on its own, so that one that cannot be read does not hide what the others say. */
 function digestIn(saved: unknown) {

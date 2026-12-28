@@ -11,9 +11,10 @@ export interface MessageUsage {
 }
 
 export type SubagentEvent =
-  | { type: "tool_start"; id: string; name: string; args: unknown }
+  /** `parentId` is that of the call by the tool that made this one, unless the model did. */
+  | { type: "tool_start"; id: string; name: string; args: unknown; parentId?: string }
   | { type: "tool_update"; id: string; name: string }
-  | { type: "tool_end"; id: string; name: string; isError: boolean; result?: string }
+  | { type: "tool_end"; id: string; name: string; isError: boolean; result?: string; parentId?: string }
   | { type: "tool_result" }
   | {
       type: "assistant_message";
@@ -97,14 +98,14 @@ const isMediaBlock = (part: unknown) =>
 const isMediaContent = (content: unknown) => Array.isArray(content) && content.every(isMediaBlock);
 
 /** For display only, so a result of another shape is left out rather than malformed. */
-function resultText(result: unknown): string | undefined {
+export function resultText(result: unknown): string | undefined {
   if (!isRecord(result) || !isMediaContent(result.content)) return undefined;
   return result.content.map((part: Json) => (part.type === "text" ? part.text : "[image]")).join("\n");
 }
 
 const hasTextOrMedia = ({ content }: Json) => typeof content === "string" || isMediaContent(content);
 
-const isToolResult = (message: unknown) =>
+export const isToolResult = (message: unknown) =>
   isRecord(message) &&
   message.role === "toolResult" &&
   typeof message.toolCallId === "string" &&
@@ -114,7 +115,7 @@ const isToolResult = (message: unknown) =>
   isMediaContent(message.content) &&
   (message.usage === undefined || usageOf(message.usage) !== undefined);
 
-function isContentBlock(part: unknown): part is Json {
+export function isContentBlock(part: unknown): part is Json {
   if (!isRecord(part)) return false;
   switch (part.type) {
     case "text":
@@ -252,13 +253,14 @@ function toEvent(line: string, observe?: (record: Json) => void): SubagentEvent 
     case "tool_execution_start":
     case "tool_execution_update":
     case "tool_execution_end": {
-      const { toolCallId: id, toolName: name } = event;
+      const { toolCallId: id, toolName: name, parentToolCallId: parentId } = event;
       if (typeof id !== "string" || typeof name !== "string") return { type: "malformed", line };
       if (event.type === "tool_execution_update") return { type: "tool_update", id, name };
-      if (event.type === "tool_execution_start") return { type: "tool_start", id, name, args: event.args };
+      const parent = typeof parentId === "string" && { parentId };
+      if (event.type === "tool_execution_start") return { type: "tool_start", id, name, args: event.args, ...parent };
       if (typeof event.isError !== "boolean") return { type: "malformed", line };
       const result = resultText(event.result);
-      return { type: "tool_end", id, name, isError: event.isError, ...(result && { result }) };
+      return { type: "tool_end", id, name, isError: event.isError, ...(result && { result }), ...parent };
     }
     case "message_update":
       return assistantUpdate(event, line);

@@ -34,11 +34,10 @@ import {
 import { finalizedCall, type CallResult } from "./verification.js";
 
 /** While a task runs and in the inspector, only the end of a long reply is kept. */
-const MAX_VIEW_CHARS = 50_000;
+export const MAX_VIEW_CHARS = 50_000;
 /** A long session keeps only its most recent tasks. */
 const MAX_BOARD_TASKS = 100;
-const REPLY_WITHHELD =
-  "The final result of the call, shown in the conversation, does not tell reliably what this task replied.";
+export const REPLY_WITHHELD = "The conversation does not tell reliably what this task replied.";
 
 const taskProperties = {
   agent: { type: "string", description: "Name of the agent to delegate to." },
@@ -96,13 +95,14 @@ export interface ToolResult<Details = CallDetails> {
 export type ToolProgress = ToolResult<{ mode: Request["mode"]; tasks: TaskView[] }>;
 export type ToolUpdate = (update: ToolProgress) => void;
 
-/** `removed` lists the tasks dropped to make room, which can include the updated one. */
+/** `removed` lists the tasks that the board does not keep, which can include the updated one. */
 type BoardListener = (view: TaskView, removed: string[]) => void;
 
 /** The latest state of each task of a parent session, keyed by task identity. */
 export function createTaskBoard() {
   const views = new Map<string, TaskView>();
   const listeners = new Set<BoardListener>();
+  const notify: BoardListener = (view, removed) => listeners.forEach((listener) => listener(view, removed));
 
   return {
     list: (): TaskView[] => [...views.values()],
@@ -116,23 +116,25 @@ export function createTaskBoard() {
         views.delete(id);
         removed.push(id);
       }
-      for (const listener of listeners) listener(view, removed);
+      notify(view, removed);
     },
 
     /** Replaces the replies of a call's tasks by those in the result that Pi saved, which other extensions can change. */
     finalize(tasks: readonly TaskView[], result: CallResult | undefined): void {
       const finalized = result ? finalizedCall(result).tasks : [];
-      for (const [index, { id }] of tasks.entries()) {
-        const view = views.get(id);
-        if (!view) continue;
-        const { output: oldOutput, error: oldError, ...rest } = view;
+      for (const [index, task] of tasks.entries()) {
+        const kept = views.get(task.id);
+        const { output: oldOutput, error: oldError, ...rest } = kept ?? task;
         const { output = "", error } = finalized[index] ?? {};
         const isWithheld = !output && !error && (oldOutput || oldError);
-        this.set({
+        const view: TaskView = {
           ...rest,
           output: isWithheld ? REPLY_WITHHELD : output.slice(-MAX_VIEW_CHARS),
           ...(error && { error }),
-        });
+        };
+        if (kept) this.set(view);
+        // The inspector can still show a task that the board has dropped.
+        else notify(view, [task.id]);
       }
     },
 
@@ -274,7 +276,7 @@ async function prepare(
   return prepared;
 }
 
-const emptyUsage: Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 };
+export const emptyUsage: Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 };
 
 function newView(id: string, item: Prepared): TaskView {
   const { agent, title, task, model, thinkingLevel } = { ...item.request, ...("resolved" in item && item.resolved) };
@@ -314,7 +316,16 @@ async function runPrepared(
       cwd,
       projectTrusted,
       signal,
-      ...(history && { history }),
+      ...(history && {
+        history: {
+          async startSession() {
+            const session = await history.startSession();
+            // After a cancellation, no child starts that could save anything.
+            if (session && !signal.aborted) track({ history: { file: session.file, startedAt: Date.now() } });
+            return session;
+          },
+        },
+      }),
       ...(hasExtensions && { onStart: markRunning }),
       onProgress(progress) {
         tools = progress.tools;
@@ -470,7 +481,7 @@ export function createSubagentTool({
         void turn.then(admitted);
       }
       const outputs = await Promise.all(running);
-      const tasks = views.map(({ id, tools: _tools, toolCount: _toolCount, ...task }, index) => ({
+      const tasks = views.map(({ id, tools: _tools, toolCount: _toolCount, history: _history, ...task }, index) => ({
         ...task,
         number: Number(id),
         output: outputs[index]!,

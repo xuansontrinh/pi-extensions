@@ -13,6 +13,9 @@ const MAX_PID = 2 ** 32 - 1;
 /** The exact notes in the order in which the store writes them, because the files of others can hold similar data. */
 const RECORD = /^((?:\{"pid":[1-9]\d*\}\n)+)(?:\{"completedAt":([1-9]\d*)\}\n)?$/;
 
+/** The history of a task that ended before this time has expired. */
+export const expiryCutoff = (retentionDays: number) => Date.now() - retentionDays * DAY_MS;
+
 async function readRecord(file: string) {
   const [, processes, completion] = RECORD.exec(await readFile(file, "utf8")) ?? [];
   if (!processes) throw new Error("not a record");
@@ -77,7 +80,7 @@ export async function cleanupHistory({
     return;
   }
 
-  const cutoff = Date.now() - retentionDays * DAY_MS;
+  const cutoff = expiryCutoff(retentionDays);
   let failures = 0;
   for (const name of names) {
     const id = name.slice(0, -RECORD_SUFFIX.length);

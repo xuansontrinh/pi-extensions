@@ -9,6 +9,7 @@ import {
   wrapTextWithAnsi,
   type Component,
 } from "@earendil-works/pi-tui";
+import { readTaskHistory, type ChildHistory } from "./history-reader.js";
 import {
   brand,
   capitalize,
@@ -90,7 +91,22 @@ const MIN_OUTPUT_ROWS = 5;
 const ROOMY_ROWS = 20;
 /** The time and the position give way to this much of a longer title. */
 const MIN_NAME_WIDTH = 8;
-const FILTERS = ["all", "running", "queued", "completed", "failed", "cancelled"] as const;
+const FILTERS = ["all", "running", "queued", "completed", "failed", "cancelled", "unknown"] as const;
+const REPLY_LABELS: Partial<Record<TaskStatus, string>> = {
+  completed: "FINAL RESULT",
+  failed: "FINAL RESULT",
+  unknown: "OUTCOME",
+};
+const WITHOUT_RESULT: Partial<Record<ToolActivity["state"], string>> = {
+  running: "Still running. No result yet.",
+  unfinished: "No result was saved.",
+};
+const NOTICES: Record<ChildHistory["state"], string> = {
+  complete: "",
+  incomplete: "History incomplete. Some of the activity was not saved or can no longer be read.",
+  missing: "History missing. The file with the saved activity cannot be found.",
+  expired: "History expired. The saved activity is removed once it has been kept for the configured time.",
+};
 
 /**
  * The positions of the rows above the output, which has those from 0 on. The error is just before it, at positions that
@@ -112,12 +128,16 @@ export interface InspectorOptions {
   keybindings?: KeybindingsManager;
   /** The IDs of the tasks of the current run. */
   currentRun?(): string[];
+  /** Called when there is more to draw, because the saved history of a task has been read. */
+  onChange?(): void;
 }
 
 export interface Inspector extends Component {
   handleInput(data: string): void;
   update(view: TaskView): void;
   remove(id: string): void;
+  /** Goes on with what is saved of a task that the board has dropped. */
+  restore(saved: TaskView): void;
   select(id: string): void;
   openList(): void;
 }
@@ -127,7 +147,7 @@ interface Row {
   start: number;
 }
 
-type Call = ToolActivity & { number: number };
+type Call = ToolActivity & { number: number; place: string };
 
 /** From the innermost one, which Escape leaves first. */
 type Level = "instructions" | "details" | "history" | "recent";
@@ -138,12 +158,19 @@ interface InspectedTask {
   raw: string;
   showsInstructions: boolean;
   showsHistory: boolean;
+  /** The numbers of all calls that have been in memory, by their places. */
+  numbers: Map<string, number>;
   /** The numbers of the calls whose details are shown. */
   openCalls: Set<number>;
   /** The number of the selected call, unless that is the latest one. */
   selectedCall?: number;
   /** Where the top row of each level starts. A level without an entry follows new output. */
   anchors: Map<Level, number>;
+  /** What the child has saved, once it has been read. */
+  history?: ChildHistory;
+  /** How far the task was when its history was read. */
+  readAt?: string;
+  isReading: boolean;
 }
 
 /** The length of the longest end of `previous` that `next` starts with, found in linear time (Knuth–Morris–Pratt). */
@@ -191,16 +218,50 @@ function wrapBody(lead: string, content: string, width: number): Row[] {
   });
 }
 
-const availableCalls = ({ tools }: TaskView): Call[] => tools.map((tool, index) => ({ number: index + 1, ...tool }));
+const isLive = ({ status }: TaskView) => status === "queued" || status === "running";
+const progressOf = (view: TaskView) => `${view.status} ${countCalls(view)}`;
+const hasUnreadHistory = ({ view, readAt }: InspectedTask) => !!view.history && readAt !== progressOf(view);
 
-function levelOf({ view, showsInstructions, showsHistory, openCalls }: InspectedTask): Level {
-  if (showsInstructions) return "instructions";
-  if (availableCalls(view).some(({ number }) => openCalls.has(number))) return "details";
-  return showsHistory ? "history" : "recent";
+const numbered = (tools: ToolActivity[]): Call[] =>
+  tools.map((tool, index) => {
+    const { number = index + 1, place = String(number) } = tool;
+    return { ...tool, number, place };
+  });
+
+/**
+ * The saved calls with the numbers that they had in memory. The rest get, in the saved order, the numbers in between.
+ * The saved order alone does not tell the numbers, because tools that ran at once can have made calls in turns.
+ */
+function savedCalls({ history, numbers }: InspectedTask): Call[] {
+  const taken = new Set(numbers.values());
+  let last = 0;
+  return numbered(history?.calls ?? []).map((call) => {
+    const known = numbers.get(call.place);
+    if (known !== undefined) return { ...call, number: known };
+    do last++;
+    while (taken.has(last));
+    return { ...call, number: last };
+  });
 }
 
-function shownCalls({ view, showsHistory, openCalls }: InspectedTask): Call[] {
-  const calls = availableCalls(view);
+/** The calls in memory, which have their times, and the other ones that the child has saved. */
+function availableCalls(task: InspectedTask): Call[] {
+  const { view } = task;
+  // A child can save a call before its start is known here.
+  const saved = savedCalls(task).filter(({ number }) => !isLive(view) || number <= countCalls(view));
+  const calls = new Map([...saved, ...numbered(view.tools)].map((call) => [call.number, call]));
+  return [...calls.values()].sort((a, b) => a.number - b.number);
+}
+
+function levelOf(task: InspectedTask): Level {
+  if (task.showsInstructions) return "instructions";
+  if (availableCalls(task).some(({ number }) => task.openCalls.has(number))) return "details";
+  return task.showsHistory ? "history" : "recent";
+}
+
+function shownCalls(task: InspectedTask): Call[] {
+  const { showsHistory, openCalls } = task;
+  const calls = availableCalls(task);
   return showsHistory
     ? calls
     : calls.filter(({ number }, index) => index >= calls.length - RECENT_CALLS || openCalls.has(number));
@@ -214,18 +275,36 @@ function selectedIndex(calls: Call[], { selectedCall = Infinity }: InspectedTask
   );
 }
 
+/** Text that belongs to the calls, from the given position on. */
+function indentRows(text: string, first: number, width: number, theme: Colors): Row[] {
+  const indent = `     ${theme.fg("borderMuted", "│")} `;
+  const rows = wrapBody("", stripTerminalSequences(text), Math.max(1, width - visibleWidth(indent)));
+  return rows.map(({ row, start }) => ({ row: indent + row, start: first + start }));
+}
+
 function callDetails({ args, result, state, number }: Call, width: number, theme: Colors): Row[] {
-  const outcome = result || (state === "running" ? "Still running. No result yet." : "");
+  const outcome = result || WITHOUT_RESULT[state];
   const sections = [
     ...(args ? [`Arguments\n${args}`] : []),
     ...(outcome ? [`${state === "failed" ? "Error" : "Result"}\n${outcome}`] : []),
   ];
-  const text = stripTerminalSequences(sections.join("\n") || "No arguments or result");
-  const indent = `     ${theme.fg("borderMuted", "│")} `;
-  return wrapBody("", text, Math.max(1, width - visibleWidth(indent))).map(({ row, start }) => ({
-    row: indent + row,
-    start: callStart(number) + 1 + start,
-  }));
+  return indentRows(sections.join("\n") || "No arguments or result", callStart(number) + 1, width, theme);
+}
+
+/** What the child said between its calls. */
+function messageRows(task: InspectedTask, width: number, theme: Colors): Row[] {
+  const { messages = [], reply } = task.history ?? {};
+  // The reply has a section of its own, which tells what the parent received, unless that is unknown.
+  const shown = reply && task.view.status === "unknown" ? [...messages, reply] : messages;
+  let last = 0;
+  const lastNumbers = [0, ...savedCalls(task).map(({ number }) => (last = Math.max(last, number)))];
+  const texts = new Map<number, string>();
+  for (const { text, after } of shown) {
+    const number = lastNumbers[after]!;
+    const previous = texts.get(number);
+    texts.set(number, `${previous ? `${previous}\n\n` : "Agent message\n"}${text}`);
+  }
+  return [...texts].flatMap(([number, text]) => indentRows(text, callStart(number) + CALL_SPAN / 2, width, theme));
 }
 
 /** As many of the items on each line as fit. */
@@ -253,6 +332,7 @@ export function createInspector({
   theme = NO_COLORS,
   keybindings = new KeybindingsManager(TUI_KEYBINDINGS),
   currentRun = () => [],
+  onChange,
 }: InspectorOptions): Inspector {
   const tasks = new Map<string, InspectedTask>();
   /** In both the list and the inspector. */
@@ -334,10 +414,12 @@ export function createInspector({
     return room > 0 ? left + rule(room, theme) + right : undefined;
   }
 
-  function activityHeading({ view, showsHistory }: InspectedTask, shown: number, width: number): string[] {
-    const total = countCalls(view);
-    const unavailable = total - view.tools.length;
-    const earlier = view.tools.length - shown;
+  function activityHeading(task: InspectedTask, shown: number, width: number): string[] {
+    const { view, showsHistory } = task;
+    const available = availableCalls(task).length;
+    const total = Math.max(countCalls(view), available);
+    const unavailable = hasUnreadHistory(task) ? 0 : total - available;
+    const earlier = total - unavailable - shown;
     const toggles = showsHistory
       ? ["Show recent only ▴", "Recent ▴"]
       : earlier > 0
@@ -349,7 +431,7 @@ export function createInspector({
         .join(" · "),
     );
     const label = showsHistory ? "ACTIVITY LOG" : "RECENT ACTIVITY";
-    const count = `${shown} of ${total}`;
+    const count = total > 0 ? `${shown} of ${total}` : "";
     const heading = notes.map((note) => drawHeading(label, width, { count, note })).find(Boolean);
     if (heading) return [heading];
     const shortNote = notes.at(-1)!;
@@ -379,11 +461,9 @@ export function createInspector({
     const position = `Task ${place}${compact ? "" : ` · #${id}`}`;
     const isInTitle = compact && titleLine.right.includes(place);
     const origin = accent(cameFromList ? "← Task list" : "← Conversation");
-    const isLive = status === "queued" || status === "running";
+    const progress = isLive(view) ? "Live" : status === "unknown" ? "Unknown" : "Finished";
     const nav =
-      gap.length > 0
-        ? [spread(origin, muted(`${isLive ? "Live" : "Finished"} · Read-only`), width) ?? origin, rule(width, theme)]
-        : [];
+      gap.length > 0 ? [spread(origin, muted(`${progress} · Read-only`), width) ?? origin, rule(width, theme)] : [];
     // A long model identifier takes further rows, as long as some output stays in sight. The rest scrolls with it.
     const metaRows = compact ? 0 : Math.max(1, rows - footer.length - nav.length - 3);
     const meta = [title && agent, view.model, formatThinkingLevel(view), formatUsage(view.usage)];
@@ -404,7 +484,12 @@ export function createInspector({
     const level = levelOf(task);
     const calls = shownCalls(task);
     const selectedRow = selectedIndex(calls, task);
-    const callsHeading = countCalls(view) > 0 ? [...gap, ...activityHeading(task, calls.length, width)] : [];
+    const messages = task.showsHistory ? messageRows(task, width, theme) : [];
+    // A child that is still running has not saved everything yet.
+    const notice = task.history && !isLive(view) && !hasUnreadHistory(task) ? NOTICES[task.history.state] : "";
+    const noticeRows = notice ? wrapTextWithAnsi(notice, width).map((row) => theme.fg("warning", row)) : [];
+    const hasActivity = countCalls(view) + calls.length + messages.length + noticeRows.length > 0;
+    const callsHeading = hasActivity ? [...gap, ...activityHeading(task, calls.length, width), ...noticeRows] : [];
     const numberWidth = String(calls.at(-1)?.number).length;
     const callRows = calls.map((call, index) => {
       const number = muted(`${String(call.number).padStart(numberWidth)}.`);
@@ -415,7 +500,7 @@ export function createInspector({
 
     const lead = error ? stripTerminalSequences(`Error: ${error}`) + (output ? "\n\n" : "") : "";
     const reply = lead || output ? wrapBody(lead, output, width) : [];
-    const replyLabel = status === "completed" || status === "failed" ? "FINAL RESULT" : "LATEST AGENT MESSAGE";
+    const replyLabel = REPLY_LABELS[status] ?? "LATEST AGENT MESSAGE";
     const headingOf = (label: string) => [...gap, drawHeading(label, width) ?? accent(label)];
     const replyHeading = reply.length > 0 ? headingOf(replyLabel) : [];
 
@@ -436,10 +521,13 @@ export function createInspector({
         ? []
         : [
             ...callsHeading.map((row, index) => ({ row, start: CALLS_START + index })),
-            ...callRows.flatMap((row, index) => {
-              const call = calls[index]!;
-              return task.openCalls.has(call.number) ? [row, ...callDetails(call, width, theme)] : [row];
-            }),
+            ...callRows
+              .flatMap((row, index) => {
+                const call = calls[index]!;
+                return task.openCalls.has(call.number) ? [row, ...callDetails(call, width, theme)] : [row];
+              })
+              .concat(messages)
+              .sort((a, b) => a.start - b.start),
           ];
 
     const content = level === "instructions" ? wrapBody("", stripTerminalSequences(view.task), width) : reply;
@@ -565,7 +653,9 @@ export function createInspector({
     const { body, top, visible, level } = layoutTask(task, lastWidth);
     const calls = shownCalls(task);
     const selectedRow = selectedIndex(calls, task);
-    const last = body.findIndex(({ start }) => start === callStart(calls[selectedRow]!.number));
+    const call = calls[selectedRow];
+    if (!call) return;
+    const last = body.findIndex(({ start }) => start === callStart(call.number));
     if (last === -1) return;
     const first = selectedRow === 0 ? body.findIndex(({ start }) => start === CALLS_START) : last;
     const next = Math.max(Math.min(top, first), last - visible + 1);
@@ -591,6 +681,19 @@ export function createInspector({
     revealCall(task);
   }
 
+  /** Reads what the child has saved once that is needed, and again once the task has moved on. */
+  function refreshHistory(task: InspectedTask) {
+    const { view, showsHistory, isReading } = task;
+    if (!view.history || isReading || !hasUnreadHistory(task) || (isLive(view) && !showsHistory)) return;
+    task.isReading = true;
+    void readTaskHistory({ ...view, history: view.history }).then((history) => {
+      const isFirst = !task.history;
+      Object.assign(task, { history, readAt: progressOf(view), isReading: false });
+      if (isFirst && task.showsHistory) revealCall(task);
+      onChange?.();
+    });
+  }
+
   const pageStep = (data: string) =>
     keybindings.matches(data, "tui.select.pageUp") ? -1 : keybindings.matches(data, "tui.select.pageDown") ? 1 : 0;
 
@@ -612,7 +715,9 @@ export function createInspector({
       scope = scope === "run" ? "session" : "run";
       listFollowsSelection = true;
     } else if (matchesOwn(data, "f")) {
-      filter = FILTERS[(FILTERS.indexOf(filter) + 1) % FILTERS.length]!;
+      const hasUnknown = [...tasks.values()].some(({ view }) => view.status === "unknown");
+      const filters = FILTERS.filter((status) => status !== "unknown" || hasUnknown);
+      filter = filters[(filters.indexOf(filter) + 1) % filters.length]!;
       listFollowsSelection = true;
     }
   }
@@ -647,9 +752,10 @@ export function createInspector({
     }
 
     const calls = shownCalls(task);
-    if (level === "instructions" || calls.length === 0) return;
+    if (level === "instructions") return;
+    if (matchesOwn(data, "h") && (calls.length > 0 || task.view.history)) return toggleHistory(task);
+    if (calls.length === 0) return;
     if (keybindings.matches(data, "tui.select.confirm")) return toggleDetails(task);
-    if (matchesOwn(data, "h")) return toggleHistory(task);
     const step = keybindings.matches(data, "tui.select.up") ? -1 : keybindings.matches(data, "tui.select.down") ? 1 : 0;
     if (step === 0) return;
     const next = Math.min(calls.length - 1, Math.max(0, selectedIndex(calls, task) + step));
@@ -663,9 +769,10 @@ export function createInspector({
       const { rows, footer } = chooseLayout(width, HINTS);
       return { rows, footer, header: ["No subagent tasks yet."], body: [] };
     }
+    refreshHistory(task);
     const { rows, footer, header, body, visible, top, bottom, level } = layoutTask(task, width);
-    // A resize can bring the end into view without a key press.
-    if (level === "recent" && top === bottom) task.anchors.delete(level);
+    // A resize can bring the end into view without a key press. So can calls that are missing until they have been read.
+    if (level === "recent" && top === bottom && !task.isReading) task.anchors.delete(level);
     return { rows, footer, header, body: body.slice(top, top + visible).map(({ row }) => row) };
   }
 
@@ -688,10 +795,14 @@ export function createInspector({
           raw,
           showsInstructions: false,
           showsHistory: false,
+          numbers: new Map(),
           openCalls: new Set(),
           anchors: new Map(),
+          isReading: false,
         });
       }
+      const { numbers } = tasks.get(view.id)!;
+      for (const { place, number } of numbered(view.tools)) numbers.set(place, number);
       selected ??= view.id;
     },
 
@@ -699,6 +810,15 @@ export function createInspector({
       const index = newestFirst().findIndex(({ view }) => view.id === id);
       tasks.delete(id);
       if (selected === id) selected = newestFirst()[Math.min(index, tasks.size - 1)]?.view.id;
+    },
+
+    restore(saved) {
+      const { tools, toolCount = tools.length } = tasks.get(saved.id)?.view ?? saved;
+      this.update({ ...saved, tools, toolCount });
+      // Only the selected task keeps its calls in memory, so that nothing moves while it is inspected.
+      for (const { view } of tasks.values()) {
+        if (view.isRestored && view.id !== selected) view.tools = [];
+      }
     },
 
     select(id) {

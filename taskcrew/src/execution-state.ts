@@ -6,7 +6,17 @@ type AssistantMessage = Extract<SubagentEvent, { type: "assistant_message" }>;
 
 type Phase = "running" | "ended" | "settled";
 
-type Tool = ToolActivity & { id: string; number: number };
+type ToolEvent = Extract<SubagentEvent, { type: "tool_start" | "tool_end" }>;
+
+type Tool = ToolActivity & { id: string; number: number; place: string };
+
+export interface ToolLog {
+  tools: Tool[];
+  /** The number of all calls, also of those that were dropped. */
+  count: number;
+  /** The same without the calls that other tools made. */
+  modelCount: number;
+}
 
 interface Attempt {
   message?: AssistantMessage;
@@ -26,10 +36,49 @@ const MAX_DETAIL_CHARS = 20_000;
 
 const newAttempt = (): Attempt => ({ replies: [], draft: "", awaitsReply: false, willRetry: false });
 
-const cut = (text: string) =>
+export const cut = (text: string) =>
   text.length > MAX_DETAIL_CHARS ? `${text.slice(0, MAX_DETAIL_CHARS)}\n… (the rest was not kept)` : text;
 
+export const newToolLog = (): ToolLog => ({ tools: [], count: 0, modelCount: 0 });
+
 const isRunning = ({ state }: Tool) => state === "running";
+
+/** The ID of a call by another tool ends with its place among the calls of that tool. */
+function nextPlace(log: ToolLog, { id, parentId }: ToolEvent): string {
+  if (parentId === undefined) return String(++log.modelCount);
+  const caller = log.tools.find((tool) => tool.id === parentId && isRunning(tool));
+  return (caller?.place ?? parentId) + id.slice(id.lastIndexOf("/"));
+}
+
+/** Adds a call, or the outcome of one that is there already. */
+export function recordTool(log: ToolLog, event: ToolEvent, observedAt?: number): void {
+  const { tools } = log;
+  const { id, name } = event;
+  if (event.type === "tool_start") {
+    const label = describeTool(name, event.args);
+    const args = cut(argumentsText(event.args));
+    tools.push({
+      id,
+      name,
+      state: "running",
+      number: ++log.count,
+      place: nextPlace(log, event),
+      ...(label && { label }),
+      ...(args && { args }),
+      ...(observedAt !== undefined && { startedAt: observedAt }),
+    });
+    return;
+  }
+  const outcome: Pick<Tool, "state" | "result" | "endedAt"> = {
+    state: event.isError ? "failed" : "done",
+    ...(event.result && { result: cut(event.result) }),
+    ...(observedAt !== undefined && { endedAt: observedAt }),
+  };
+  // Providers can repeat an ID, even among tools that run at once.
+  const tool = tools.find((other) => other.id === id && other.name === name && isRunning(other));
+  if (tool) Object.assign(tool, outcome);
+  else tools.push({ id, name, number: ++log.count, place: nextPlace(log, event), ...outcome });
+}
 
 const noUsage: MessageUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0 };
 
@@ -55,8 +104,7 @@ export function createExecutionState() {
   let protocolError: string | undefined;
   let reportedThinkingLevel: ThinkingLevel | undefined;
   /** Only those of the latest attempt can be running. */
-  let tools: Tool[] = [];
-  let toolCount = 0;
+  const log = newToolLog();
 
   // Content indexes come from the child, so they key a map rather than size an array.
   const streamedText = () =>
@@ -65,39 +113,16 @@ export function createExecutionState() {
       .map(([, text]) => text)
       .join("");
 
-  function recordTool(event: Extract<SubagentEvent, { type: "tool_start" | "tool_end" }>, observedAt?: number) {
-    const { id, name } = event;
-    if (event.type === "tool_start") {
-      const label = describeTool(name, event.args);
-      const args = cut(argumentsText(event.args));
-      tools.push({
-        id,
-        name,
-        state: "running",
-        number: ++toolCount,
-        ...(label && { label }),
-        ...(args && { args }),
-        ...(observedAt !== undefined && { startedAt: observedAt }),
-      });
-    } else {
-      const outcome: Pick<Tool, "state" | "result" | "endedAt"> = {
-        state: event.isError ? "failed" : "done",
-        ...(event.result && { result: cut(event.result) }),
-        ...(observedAt !== undefined && { endedAt: observedAt }),
-      };
-      // Providers can repeat an ID, even among tools that run at once.
-      const tool = tools.find((other) => other.id === id && other.name === name && isRunning(other));
-      if (tool) Object.assign(tool, outcome);
-      else tools.push({ id, name, number: ++toolCount, ...outcome });
-    }
-    const finished = tools.findIndex((tool) => !isRunning(tool));
-    if (tools.length > MAX_TOOLS && finished !== -1) tools.splice(finished, 1);
+  function trackTool(event: ToolEvent, observedAt?: number) {
+    recordTool(log, event, observedAt);
+    const finished = log.tools.findIndex((tool) => !isRunning(tool));
+    if (log.tools.length > MAX_TOOLS && finished !== -1) log.tools.splice(finished, 1);
   }
 
   function startAttempt() {
     if (attempt.streaming) addUsage(total, attempt.streaming.usage);
     attempt = newAttempt();
-    tools = tools.filter((tool) => !isRunning(tool));
+    log.tools = log.tools.filter((tool) => !isRunning(tool));
     phase = "running";
   }
 
@@ -123,7 +148,7 @@ export function createExecutionState() {
           case "tool_result":
             if (phase !== "running") startAttempt();
             attempt.awaitsReply = true;
-            if (event.type === "tool_start" || event.type === "tool_end") recordTool(event, observedAt);
+            if (event.type === "tool_start" || event.type === "tool_end") trackTool(event, observedAt);
             break;
           case "agent_start":
             startAttempt();
@@ -173,14 +198,15 @@ export function createExecutionState() {
     },
 
     tools(): ToolActivity[] {
-      return tools.map(({ id: _id, number, ...tool }, index) => ({
+      return log.tools.map(({ id: _id, number, place, ...tool }, index) => ({
         ...tool,
         ...(number !== index + 1 && { number }),
+        ...(place !== String(number) && { place }),
       }));
     },
 
     /** Also of those that were dropped. */
-    toolCount: () => toolCount,
+    toolCount: () => log.count,
 
     usage(): Usage {
       return attempt.streaming ? addUsage({ ...total }, attempt.streaming.usage) : { ...total };
@@ -200,7 +226,7 @@ export function createExecutionState() {
       if (phase !== "settled") return { error: "pi ended before agent_settled; the event stream is incomplete" };
       if (aborted) return { error: "pi aborted the run" };
       if (attempt.streaming) return { error: "pi settled while a reply was still streaming; the reply is incomplete" };
-      if (tools.some(isRunning)) {
+      if (log.tools.some(isRunning)) {
         return { error: "pi settled while a tool call was unfinished; the reply is incomplete" };
       }
       if (message?.stopReason === "error" || message?.stopReason === "aborted") {
