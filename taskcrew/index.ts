@@ -1,0 +1,615 @@
+import {
+  getAgentDir,
+  type ExtensionAPI,
+  type ExtensionContext,
+  type ExtensionUIContext,
+  type MessageStartEvent,
+  type MessageUpdateEvent,
+} from "@earendil-works/pi-coding-agent";
+import { Container, Spacer, Text, TuiMainScreen, type Component } from "@earendil-works/pi-tui";
+import { DEFAULT_CONFIG, loadConfig } from "./src/config.js";
+import { cleanupHistory } from "./src/history-cleanup.js";
+import { createInspector } from "./src/inspector.js";
+import {
+  createLiveArea,
+  describeCall,
+  outcomesOf,
+  refreshElapsedTimes,
+  renderCall,
+  renderCallResult,
+  renderGroup,
+  renderProgress,
+  unchangedDetails,
+  type CallLabel,
+  type TaskView,
+} from "./src/renderer.js";
+import { createScheduler } from "./src/scheduler.js";
+import { openSettings } from "./src/settings.js";
+import {
+  createSubagentTool,
+  SUBAGENT_TOOL,
+  warnUser,
+  withholdReply,
+  type ToolContext,
+  type ToolProgress,
+  type ToolUpdate,
+} from "./src/tool.js";
+import {
+  describeOutcomes,
+  describeStart,
+  GROUP_ENTRY,
+  HISTORY_ENTRY,
+  isSavedRun,
+  lastTaskNumber,
+  latestReplyId,
+  latestResults,
+  NUMBERS_ENTRY,
+  OUTCOMES_ENTRY,
+  recordedNumbers,
+  savedResults,
+  savedTasks,
+  sharesIdWithOtherTool,
+  shownTurns,
+  ungroupedTurns,
+  type CallNumbers,
+  type CallPlace,
+} from "./src/transcript.js";
+import type { SubagentConfig } from "./src/types.js";
+import { listIn, valueIn } from "./src/verification.js";
+import { reclaimCompilerScratch } from "./src/windows-scratch.js";
+
+type SubagentTool = ReturnType<typeof createSubagentTool>;
+
+const LIVE_AREA = "subagents";
+
+const SHARED_ID_WARNING =
+  "Warning: another tool's call has the same ID, so Pi's own rows above may show wrong, missing or duplicate results.";
+
+interface RepliedCall {
+  args: object;
+  isSubagent: boolean;
+  /** The numbers of its tasks, once it is certain which of them run. */
+  numbers?: number[];
+}
+
+interface StartedCall {
+  place: CallPlace;
+  isSubagent: boolean;
+  tasks: TaskView[];
+  /** Whether its tasks have ended, so that their outcomes were recorded. */
+  isRecorded: boolean;
+  hasResult: boolean;
+  /** Whether the inspector has the result that Pi saved. */
+  isFinalized: boolean;
+}
+
+interface View extends Pick<Component, "render"> {
+  handleInput(data: string): void;
+  dispose?(): void;
+}
+
+type CustomArguments = Parameters<Parameters<ExtensionUIContext["custom"]>[0]>;
+
+interface ViewHost {
+  tui: CustomArguments[0];
+  theme: CustomArguments[1];
+  keybindings: CustomArguments[2];
+  height(): number;
+  close(): void;
+}
+
+/** Fullscreen keeps one row for the transcript and up to three for Pi's footer: the third holds extension statuses. */
+const RESERVED_ROWS = 4;
+
+/**
+ * The rows an overlay can cover in regular mode. The terminal cannot scroll back down when Pi's content gets shorter, so
+ * the top rows then hold lines that Pi counts as scrolled off, and drawing there makes it clear the scrollback.
+ */
+function coverableRows(tui: TuiMainScreen): number {
+  const { columns, rows } = tui.terminal;
+  const { previousWidth, previousHeight, previousViewportTop } = tui.captureRenderState();
+  if (columns !== previousWidth || rows !== previousHeight) return rows;
+  const viewportTop = Math.max(0, tui.render(columns).length - rows);
+  return Math.max(1, rows - Math.max(0, previousViewportTop - viewportTop));
+}
+
+/** Outlives a replaced session, because the scratch belongs to none, so it takes what it needs from the context now. */
+async function recoverCompilerScratch({ hasUI, ui }: ExtensionContext): Promise<void> {
+  // An error message could name paths. What is left waits for the next start.
+  const { unverified } = await reclaimCompilerScratch().catch(() => ({ unverified: 0 }));
+  if (unverified === 0) return;
+  warnUser({ hasUI, ui }, `TaskCrew: ${unverified} leftover compiler folder(s) could not be verified or removed.`);
+}
+
+async function removeExpiredHistory(ctx: ExtensionContext): Promise<void> {
+  const agentDir = getAgentDir();
+  // The first tool call reports broken settings. Until they are fixed, how long to keep history is unknown.
+  const config = await loadConfig({ agentDir }).catch(() => undefined);
+  if (!config) return;
+  const { retentionDays, problem } = config.history;
+  await cleanupHistory({ agentDir, retentionDays, problem, onWarning: (message) => warnUser(ctx, message) });
+}
+
+export default function subagentExtension(pi: ExtensionAPI): void {
+  let session: { tool: Promise<SubagentTool>; controller: AbortController; calls: Set<Promise<unknown>> } | undefined;
+  let closeView: (() => void) | undefined;
+  let boardSettings = DEFAULT_CONFIG.board;
+  /**
+   * The saved session, while the terminal interface shows it. Pi draws a session that it switches to before it emits
+   * session_start, so what depends on this is decided when a component renders.
+   */
+  let shownSession: ExtensionContext["sessionManager"] | undefined;
+  /** The calls of the current parent turn, in submission order. Those to other tools count too, but have no tasks. */
+  let startedCalls: StartedCall[] = [];
+  /** The calls of the latest turn that ran a task, also once it has ended. */
+  let currentRun: StartedCall[] = [];
+  /** The calls by other tools that still run. The session gets the outcomes of a batch only once all of it has ended. */
+  const nestedCalls = new Set<Pick<StartedCall, "tasks">>();
+  /**
+   * By arguments, because Pi passes the same object to the tool_call event of a call and to its execution. A call by
+   * another tool has an entry without a value.
+   */
+  const callsByInput = new WeakMap<object, StartedCall | undefined>();
+  /** What the label of a call shows, by the arguments that Pi draws its row with. */
+  const labelsByArgs = new WeakMap<object, CallLabel>();
+  /** The number of the last task of the session so far. */
+  let lastNumber = 0;
+  /** The latest entry of the session when each task had ended, by task ID. Only branches with it have the task. */
+  const lastEntries = new Map<string, string>();
+  /** All tool calls of the parent's latest reply, as Pi draws them. */
+  let repliedCalls: RepliedCall[] = [];
+  let hasLiveArea = false;
+  /** The IDs of the saved entries in the groups drawn so far. A group draws itself again once this is another set. */
+  let drawnEntries = new Set<string>();
+
+  /** Created on first use, so broken settings are reported by the tool call rather than at startup. */
+  function openSession() {
+    const controller = new AbortController();
+    const agentDir = getAgentDir();
+    const tool = loadConfig({ agentDir }).then((config) => {
+      boardSettings = config.board;
+      return createSubagentTool({
+        agentDir,
+        config,
+        scheduler: createScheduler({ maxConcurrency: config.maxConcurrency }),
+        signal: controller.signal,
+        lastTaskNumber: lastNumber,
+      });
+    });
+    tool.catch(() => {
+      if (session?.tool === tool) session = undefined;
+    });
+    return { tool, controller, calls: new Set<Promise<unknown>>() };
+  }
+
+  async function applySettings(config: SubagentConfig) {
+    // The session can still be reading what the file had before.
+    const tool = await session?.tool.catch(() => undefined);
+    tool?.configure(config);
+    boardSettings = config.board;
+  }
+
+  /**
+   * Pi clears the scrollback if a row changes that has scrolled off. So the labels of a reply end before the first task
+   * that needs a number but can still turn out not to run. Only the rows of another tool do not wait, so the tasks before
+   * those have the numbers from the start that they get if all of them run.
+   */
+  function labelCalls() {
+    const lastOther = repliedCalls.findLastIndex(({ isSubagent }) => !isSubagent);
+    let number = lastNumber;
+    let isHeld = false;
+    for (const [index, { args, isSubagent, numbers }] of repliedCalls.entries()) {
+      if (!isSubagent) continue;
+      const tasks = listIn(args, "tasks") ?? [args];
+      const canWait = !numbers && index > lastOther;
+      const held = canWait ? tasks.findIndex((task) => !valueIn(task, "title")) : -1;
+      const shown = held < 0 ? tasks.length : held;
+      labelsByArgs.set(args, { numbers: numbers ?? tasks.map(() => ++number), shown: isHeld ? 0 : shown });
+      isHeld ||= held >= 0;
+    }
+  }
+
+  /** Without numbers, the call gets no tasks. */
+  function settleNumbers(position: number, numbers: number[] = []) {
+    const call = repliedCalls[position];
+    // Another extension can add calls to a reply once it has streamed.
+    if (!call) return;
+    call.numbers = numbers;
+    labelCalls();
+  }
+
+  const currentBoard = () => session?.tool.then(({ board }) => board).catch(() => undefined);
+
+  /** The tasks of the board that ended on another branch than the current one. */
+  function abandonedTasks(views: TaskView[]): Set<string> {
+    const branch = new Set(shownSession?.getBranch().map(({ id }) => id));
+    const isAbandoned = (entry: string | undefined) => entry !== undefined && !branch.has(entry);
+    return new Set(views.flatMap(({ id }) => (isAbandoned(lastEntries.get(id)) ? [id] : [])));
+  }
+
+  /**
+   * The tasks of the current branch that saved their history. Until Pi has saved the result of a call, the call itself
+   * tells more of its tasks than the session does.
+   */
+  function sessionTasks(): TaskView[] {
+    const unsaved = startedCalls.flatMap(({ isFinalized, tasks }) => (isFinalized ? [] : tasks));
+    const nested = [...nestedCalls].flatMap(({ tasks }) => tasks.map(withholdReply));
+    const saved = shownSession ? savedTasks(shownSession) : [];
+    return saved.map((task) => [...unsaved, ...nested].find(({ id }) => id === task.id) ?? task);
+  }
+
+  /**
+   * Pi has no event for a saved result, and other extensions can change it until then. But Pi saves it before the redraw
+   * that it requests for the result, so the inspector calls this whenever it is drawn.
+   */
+  function finalizeSavedCalls(board: SubagentTool["board"], session: ExtensionContext["sessionManager"]) {
+    if (!startedCalls.some(({ isSubagent, hasResult, isFinalized }) => isSubagent && hasResult && !isFinalized)) return;
+    const subagentCalls = startedCalls.filter(({ isSubagent }) => isSubagent);
+    for (const [index, result] of latestResults(session).entries()) {
+      const call = subagentCalls[index]!;
+      if (call.isFinalized) continue;
+      call.isFinalized = true;
+      board.finalize(call.tasks, result);
+    }
+  }
+
+  pi.registerTool<typeof SUBAGENT_TOOL.parameters, unknown>({
+    ...SUBAGENT_TOOL,
+    async execute(
+      toolCallId: string,
+      params: object,
+      signal: AbortSignal | undefined,
+      onUpdate: ToolUpdate | undefined,
+      ctx: ToolContext,
+    ) {
+      session ??= openSession();
+      const { tool, calls } = session;
+      const started = callsByInput.get(params);
+      // Pi announces every call that it runs. Any other one belongs to no session that could hold entries.
+      const isAnnounced = callsByInput.has(params);
+      const nested: Pick<StartedCall, "tasks"> = { tasks: [] };
+      if (!started) nestedCalls.add(nested);
+      let taskIds: string[] = [];
+      const savedIds = new Set<string>();
+      // Other extensions can change what they get in place, so they get copies.
+      const reportProgress: ToolUpdate = (update) => {
+        const { tasks } = update.details;
+        const isFirst = taskIds.length === 0;
+        taskIds = tasks.map(({ id }) => id);
+        const numbers = taskIds.map(Number);
+        lastNumber = Math.max(lastNumber, ...numbers);
+        if (isFirst && isAnnounced) {
+          pi.appendEntry<CallNumbers>(NUMBERS_ENTRY, { place: started?.place, numbers });
+        }
+        if (started) {
+          if (started.tasks.length === 0) settleNumbers(started.place.position, numbers);
+          started.tasks = tasks;
+          currentRun = startedCalls;
+        } else nested.tasks = tasks;
+        for (const task of tasks) {
+          if (!isAnnounced || !task.history || savedIds.has(task.id)) continue;
+          savedIds.add(task.id);
+          pi.appendEntry(HISTORY_ENTRY, describeStart(task));
+        }
+        // The parent's conversation gets no more of the activity than its row shows.
+        const reported = tasks.map(({ history: _history, lastTool: _lastTool, ...task }) => ({
+          ...task,
+          tools: task.tools.map(({ name, state }) => ({ name, state })),
+        }));
+        const text = renderProgress(reported, { now: Date.now() }).join("\n");
+        onUpdate?.(
+          structuredClone({ content: [{ type: "text", text }], details: { ...update.details, tasks: reported } }),
+        );
+      };
+      const call = tool
+        .then((ready) => ready.execute(toolCallId, params, signal, reportProgress, ctx, isAnnounced && !started))
+        .then((result) => {
+          if (started) started.isRecorded = true;
+          // The conversation has no result of a call by another tool, but its tasks can have a saved history.
+          if (started || savedIds.size > 0) {
+            pi.appendEntry(OUTCOMES_ENTRY, describeOutcomes(started?.place, outcomesOf(result.details)));
+          }
+          const leaf = shownSession?.getLeafId();
+          if (leaf) taskIds.forEach((id) => lastEntries.set(id, leaf));
+          return structuredClone({ ...result, details: { ...result.details, place: started?.place } });
+        });
+      calls.add(call);
+      try {
+        return await call;
+      } finally {
+        calls.delete(call);
+        nestedCalls.delete(nested);
+        if (started?.tasks.length === 0) settleNumbers(started.place.position);
+      }
+    },
+    // Pi's own frame changes color when a call finishes, which would redraw a label that has scrolled off.
+    renderShell: "self",
+    renderCall(args, theme, { expanded }) {
+      let row: Component | undefined;
+      let drawnWith: CallLabel | undefined;
+      return {
+        render(width) {
+          const label = labelsByArgs.get(args);
+          if (!row || drawnWith !== label) {
+            drawnWith = label;
+            const [first, ...rest] = renderCall(args as Record<string, unknown>, { expanded, ...label });
+            // Without any text, the row takes no space.
+            row = new Text(first ? [theme.fg("toolTitle", theme.bold(first)), ...rest].join("\n") : "", 0, 0);
+          }
+          return row.render(width);
+        },
+        invalidate() {},
+      };
+    },
+    renderResult(result, { expanded, isPartial }, _theme, { args, executionStarted, isError }) {
+      const { content } = result;
+      const details = valueIn(result, "details");
+      const verified = () => unchangedDetails({ content, details, isError });
+      const lines = () =>
+        isPartial
+          ? renderProgress((details as ToolProgress["details"]).tasks, { now: Date.now() })
+          : renderCallResult({ content, details: verified(), isError }, { expanded });
+      // The live area and the groups show the calls that ran. Pi does not start any other, and fails it without details.
+      const isShownElsewhere = () =>
+        shownSession && (executionStarted || details !== undefined || isSavedRun(shownSession, args));
+      return {
+        render: (width) => (isShownElsewhere() ? [] : new Text(lines().join("\n"), 0, 0).render(width)),
+        invalidate() {},
+      };
+    },
+  });
+
+  pi.registerEntryRenderer(GROUP_ENTRY, (entry, { expanded, keyHint }, theme) => {
+    function draw(session: ExtensionContext["sessionManager"]): Component {
+      const groups = new Container();
+      for (const turn of shownTurns(session, entry)) {
+        turn.entries.forEach(({ id }) => drawnEntries.add(id));
+        const [heading = "", ...rest] = renderGroup(savedResults(turn), { expanded });
+        const hint = expanded ? "" : ` (${keyHint("app.tools.expand", "to expand")})`;
+        const warnings = sharesIdWithOtherTool(turn) ? [theme.fg("warning", SHARED_ID_WARNING)] : [];
+        const lines = [theme.fg("toolTitle", theme.bold(heading)) + hint, ...warnings, ...rest];
+        if (groups.children.length > 0) groups.addChild(new Spacer(1));
+        groups.addChild(new Text(lines.join("\n"), 0, 0));
+      }
+      return groups;
+    }
+    let group: Component | undefined;
+    let drawnWith: typeof drawnEntries | undefined;
+    return {
+      render(width) {
+        if (shownSession && drawnWith !== drawnEntries) {
+          drawnWith = drawnEntries;
+          group = draw(shownSession);
+        }
+        return group?.render(width) ?? [];
+      },
+      invalidate() {},
+    };
+  });
+
+  function trackReply({ message }: MessageStartEvent | MessageUpdateEvent) {
+    if (message.role !== "assistant") return;
+    repliedCalls = message.content.flatMap((block) =>
+      block.type === "toolCall" ? [{ args: block.arguments, isSubagent: block.name === SUBAGENT_TOOL.name }] : [],
+    );
+    labelCalls();
+  }
+  // A reply that does not stream has no updates.
+  pi.on("message_start", trackReply);
+  pi.on("message_update", trackReply);
+
+  // Calls start in submission order. One made by another tool has no result in the conversation.
+  pi.on("tool_execution_start", ({ toolName, parentToolCallId }, ctx) => {
+    const isSubagent = toolName === SUBAGENT_TOOL.name;
+    if (isSubagent && !session) lastNumber = lastTaskNumber(ctx.sessionManager);
+    if (parentToolCallId) return;
+    const place = { replyId: latestReplyId(ctx.sessionManager), position: startedCalls.length };
+    startedCalls.push({ place, isSubagent, tasks: [], isRecorded: false, hasResult: false, isFinalized: false });
+    if (ctx.mode !== "tui" || !isSubagent || hasLiveArea) return;
+    hasLiveArea = true;
+    ctx.ui.setWidget(LIVE_AREA, (tui, theme) =>
+      createLiveArea(
+        tui,
+        theme,
+        () => startedCalls.flatMap(({ tasks }) => tasks),
+        () => boardSettings,
+      ),
+    );
+  });
+  // Pi emits this for one call before it starts the next.
+  pi.on("tool_call", ({ toolName, input, parentToolCallId }) => {
+    if (toolName === SUBAGENT_TOOL.name) callsByInput.set(input, parentToolCallId ? undefined : startedCalls.at(-1));
+  });
+  // Pi ends a call that it does not run, which has no duration, before it starts the next. The results of all calls
+  // follow only once the others have run.
+  pi.on("tool_execution_end", ({ durationMs, parentToolCallId }) => {
+    if (durationMs === undefined && !parentToolCallId) settleNumbers(startedCalls.length - 1);
+  });
+  // A call that ran no task is recorded here, so that it does not look like one whose outcomes were lost. If its error
+  // flag cannot be read, the record would have to guess it.
+  pi.on("message_end", ({ message }) => {
+    if (message.role === "assistant" && (message.stopReason === "error" || message.stopReason === "aborted")) {
+      // Pi runs none of its calls.
+      for (const { args } of repliedCalls) labelsByArgs.delete(args);
+    }
+    if (message.role !== "toolResult") return;
+    const call = startedCalls.find(({ hasResult }) => !hasResult)!;
+    call.hasResult = true;
+    // Also a call that Pi had already prepared when the turn was aborted.
+    if (call.tasks.length === 0) settleNumbers(call.place.position);
+    if (!call.isSubagent || call.isRecorded || valueIn(message, "isError") === undefined) return;
+    pi.appendEntry(OUTCOMES_ENTRY, describeOutcomes(call.place, describeCall("none", [], message)));
+  });
+  // Pi has saved the results by then, and other extensions can no longer change them.
+  pi.on("turn_end", async ({ entries }, ctx) => {
+    const subagentCalls = startedCalls.filter(({ isSubagent }) => isSubagent);
+    startedCalls = [];
+    if (hasLiveArea) {
+      hasLiveArea = false;
+      ctx.ui.setWidget(LIVE_AREA, undefined);
+    }
+    if (subagentCalls.length > 0) {
+      const board = await currentBoard();
+      const results = latestResults(ctx.sessionManager);
+      // Also those already finalized, because a record that was saved since can contradict theirs.
+      subagentCalls.forEach(({ tasks }, index) => board?.finalize(tasks, results[index]));
+    }
+    const ungrouped = ungroupedTurns(ctx.sessionManager);
+    // A group on screen has lost its list of results, and would show its turn next to the new group.
+    if (ungrouped.flat().some((id) => drawnEntries.has(id))) drawnEntries = new Set();
+    const groups = ungrouped.map((data) => ({ type: "custom" as const, customType: GROUP_ENTRY, data }));
+    return groups.length > 0 ? { entries: [...entries, ...groups] } : undefined;
+  });
+
+  // A turn has no group if Pi was killed before the end of it, or if /tree went back to the middle of it.
+  function showSession({ mode, sessionManager }: ExtensionContext) {
+    if (mode !== "tui") return;
+    shownSession = sessionManager;
+    lastNumber = Math.max(lastNumber, lastTaskNumber(sessionManager));
+    for (const { args, numbers } of recordedNumbers(sessionManager)) labelsByArgs.set(args, { numbers });
+    ungroupedTurns(sessionManager).forEach((group) => pi.appendEntry(GROUP_ENTRY, group));
+  }
+  pi.on("session_start", async ({ reason }, ctx) => {
+    if (reason === "startup" && process.platform === "win32") void recoverCompilerScratch(ctx);
+    showSession(ctx);
+    // Awaited, because a Pi that runs one prompt could exit before the removal.
+    if (reason === "startup") await removeExpiredHistory(ctx);
+  });
+  pi.on("session_tree", (_event, ctx) => showSession(ctx));
+
+  async function showView(ui: ExtensionUIContext, createView: (host: ViewHost) => View): Promise<void> {
+    const open = (overlay: boolean) =>
+      ui.custom<"needs overlay" | void>(
+        (tui, theme, keybindings, done) => {
+          const regular = tui instanceof TuiMainScreen ? tui : undefined;
+          if (regular && !overlay) {
+            done("needs overlay");
+            return new Container();
+          }
+          closeView = () => done();
+          const view = createView({
+            tui,
+            theme,
+            keybindings,
+            height: () => (regular ? coverableRows(regular) : Math.max(1, tui.terminal.rows - RESERVED_ROWS)),
+            close: closeView,
+          });
+          const component: Component & { dispose(): void } = {
+            // Without this, the page keys scroll the fullscreen transcript instead.
+            capturesViewportInput: true,
+            // A dialog that takes the focus is drawn below the overlay, so the overlay makes way for it.
+            render: (width) => (regular && regular.getFocusedComponent() !== component ? [] : view.render(width)),
+            handleInput(data) {
+              view.handleInput(data);
+              tui.requestRender();
+            },
+            invalidate() {},
+            dispose() {
+              view.dispose?.();
+              closeView = undefined;
+            },
+          };
+          return component;
+        },
+        { overlay, overlayOptions: { width: "100%", anchor: "bottom-left" } },
+      );
+    // A docked view would push the transcript above the regular screen, unlike an overlay, but only the factory learns
+    // which mode Pi is in.
+    if ((await open(false)) === "needs overlay") await open(true);
+  }
+
+  function settingsIn({ hasUI, ui }: ExtensionContext, host: ViewHost, onClose: () => void): View {
+    const { tui, theme, keybindings, height } = host;
+    return openSettings({
+      agentDir: getAgentDir(),
+      height,
+      theme,
+      keybindings,
+      onSaved: applySettings,
+      onChange: () => tui.requestRender(),
+      onClose,
+      onLateRefusal: (reason) => warnUser({ hasUI, ui }, `TaskCrew: a settings change was not saved: ${reason}`),
+    });
+  }
+
+  pi.registerCommand("taskcrew", {
+    description: "Inspect crew tasks (read-only) or configure TaskCrew with /taskcrew settings.",
+    async handler(args, ctx) {
+      if (ctx.mode !== "tui") return;
+      if (args.trim() === "settings") return showView(ctx.ui, (host) => settingsIn(ctx, host, host.close));
+      const { sessionManager } = ctx;
+      const boardTasks = (await currentBoard())?.list() ?? [];
+      const abandoned = abandonedTasks(boardTasks);
+      const restored = sessionTasks().filter(
+        ({ id }) => abandoned.has(id) || !boardTasks.some((view) => view.id === id),
+      );
+      if (restored.length === 0 && boardTasks.length === abandoned.size) {
+        ctx.ui.notify("No crew tasks to show in this session.", "info");
+        return;
+      }
+      // After a resume, the inspector also has to follow the first task that starts while it is open.
+      session ??= openSession();
+      const board = await currentBoard();
+      await showView(ctx.ui, (host) => {
+        const { tui, theme, keybindings, height, close } = host;
+        /** In place of the list that they were opened from. */
+        let settings: View | undefined;
+        const inspector = createInspector({
+          now: Date.now,
+          height,
+          onClose: close,
+          theme,
+          keybindings,
+          currentRun: () =>
+            currentRun.flatMap(({ tasks }) => tasks.map(({ id }) => id)).filter((id) => !abandoned.has(id)),
+          onSettings() {
+            settings = settingsIn(ctx, host, () => (settings = undefined));
+          },
+          onChange: () => tui.requestRender(),
+        });
+        const shown = board?.list().filter(({ id }) => !abandoned.has(id)) ?? [];
+        const views = [...restored, ...shown].toSorted((a, b) => Number(a.id) - Number(b.id));
+        views.forEach((view) => inspector.update(view));
+        if (views.length > 1) inspector.openList();
+        const unsubscribe = board?.subscribe((view, removed) => {
+          inspector.update(view);
+          const saved = removed.length > 0 ? sessionTasks() : [];
+          for (const id of removed.filter((id) => !abandoned.has(id))) {
+            const task = saved.find((view) => view.id === id);
+            if (!task) inspector.remove(id);
+            // Until the outcome and the result are saved, the inspector already shows all that is known.
+            else if (task.isRestored && task.status !== "unknown") inspector.restore(task);
+          }
+          tui.requestRender();
+        });
+        const stopRefresh = refreshElapsedTimes(tui);
+        return {
+          render(width) {
+            if (board) finalizeSavedCalls(board, sessionManager);
+            return (settings ?? inspector).render(width);
+          },
+          handleInput: (data) => (settings ?? inspector).handleInput(data),
+          dispose() {
+            stopRefresh();
+            unsubscribe?.();
+          },
+        };
+      });
+    },
+  });
+
+  pi.events.on("subagents:capabilities", (query) => {
+    if (typeof query === "object" && query !== null && "respond" in query && typeof query.respond === "function") {
+      query.respond({ agentExtensions: true });
+    }
+  });
+
+  // Pi can exit as soon as the handlers return, so child processes must be gone by then.
+  pi.on("session_shutdown", async () => {
+    const closing = session;
+    session = undefined;
+    closeView?.();
+    closing?.controller.abort();
+    await Promise.allSettled(closing?.calls ?? []);
+  });
+}
