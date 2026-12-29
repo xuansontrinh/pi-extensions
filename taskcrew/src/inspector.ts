@@ -9,6 +9,7 @@ import {
   wrapTextWithAnsi,
   type Component,
 } from "@earendil-works/pi-tui";
+import { commandOutputNotice } from "./command-output.js";
 import { readTaskHistory, type ChildHistory } from "./history-reader.js";
 import {
   brand,
@@ -502,9 +503,13 @@ export function createInspector({
 
     const lead = error ? stripTerminalSequences(`Error: ${error}`) + (output ? "\n\n" : "") : "";
     const reply = lead || output ? wrapBody(lead, output, width) : [];
-    const replyLabel = REPLY_LABELS[status] ?? "LATEST AGENT MESSAGE";
+    const replyLabel = view.kind === "shell" ? "COMMAND OUTPUT" : (REPLY_LABELS[status] ?? "LATEST AGENT MESSAGE");
     const headingOf = (label: string) => [...gap, drawHeading(label, width) ?? accent(label)];
-    const replyHeading = reply.length > 0 ? headingOf(replyLabel) : [];
+    const outputNotice = view.commandOutput ? commandOutputNotice(view.commandOutput) : "";
+    const replyHeading =
+      reply.length > 0 || outputNotice
+        ? [...headingOf(replyLabel), ...wrapTextWithAnsi(outputNotice, width).filter(Boolean).map(muted)]
+        : [];
 
     // The recent calls stay above the output if there is room for both. All other rows scroll with it.
     const room = rows - header.length - footer.length;

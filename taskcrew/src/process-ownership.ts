@@ -170,6 +170,27 @@ async function markedProcesses(marker: string, signal: AbortSignal): Promise<Mar
   return found;
 }
 
+export async function verifyUnixOwnership(signal = NEVER_ABORTED): Promise<void> {
+  const check = within(signal, TOOL_TIMEOUT.timeout);
+  try {
+    check.signal.throwIfAborted();
+    const self = (await listProcesses(check.signal)).get(process.pid);
+    if (!self || !Number.isFinite(self.started) || !Number.isFinite(self.pgid)) {
+      throw new Error("ps did not report the process identity and group needed for ownership");
+    }
+    if (process.platform === "linux") {
+      await until(readdir("/proc"), check.signal);
+      await readFile("/proc/self/environ", { signal: check.signal });
+    } else {
+      const { failure } = await markedProcesses("", check.signal);
+      if (failure) throw failure;
+    }
+    check.signal.throwIfAborted();
+  } finally {
+    check.release();
+  }
+}
+
 export interface Ownership {
   /** The latest listing error, cleared by the next successful listing: processes may have gone unseen. */
   readonly failure: Error | undefined;
@@ -283,6 +304,8 @@ public static class PiLaunch {
   [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
   static extern bool CreateProcess(string application, StringBuilder commandLine, IntPtr processAttributes, IntPtr threadAttributes, bool inherit, uint flags, IntPtr environment, string directory, ref StartupInfo startup, out ProcessInformation information);
   [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern uint ResumeThread(IntPtr thread);
+  [DllImport("kernel32.dll")] static extern bool TerminateProcess(IntPtr process, uint code);
   [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetExitCodeProcess(IntPtr process, out uint code);
   [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
   static void Check(bool ok, string call) {
@@ -298,7 +321,7 @@ public static class PiLaunch {
       }
     } catch (Exception) { }
   }
-  public static int Run(string jobName, string commandLine, string record) {
+  public static int Run(string jobName, string commandLine, string record, string ready) {
     IntPtr job = CreateJobObject(IntPtr.Zero, jobName);
     Check(job != IntPtr.Zero, "CreateJobObject");
     Check(AssignProcessToJobObject(job, GetCurrentProcess()), "AssignProcessToJobObject");
@@ -310,11 +333,22 @@ public static class PiLaunch {
     startup.error = GetStdHandle(-12);
     foreach (IntPtr handle in new IntPtr[] { startup.input, startup.output, startup.error }) SetHandleInformation(handle, 1, 1);
     ProcessInformation started;
-    if (!CreateProcess(null, new StringBuilder(commandLine), IntPtr.Zero, IntPtr.Zero, true, 0, IntPtr.Zero, null, ref startup, out started)) {
+    uint flags = ready == "" ? 0u : 0x08000004u; // CREATE_NO_WINDOW | CREATE_SUSPENDED
+    if (!CreateProcess(null, new StringBuilder(commandLine), IntPtr.Zero, IntPtr.Zero, true, flags, IntPtr.Zero, null, ref startup, out started)) {
       int error = Marshal.GetLastWin32Error();
       throw new Exception((error == 2 || error == 3 ? "spawn ENOENT: " : "") + "CreateProcess failed with error " + error);
     }
-    CloseHandle(started.thread);
+    try {
+      if (ready != "") {
+        // The child's stderr cannot interleave with the launch acknowledgement.
+        Console.Error.WriteLine(ready);
+        Check(ResumeThread(started.thread) != 0xffffffff, "ResumeThread");
+      }
+    } catch (Exception) {
+      TerminateProcess(started.process, 1);
+      CloseHandle(started.process);
+      throw;
+    } finally { CloseHandle(started.thread); }
     if (record != "") NotePid(record, started.processId);
     WaitForSingleObject(started.process, 0xFFFFFFFF);
     uint code;
@@ -375,8 +409,10 @@ try {${compile(MEMBERS_CODE, marker)}
   exit 1
 }`;
 
-// Pi's events travel on the launcher's output, so a launch failure goes to stderr and nothing else is written.
-const launchScript = (marker: string, record: string) => `
+export const commandStartLine = (marker: string) => `TaskCrew command started: ${marker}`;
+
+// Pi's events travel on stdout, so launcher diagnostics go to stderr.
+const launchScript = (marker: string, record: string, managed: boolean) => `
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 try {${compile(LAUNCH_CODE, marker)}
@@ -384,11 +420,11 @@ try {${compile(LAUNCH_CODE, marker)}
   [Environment]::SetEnvironmentVariable('${COMMAND_LINE_VARIABLE}', $null)
   [Environment]::SetEnvironmentVariable('PSModulePath', [Environment]::GetEnvironmentVariable('${MODULE_PATH_VARIABLE}'))
   [Environment]::SetEnvironmentVariable('${MODULE_PATH_VARIABLE}', $null)
-  exit [PiLaunch]::Run('${jobName(marker)}', $commandLine, ${quoteLiteral(record)})
+  exit [PiLaunch]::Run('${jobName(marker)}', $commandLine, ${quoteLiteral(record)}, '${managed ? commandStartLine(marker) : ""}')
 } catch {
   $reason = $_.Exception
   if ($reason.InnerException) { $reason = $reason.InnerException }
-  [Console]::Error.WriteLine('Failed to launch pi: ' + $reason.Message)
+  [Console]::Error.WriteLine('${managed ? "Could not safely launch command: " : "Failed to launch pi: "}' + $reason.Message)
   exit ${LAUNCH_FAILED_EXIT_CODE}
 }`;
 
@@ -414,12 +450,12 @@ export interface Launch {
  * it starts the command: a process created outside the job could never be claimed afterwards. The launcher then adds the
  * command's pid to the history `record`, if there is one.
  */
-export function ownedLaunch(command: string, args: string[], marker: string, record = ""): Launch {
+export function ownedLaunch(command: string, args: string[], marker: string, record = "", managed = false): Launch {
   const env = { [RUN_MARKER_VARIABLE]: marker };
   if (process.platform !== "win32") return { command, args, env };
   return {
     command: powershellPath(),
-    args: powershell(launchScript(marker, record)),
+    args: powershell(launchScript(marker, record, managed)),
     launchFailureCode: LAUNCH_FAILED_EXIT_CODE,
     scratch: claimScratch(marker),
     env: {

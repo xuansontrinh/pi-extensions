@@ -58,7 +58,7 @@ describe("the documentation", () => {
 
     expect(errors).toEqual([]);
     expect(extensions.map(({ commands, tools }) => [[...commands.keys()], [...tools.keys()]])).toEqual([
-      [["taskcrew"], ["subagent"]],
+      [["taskcrew"], expect.arrayContaining(["subagent"])],
     ]);
   });
 });

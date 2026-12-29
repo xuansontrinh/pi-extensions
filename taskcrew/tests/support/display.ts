@@ -2,11 +2,8 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type Message } from "@earendil-works/pi-ai";
 import {
-  createAgentSessionFromServices,
   createAgentSessionRuntime,
-  createAgentSessionServices,
   InteractiveMode,
-  ModelRuntime,
   SessionManager,
   SettingsManager,
   type ExtensionAPI,
@@ -20,7 +17,10 @@ import taskcrew from "../../index.js";
 import type { RunResult } from "../../src/runner.js";
 import { completed, holdRuns, waitForStartedTasks, type Home } from "./delegation.js";
 import { KEYS, scoutHome } from "./inspection.js";
+import { createOfflineSession } from "./offline-pi.js";
 import { patient } from "./readiness.js";
+
+export { createOfflineSession } from "./offline-pi.js";
 
 export const LARGE = { columns: 100, rows: 30 };
 /** Can cut previews short, so results are read there while expanded. */
@@ -34,7 +34,7 @@ type Call = Parameters<typeof fauxToolCall>[1] & { id?: string };
 
 const TOKEN = /\x1b\[([0-9;?]*)[ -/]*([@-~])|\x1b[\]_P^][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[^[]|[\r\n]|[^\x1b\r\n]+/g;
 
-function memoryTerminal(initial: Size) {
+export function memoryTerminal(initial: Size) {
   const size = { ...initial };
   const blank = (count: number) => Array<string>(count).fill("");
   let rows = blank(size.rows);
@@ -133,31 +133,6 @@ interface PiOptions {
   tuiMode?: TuiMode;
   sessionManager?: SessionManager;
   extensions?: ExtensionFactory[];
-}
-
-interface OfflineOptions {
-  cwd: string;
-  agentDir: string;
-  sessionManager: SessionManager;
-  /** Pi loads no others. */
-  extensions: ExtensionFactory[];
-  settingsManager?: SettingsManager;
-}
-
-/** Creates a session of Pi whose only model is the scripted one, so that it needs no network. */
-export async function createOfflineSession(
-  { provider, getModel }: Pick<ReturnType<typeof fauxProvider>, "provider" | "getModel">,
-  { extensions, ...options }: OfflineOptions,
-) {
-  const modelRuntime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
-  modelRuntime.registerNativeProvider(provider);
-  const services = await createAgentSessionServices({
-    ...options,
-    modelRuntime,
-    resourceLoaderOptions: { noExtensions: true, extensionFactories: extensions },
-  });
-  const created = await createAgentSessionFromServices({ ...options, services, model: getModel() });
-  return { ...created, services, diagnostics: services.diagnostics };
 }
 
 /** Counts across openings because a resumed session still shows the marks saved before. */

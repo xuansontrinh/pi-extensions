@@ -6,13 +6,14 @@ import { setTimeout as delay } from "node:timers/promises";
 import { isRecord } from "./events.js";
 import { ownDirectory, secureDirectory, stageReplacement, verifySettings } from "./history.js";
 import { errorCode } from "./process-ownership.js";
-import { BOARD_LIMITS, BOARD_MODES, BOARD_ORDERS, type SubagentConfig } from "./types.js";
+import { BOARD_LIMITS, BOARD_MODES, BOARD_ORDERS, COMMAND_PERMISSIONS, type SubagentConfig } from "./types.js";
 
 export const DEFAULT_CONFIG: SubagentConfig = {
   maxConcurrency: 4,
   maxBatchSize: 8,
   history: { enabled: false, retentionDays: 14 },
   board: { mode: "compact", maxTasks: "auto", order: "active" },
+  commands: { permission: "off", autoBackgroundSeconds: "off" },
 };
 
 /** Only the settings to change, also within a group. */
@@ -69,11 +70,13 @@ function toConfig(filePath: string, settings: Record<string, unknown>, problem: 
     throw refusal(setting, `one of ${choices.map((choice) => JSON.stringify(choice)).join(", ")}`, value);
   }
 
-  const { maxConcurrency, maxBatchSize, history, board } = { ...DEFAULT_CONFIG, ...settings };
+  const { maxConcurrency, maxBatchSize, history, board, commands } = { ...DEFAULT_CONFIG, ...settings };
   if (!isRecord(history)) throw refusal("history", "a JSON object", history);
   if (!isRecord(board)) throw refusal("board", "a JSON object", board);
+  if (!isRecord(commands)) throw refusal("commands", "a JSON object", commands);
   const { enabled, retentionDays } = { ...DEFAULT_CONFIG.history, ...history };
   const { mode, maxTasks, order } = { ...DEFAULT_CONFIG.board, ...board };
+  const { permission, autoBackgroundSeconds } = { ...DEFAULT_CONFIG.commands, ...commands };
   if (typeof enabled !== "boolean") throw refusal("history.enabled", "true or false", enabled);
   return {
     maxConcurrency: positiveInteger("maxConcurrency", maxConcurrency),
@@ -87,6 +90,13 @@ function toConfig(filePath: string, settings: Record<string, unknown>, problem: 
       mode: oneOf("board.mode", BOARD_MODES, mode),
       maxTasks: oneOf("board.maxTasks", BOARD_LIMITS, maxTasks),
       order: oneOf("board.order", BOARD_ORDERS, order),
+    },
+    commands: {
+      permission: oneOf("commands.permission", COMMAND_PERMISSIONS, permission),
+      autoBackgroundSeconds:
+        autoBackgroundSeconds === "off"
+          ? "off"
+          : positiveInteger("commands.autoBackgroundSeconds", autoBackgroundSeconds),
     },
   };
 }

@@ -17,7 +17,15 @@ export interface BoardSettings {
   order: (typeof BOARD_ORDERS)[number];
 }
 
+export const COMMAND_PERMISSIONS = ["off", "ask", "allow"] as const;
+
+export interface CommandSettings {
+  permission: (typeof COMMAND_PERMISSIONS)[number];
+  autoBackgroundSeconds: "off" | number;
+}
+
 export interface SubagentConfig {
+  commands: CommandSettings;
   maxConcurrency: number;
   maxBatchSize: number;
   history: {

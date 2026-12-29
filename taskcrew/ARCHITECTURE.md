@@ -39,8 +39,14 @@ flowchart TD
   runner --> state["src/execution-state.ts: attempts and final reply"]
   state --> activity["src/activity.ts: what a tool call does"]
   reader --> state
-  runner --> ownership["src/process-ownership.ts: which processes belong to the run"]
-  runner --> tree["src/process-tree.ts: stop the child and its commands"]
+  index --> command["src/command.ts: managed command permission and output access"]
+  command --> commandrunner["src/command-runner.ts: non-interactive local execution"]
+  commandrunner --> output["src/command-output.ts: bounded recent output and excerpts"]
+  output --> logs["src/command-logs.ts: private temporary overflow logs"]
+  commandrunner --> processrunner["src/process-runner.ts: shared owned launch and cleanup"]
+  runner --> processrunner
+  processrunner --> ownership["src/process-ownership.ts: which processes belong to the run"]
+  processrunner --> tree["src/process-tree.ts: stop the child and its commands"]
   ownership --> lease["src/windows-scratch-lease.ts: a run's scratch directory"]
   index --> scratch["src/windows-scratch.ts: recovery when Pi starts"]
   scratch --> steps["src/windows-scratch-steps.ts: list, retire and remove"]
@@ -199,8 +205,10 @@ sequenceDiagram
   results form a group, `src/verification.ts` for what counts as certain, `src/inspector.ts` for the list and inspector.
 - Add a setting: `src/types.ts` and `src/config.ts` for its values and default, then `src/settings.ts` to show it.
 - Change how a child's events count: `src/events.ts`, then `src/execution-state.ts`.
-- Change cleanup: `src/process-ownership.ts` and `src/process-tree.ts`, with `src/runner.ts` for the shared deadline.
+- Change cleanup: `src/process-ownership.ts` and `src/process-tree.ts`, with `src/process-runner.ts` for the shared deadline.
   For what a killed Pi leaves on Windows: `src/windows-scratch.ts`.
+- Tune command output: [`COMMAND_OUTPUT_LIMITS` in `src/command-output.ts`](src/command-output.ts), with overflow,
+  paging and cleanup coverage in [`tests/background-shell.test.ts`](tests/background-shell.test.ts).
 - Tests mirror the modules in `tests/`; `tests/support/` holds the stand-in Pi process and shared setup.
 - `assets/` holds the README's recording and screenshots of the real Pi. Take them again when the views change, with a
   demo project and nothing personal in them.

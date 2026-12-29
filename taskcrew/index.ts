@@ -7,6 +7,7 @@ import {
   type MessageUpdateEvent,
 } from "@earendil-works/pi-coding-agent";
 import { Container, Spacer, Text, TuiMainScreen, type Component } from "@earendil-works/pi-tui";
+import { registerManagedCommand } from "./src/command.js";
 import { DEFAULT_CONFIG, loadConfig } from "./src/config.js";
 import { cleanupHistory } from "./src/history-cleanup.js";
 import { createInspector } from "./src/inspector.js";
@@ -139,6 +140,7 @@ export default function subagentExtension(
   const lifecycle = injected && "startBatch" in injected ? injected : createTaskLifecycle({ board: createTaskBoard() });
   const { board } = lifecycle;
   const sessionController = new AbortController();
+  const commands = registerManagedCommand(pi, sessionController.signal, lifecycle);
   let session: { tool: Promise<SubagentTool>; calls: Set<Promise<unknown>> } | undefined;
   let closeView: (() => void) | undefined;
   let boardSettings = DEFAULT_CONFIG.board;
@@ -191,6 +193,7 @@ export default function subagentExtension(
     // The session can still be reading what the file had before.
     const tool = await session?.tool.catch(() => undefined);
     tool?.configure(config);
+    commands.configure(config);
     boardSettings = config.board;
   }
 
@@ -227,7 +230,15 @@ export default function subagentExtension(
   function abandonedTasks(views: TaskView[]): Set<string> {
     const branch = new Set(shownSession?.getBranch().map(({ id }) => id));
     const isAbandoned = (entry: string | undefined) => entry !== undefined && !branch.has(entry);
-    return new Set(views.flatMap(({ id }) => (isAbandoned(lastEntries.get(id)) ? [id] : [])));
+    return new Set(
+      views.flatMap(({ id, kind }) => {
+        const hidden =
+          kind === "shell"
+            ? !shownSession || !commands.onOrigin(Number(id), shownSession)
+            : isAbandoned(lastEntries.get(id));
+        return hidden ? [id] : [];
+      }),
+    );
   }
 
   /**
@@ -601,7 +612,7 @@ export default function subagentExtension(
         views.forEach((view) => inspector.update(view));
         if (views.length > 1) inspector.openList();
         const unsubscribe = board.subscribe((view, removed) => {
-          inspector.update(view);
+          if (view.kind !== "shell" || commands.onOrigin(Number(view.id), sessionManager)) inspector.update(view);
           const saved = removed.length > 0 ? sessionTasks() : [];
           for (const id of removed.filter((id) => !abandoned.has(id))) {
             const task = saved.find((view) => view.id === id);
@@ -641,5 +652,6 @@ export default function subagentExtension(
     session = undefined;
     await Promise.all([lifecycle.shutdown(), injected !== lifecycle && injected?.shutdown()]);
     await Promise.allSettled(closing?.calls ?? []);
+    await commands.dispose();
   });
 }

@@ -29,7 +29,7 @@ export {
   type CallDetails,
 } from "./verification.js";
 
-/** While a task runs and in the inspector, only the end of a long reply is kept. */
+/** While a crew member runs and in the inspector, only the end of a long reply is kept. */
 export const MAX_VIEW_CHARS = 50_000;
 
 /** `unknown` is only for a task that is restored from the parent's session without its outcome. */
@@ -55,6 +55,7 @@ export interface TaskView {
   toolCount?: number;
   lastTool?: LastTool;
   output: string;
+  commandOutput?: import("./command-output.js").CommandOutputInfo;
   error?: string;
   /** The file in which the child saves its session, and since when, if it does. */
   history?: { file: string; startedAt: number };
@@ -65,7 +66,7 @@ export interface TaskView {
 /** What is saved of a finished task, without its progress. Sessions saved by older versions have no numbers. */
 export type TaskResult = Omit<
   TaskView,
-  "id" | "kind" | "mode" | "tools" | "toolCount" | "lastTool" | "history" | "isRestored"
+  "id" | "kind" | "mode" | "tools" | "toolCount" | "lastTool" | "history" | "isRestored" | "commandOutput"
 > & {
   number?: number;
 };

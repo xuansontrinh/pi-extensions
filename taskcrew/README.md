@@ -152,23 +152,58 @@ project file overrides them. This file has all the defaults, and each entry is o
   "maxConcurrency": 4,
   "maxBatchSize": 8,
   "history": { "enabled": false, "retentionDays": 14 },
-  "board": { "mode": "compact", "maxTasks": "auto", "order": "active" }
+  "board": { "mode": "compact", "maxTasks": "auto", "order": "active" },
+  "commands": { "permission": "off", "autoBackgroundSeconds": "off" }
 }
 ```
 
-| Setting                 | Values                        | Meaning                                                                                 |
-| ----------------------- | ----------------------------- | --------------------------------------------------------------------------------------- |
-| `maxConcurrency`        | positive integer              | Tasks running at once in a session. Others wait in first-in, first-out order.           |
-| `maxBatchSize`          | positive integer              | Tasks per call. A larger batch is rejected before any task starts.                      |
-| `history.enabled`       | `true`, `false`               | Whether new child sessions are [saved on this computer](#history-and-privacy).          |
-| `history.retentionDays` | positive integer              | [How long](#retention) a saved session is kept after its task ended.                    |
-| `board.mode`            | `"compact"`, `"full"`         | Whether the board only counts completed and cancelled tasks, or lists them too.         |
-| `board.maxTasks`        | `"auto"`, `3`, `5`, `8`, `10` | The most tasks on the board. `"auto"` allows 2 to 10, depending on the terminal height. |
-| `board.order`           | `"active"`, `"newest"`        | Whether running and failed tasks come first, or the newest ones.                        |
+| Setting                          | Values                            | Meaning                                                                                    |
+| -------------------------------- | --------------------------------- | ------------------------------------------------------------------------------------------ |
+| `maxConcurrency`                 | positive integer                  | Tasks running at once in a session. Others wait in first-in, first-out order.              |
+| `maxBatchSize`                   | positive integer                  | Tasks per call. A larger batch is rejected before any task starts.                         |
+| `history.enabled`                | `true`, `false`                   | Whether new child sessions are [saved on this computer](#history-and-privacy).             |
+| `history.retentionDays`          | positive integer                  | [How long](#retention) a saved session is kept after its task ended.                       |
+| `board.mode`                     | `"compact"`, `"full"`             | Whether the board only counts completed and cancelled tasks, or lists them too.            |
+| `board.maxTasks`                 | `"auto"`, `3`, `5`, `8`, `10`     | The most tasks on the board. `"auto"` allows 2 to 10, depending on the terminal height.    |
+| `board.order`                    | `"active"`, `"newest"`            | Whether running and failed tasks come first, or the newest ones.                           |
+| `commands.permission`            | `"off"`, `"ask"`, `"allow"`       | Authorization for [managed commands](#managed-commands).                                   |
+| `commands.autoBackgroundSeconds` | `"off"` or positive whole seconds | How long to wait from launch before moving a running foreground command to the background. |
 
 You can also edit the file yourself, or link it to one that you keep elsewhere. Run `/reload` afterwards. A change in the
 settings view keeps everything else in the file. If the file is invalid, or other users can change it, the view shows the
 error and changes nothing until you have corrected it.
+
+## Managed commands
+
+`taskcrew_command` runs one non-interactive local command from the session's working directory. It does not use a crew
+slot. The default execution timeout is 120 seconds; the optional `timeout` is in seconds. By default the caller waits
+for a final result. With `background: true`, or when a running command is moved, the caller receives its task number
+and status instead. Moving does not restart the command or change its timeout.
+
+Managed commands are **Off** by default. **Ask** confirms the final command and working directory after Pi's tool-call
+hooks. **Allow** authorizes local execution without that additional prompt. Both require a compatible local Pi terminal
+session with native Bash active. Do not enable managed commands if you rely on a remote Bash backend, a Bash-only policy
+or separate isolation. TaskCrew refuses detected Bash replacements and shell overrides; it does not change `bash`, `!`
+or `!!`. Pi's hooks on `taskcrew_command` and `taskcrew_output` apply to those calls and their actual responses, including
+an acknowledgement when a command moves. Never retry a refusal through another tool.
+
+### Command output and privacy
+
+The inspector keeps the latest **2,000 lines or 50 KiB**, whichever limit is reached first. Automatic excerpts are at
+most **5 lines or 500 characters** on success and **15 lines or 1,500 characters** on failure. `taskcrew_output` reads
+retained output by `task` number in its originating session and branch only. Omit `offset` for the latest lines or pass
+a one-based line offset to start earlier; `limit` can request up to **100 lines**, with at most **8,000 characters** per
+response.
+
+Only on overflow, TaskCrew tries to keep the beginning in private temporary storage, up to **10 MiB per command** and
+**100 MiB per session**. It evicts the oldest completed logs first, never active ones. At capacity, or if private
+storage cannot be assured, logging stops without stopping execution. The inspector and results distinguish a truncated
+view from missing earlier output and gaps. Logs are removed at session shutdown; a later overflow checks for abandoned
+logs whose owners are gone. TaskCrew does not keep a separate permanent command history. Pi can still save the tool call
+and its response in the conversation.
+
+TaskCrew does not scan or redact secrets. Local output, temporary logs and custom completion messages can contain the
+original output outside Pi's tool-result filters.
 
 ## History and privacy
 

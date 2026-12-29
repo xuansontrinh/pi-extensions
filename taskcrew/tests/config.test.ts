@@ -30,6 +30,7 @@ describe("loadConfig", () => {
         maxBatchSize: 8,
         history: { enabled: false, retentionDays: 14 },
         board: { mode: "compact", maxTasks: "auto", order: "active" },
+        commands: { permission: "off", autoBackgroundSeconds: "off" },
       });
       expect(await readFile(former, "utf8")).toBe(content);
     },

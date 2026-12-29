@@ -12,6 +12,7 @@ type ManagedView = TaskView & Required<Pick<TaskView, "kind" | "mode">>;
 export interface TaskExecution {
   signal: AbortSignal;
   onStart(): void;
+  onExecutionEnd(): void;
   onProgress(progress: Progress): void;
   onHistory(history: NonNullable<TaskView["history"]>): void;
 }
@@ -21,11 +22,15 @@ interface Work {
   identity?: Pick<TaskView, "agent" | "task" | "title" | "model" | "thinkingLevel">;
   run: ((execution: TaskExecution) => Promise<RunResult>) | RunResult;
   deadline?: number;
+  timeoutMs?: number;
+  moveAfterMs?: number;
+  commandOutput?: TaskView["commandOutput"];
 }
 
 interface Caller {
   signal?: AbortSignal;
   background?: boolean;
+  acknowledgeOnStart?: boolean;
   withholdReplies?: boolean;
   onUpdate?(views: TaskView[]): void;
 }
@@ -39,6 +44,17 @@ interface ActiveTask {
   final: Promise<RunResult>;
   move(): boolean;
   cancel(reason?: unknown): void;
+}
+
+function atDeadline(deadline: number, run: () => void): () => void {
+  let timer: NodeJS.Timeout | undefined;
+  const check = () => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) run();
+    else timer = setTimeout(check, Math.min(remaining, 2 ** 31 - 1));
+  };
+  check();
+  return () => clearTimeout(timer);
 }
 
 export function createTaskLifecycle({
@@ -55,7 +71,11 @@ export function createTaskLifecycle({
   });
   let closing = false;
 
-  function startBatch(work: Work[], { signal: caller, background = false, withholdReplies, onUpdate }: Caller) {
+  function startBatch(
+    work: Work[],
+    { signal: caller, background = false, acknowledgeOnStart, withholdReplies, onUpdate }: Caller,
+  ) {
+    const pendingReceipt = background && acknowledgeOnStart;
     if (closing) throw new Error("This TaskCrew session has shut down.");
     let respond!: (result: Acknowledgement) => void;
     const receipt = new Promise<Acknowledgement>((resolve) => (respond = resolve));
@@ -71,7 +91,7 @@ export function createTaskLifecycle({
         closing ||
         caller?.aborted ||
         background ||
-        !tasks.some(({ view }) => view.status === "running") ||
+        !tasks.some(({ movable }) => movable) ||
         tasks.some(({ cancelling }) => cancelling)
       ) {
         return false;
@@ -87,7 +107,7 @@ export function createTaskLifecycle({
     const report = () => {
       if (ready) onUpdate?.(tasks.map(({ view }) => view));
     };
-    const tasks = work.map(({ kind, identity, run, deadline }) => {
+    const tasks = work.map(({ kind, identity, run, deadline, timeoutMs, moveAfterMs, commandOutput }) => {
       const number = board.nextNumber();
       let view: ManagedView = {
         id: String(number),
@@ -97,6 +117,7 @@ export function createTaskLifecycle({
         agent: "",
         task: "",
         ...identity,
+        ...(commandOutput && { commandOutput }),
         usage: emptyUsage,
         output: "",
         tools: [],
@@ -105,7 +126,9 @@ export function createTaskLifecycle({
       const final = new Promise<RunResult>((resolve) => (finish = resolve));
       const controller = new AbortController();
       const { signal } = controller;
-      let deadlineTimer: NodeJS.Timeout | undefined;
+      let executionEnded = false;
+      let clearDeadline: (() => void) | undefined;
+      let clearAutoMove: (() => void) | undefined;
       let cleanupTimer: NodeJS.Timeout | undefined;
       const publish = () =>
         board.set(withholdReplies && FINAL_STATUSES.includes(view.status) ? withholdReply(view) : view);
@@ -116,11 +139,13 @@ export function createTaskLifecycle({
       };
       const settle = (result: RunResult) => {
         if (!active.delete(number)) return;
-        clearTimeout(deadlineTimer);
+        clearDeadline?.();
+        clearAutoMove?.();
         clearTimeout(cleanupTimer);
         if (result.status !== "completed" && result.partialOutput === undefined && view.output) {
           result = { ...result, partialOutput: view.output };
         }
+        if (commandOutput) result = { ...result, commandOutput };
         const { status, usage, error, output = result.partialOutput ?? "" } = result;
         results.set(number, result);
         finish(result);
@@ -131,13 +156,14 @@ export function createTaskLifecycle({
           tools: view.tools.flatMap((tool, index) =>
             tool.state === "running" ? [] : [{ number: index + 1, ...tool }],
           ),
-          output: output.slice(-MAX_VIEW_CHARS),
+          output: commandOutput ? output : output.slice(-MAX_VIEW_CHARS),
           ...(error && { error }),
         });
       };
       const cancel = (reason?: unknown) => {
         if (signal.aborted || !active.has(number)) return;
-        clearTimeout(deadlineTimer);
+        clearDeadline?.();
+        clearAutoMove?.();
         controller.abort(reason);
         cleanupTimer = setTimeout(() => {
           settle({
@@ -154,10 +180,14 @@ export function createTaskLifecycle({
         get view() {
           return view;
         },
+        get movable() {
+          return view.status === "running" && !executionEnded;
+        },
         get cancelling() {
           return signal.aborted && active.has(number);
         },
         moveToBackground() {
+          clearAutoMove?.();
           view = { ...view, mode: "background" };
         },
         publish,
@@ -167,14 +197,7 @@ export function createTaskLifecycle({
             settle(run);
             return;
           }
-          if (!signal.aborted && deadline !== undefined) {
-            const expire = () => {
-              const remaining = deadline - Date.now();
-              if (remaining <= 0) cancel();
-              else deadlineTimer = setTimeout(expire, Math.min(remaining, 2 ** 31 - 1));
-            };
-            expire();
-          }
+          if (!signal.aborted && deadline !== undefined) clearDeadline = atDeadline(deadline, cancel);
           publish();
           void Promise.resolve()
             .then(() => {
@@ -182,10 +205,30 @@ export function createTaskLifecycle({
               return run({
                 signal,
                 onStart() {
-                  if (view.status === "queued" && !signal.aborted) update({ status: "running", startedAt: Date.now() });
+                  if (view.status !== "queued" || signal.aborted) return;
+                  const startedAt = Date.now();
+                  update({ status: "running", startedAt });
+                  if (signal.aborted) return;
+                  if (timeoutMs !== undefined) {
+                    clearDeadline = atDeadline(startedAt + timeoutMs, () =>
+                      cancel(new DOMException("Command execution timed out.", "TimeoutError")),
+                    );
+                  }
+                  if (pendingReceipt) {
+                    detachCaller();
+                    acknowledge();
+                  } else if (!background && moveAfterMs !== undefined) {
+                    clearAutoMove = atDeadline(startedAt + moveAfterMs, move);
+                  }
+                },
+                onExecutionEnd() {
+                  executionEnded = true;
+                  clearDeadline?.();
+                  clearAutoMove?.();
                 },
                 onProgress(progress) {
-                  if (active.has(number)) update({ ...progress, output: progress.output.slice(-MAX_VIEW_CHARS) });
+                  if (active.has(number))
+                    update(commandOutput ? progress : { ...progress, output: progress.output.slice(-MAX_VIEW_CHARS) });
                 },
                 onHistory(history) {
                   if (active.has(number)) update({ history });
@@ -208,17 +251,26 @@ export function createTaskLifecycle({
     });
     const cancelAll = () => tasks.forEach(({ cancel }) => cancel(caller?.reason));
     if (caller?.aborted) cancelAll();
-    else if (!background && caller) listener = addAbortListener(caller, cancelAll);
+    else if ((!background || pendingReceipt) && caller) listener = addAbortListener(caller, cancelAll);
     for (const task of tasks) task.begin();
     ready = true;
     report();
-    if (background) acknowledge();
+    if (background && !pendingReceipt) acknowledge();
     const final = Promise.all(tasks.map(({ final }) => final)).finally(detachCaller);
     return { numbers: tasks.map(({ number }) => number), response: Promise.race([receipt, final]), final };
   }
 
-  function start({ signal, background, ...work }: Work & Pick<Caller, "signal" | "background">) {
-    const { numbers, response } = startBatch([work], { ...(signal && { signal }), background: background ?? false });
+  function start({
+    signal,
+    background,
+    acknowledgeOnStart,
+    ...work
+  }: Work & Pick<Caller, "signal" | "background" | "acknowledgeOnStart">) {
+    const { numbers, response } = startBatch([work], {
+      ...(signal && { signal }),
+      background: background ?? false,
+      acknowledgeOnStart: acknowledgeOnStart ?? false,
+    });
     return { number: numbers[0]!, response: response.then((value) => (Array.isArray(value) ? value[0]! : value)) };
   }
 

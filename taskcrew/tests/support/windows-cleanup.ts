@@ -3,6 +3,7 @@ import { delimiter, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { vi } from "vitest";
 import { assistantEnd, jsonl } from "./pi-events.js";
+import { shellQuote } from "./shell-quote.js";
 import type { Step } from "./stand-in-pi.js";
 import { makeTempDir, writeFileIn } from "./temp-dir.js";
 
@@ -12,8 +13,6 @@ export const exitsDuringCleanup: Step[] = [
   { sleep: 300 },
   { exit: 0 },
 ];
-
-const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
 /**
  * Puts a slow stand-in for the process-tree tool (`ps` on Unix, `taskkill` on Windows) first on PATH. Windows spawns

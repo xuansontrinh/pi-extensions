@@ -76,6 +76,20 @@ foreach ($rule in $access.GetAccessRules($true, $true, [Security.Principal.Secur
   if (([int]$rule.FileSystemRights -band (-bnot $reading)) -ne 0) { throw 'another user can change it' }
 }`;
 
+export async function verifyPrivateWindowsDirectory(directory: string, signal?: AbortSignal): Promise<void> {
+  await runPowershell(
+    `${TRUSTED_IDENTITIES}
+$access = [IO.DirectoryInfo]::new($env:${PATH_VARIABLE}).GetAccessControl()
+if ($trusted -notcontains $access.GetOwner([Security.Principal.SecurityIdentifier])) { throw 'another user owns it' }
+foreach ($rule in $access.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+  if ($rule.AccessControlType -eq 'Allow' -and $trusted -notcontains $rule.IdentityReference) { throw 'shared directory' }
+}`,
+    directory,
+    "Could not verify private temporary storage.",
+    { signal },
+  );
+}
+
 const CREATE_REPLACEMENT = `
 $ErrorActionPreference = 'Stop'
 $original = [IO.FileInfo]::new($env:${PATH_VARIABLE}).GetAccessControl('Access')

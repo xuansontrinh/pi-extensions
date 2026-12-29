@@ -4,7 +4,7 @@ import { chmod, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { loadConfig } from "../src/config.js";
+import { DEFAULT_CONFIG, loadConfig } from "../src/config.js";
 import {
   becomeOtherUser,
   closeSettings,
@@ -30,6 +30,7 @@ const settingsWithDefaults = {
   ...settings,
   maxBatchSize: 8,
   board: { mode: "compact", maxTasks: "auto", order: "active" },
+  commands: DEFAULT_CONFIG.commands,
 };
 
 afterEach(() => vi.restoreAllMocks());

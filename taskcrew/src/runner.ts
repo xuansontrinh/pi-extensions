@@ -1,8 +1,6 @@
-import { spawn, type ChildProcessByStdio } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { basename } from "node:path";
-import type { Readable, Writable } from "node:stream";
+import type { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { createEventParser } from "./events.js";
@@ -10,17 +8,9 @@ import { createExecutionState } from "./execution-state.js";
 import { isRemoteExtensionSource, resolveAgentExtensions } from "./extensions.js";
 import type { HistorySession, HistoryStore } from "./history.js";
 import { INSTRUCTION_FAILURE_EXIT_CODE, INSTRUCTION_FRAME, INSTRUCTIONS_READY } from "./instruction-pipe.js";
-import {
-  BUDGET_MS,
-  isRunning,
-  ownedLaunch,
-  releaseLaunch,
-  trackOwnership,
-  until,
-  type Launch,
-  type Ownership,
-} from "./process-ownership.js";
-import { terminateProcessTree, type CausedStatuses } from "./process-tree.js";
+import { until } from "./process-ownership.js";
+import { remainingMs, runOwnedProcess, withProcessCleanup, type ProcessResources } from "./process-runner.js";
+import type { CausedStatuses } from "./process-tree.js";
 import type { ResolvedTask } from "./resolve.js";
 import { createScheduler, type Scheduler } from "./scheduler.js";
 import type { AgentDefinition, Progress, Usage } from "./types.js";
@@ -55,15 +45,13 @@ export interface RunResult {
   /** Text of the reply in progress, or else of the last assistant message, of a run that did not complete. */
   partialOutput?: string;
   error?: string;
+  exitCode?: number;
+  durationMs?: number;
+  commandOutput?: import("./command-output.js").CommandOutputInfo;
   usage: Usage;
 }
 
 const STDERR_LIMIT = 4000;
-/** How long a cancelled run waits for output, once the child has exited and cleanup has finished, before closing channels a descendant still holds. */
-const CHANNEL_GRACE_MS = 500;
-/** How long a run waits for its own job helper to exit and the scratch files to go. */
-const RELEASE_MS = 3000;
-const HELD_CHANNEL = "a command still held pi's output open after cleanup";
 
 /** Re-enters the running pi when the parent is a pi binary, otherwise relies on `pi` being on PATH. */
 function currentPi(): PiInvocation {
@@ -104,23 +92,9 @@ function piArguments(
   ];
 }
 
-interface Outcome {
-  code: number | null;
-  signal: NodeJS.Signals | null;
-  launchError?: Error;
-  /** Set when cancellation could not stop the child's descendant commands. */
-  terminationFailure?: Error | undefined;
-}
-
-interface Resources {
-  cancelledAt?: number;
+interface Resources extends ProcessResources {
   resolvingExtensions?: boolean;
-  launch?: Launch;
-  owned?: Ownership;
 }
-
-/** What is left of the cancellation deadline, all of it for a run that is not cancelled. */
-const remainingMs = ({ cancelledAt = Date.now() }: Resources) => Math.max(0, cancelledAt + BUDGET_MS - Date.now());
 
 function withCleanupFailure(result: RunResult, warning: string): RunResult {
   const partialOutput = result.output ?? result.partialOutput;
@@ -175,29 +149,7 @@ export async function runAgent(options: RunOptions): Promise<RunResult> {
 }
 
 async function runWithCleanup(options: RunOptions, resources: Resources = {}): Promise<RunResult> {
-  const { signal } = options;
-  const markCancelled = () => (resources.cancelledAt ??= Date.now());
-  if (signal?.aborted) markCancelled();
-  else signal?.addEventListener("abort", markCancelled, { once: true });
-  let result: RunResult;
-  let releaseFailure: Error | undefined;
-  try {
-    result = await execute(options, resources);
-  } finally {
-    try {
-      if (resources.launch) {
-        await releaseLaunch(resources.launch, resources.owned, Math.min(RELEASE_MS, remainingMs(resources)));
-      }
-    } catch (error) {
-      releaseFailure = error as Error;
-    } finally {
-      signal?.removeEventListener("abort", markCancelled);
-    }
-  }
-  if (releaseFailure) {
-    result = withCleanupFailure(result, `Failed to clean up after the Windows launcher: ${releaseFailure.message}`);
-  }
-  return result;
+  return withProcessCleanup(options.signal, resources, () => execute(options, resources), withCleanupFailure);
 }
 
 async function execute(options: RunOptions, resources: Resources): Promise<RunResult> {
@@ -241,7 +193,8 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
   let dialogFailure: string | undefined;
   let stderr = "";
   let loadFailure: string | undefined;
-  let launchFailureCode: number | undefined;
+  let parser: ReturnType<typeof createEventParser> | undefined;
+  let input: Writable | null;
   const reportProgress = (isOver = false) => {
     const reportedThinkingLevel = state.reportedThinkingLevel();
     const lastTool = state.lastTool();
@@ -255,188 +208,100 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
     });
   };
 
-  const outcome = await new Promise<Outcome>((resolve) => {
-    const marker = randomUUID();
-    let child: ChildProcessByStdio<Writable | null, Readable, Readable>;
-    try {
-      const launch = (resources.launch = ownedLaunch(
-        pi.command,
-        [...pi.args, ...piArguments(options, privateInstructions, extensionPaths, session)],
-        marker,
-        session?.record,
-      ));
-      launchFailureCode = launch.launchFailureCode;
-      const spawnOptions = {
-        cwd,
-        env: { ...process.env, ...launch.env },
-        shell: false,
-        detached: process.platform !== "win32",
-      };
-      child = privateInstructions
-        ? spawn(launch.command, launch.args, { ...spawnOptions, stdio: ["pipe", "pipe", "pipe"] })
-        : spawn(launch.command, launch.args, { ...spawnOptions, stdio: ["ignore", "pipe", "pipe"] });
-    } catch (launchError) {
-      resolve({ code: null, signal: null, launchError: launchError as Error });
-      return;
-    }
-    // On Windows this is the pid of the launcher.
-    if (child.pid !== undefined && process.platform !== "win32") session?.usedBy(child.pid);
-    const input = child.stdin;
-    const parser = createEventParser(
-      input
-        ? (record) => {
-            if (stopping) return;
-            if (
-              record.type === "extension_ui_request" &&
-              ["confirm", "select", "input", "editor"].includes(record.method)
-            ) {
-              dialogFailure = `Agent "${agent.name}" requested an interactive ${record.method} dialog. Use extensions that can run unattended.`;
-              if (!finished) cancel();
-              return;
-            }
-            if (input.destroyed || input.writableEnded) return;
-            if (
-              record.type === "entry_appended" &&
-              record.entry?.customType === INSTRUCTIONS_READY &&
-              record.entry.data === marker &&
-              !instructionsReady
-            ) {
-              instructionsReady = true;
-              input.write(`${JSON.stringify({ type: "prompt", id: marker, message: `Task: ${options.task}` })}\n`);
-            } else if (!instructionsReady && record.type === "extension_error") {
-              inputFailure =
-                typeof record.extensionPath === "string" && record.extensionPath !== instructionReceiver
-                  ? `Extension "${record.extensionPath}" failed during startup`
-                  : "The instruction receiver failed before confirming delivery";
-              if (typeof record.error === "string") inputFailure += `: ${record.error}`;
-              input.end();
-            } else if (record.type === "response" && record.id === marker) {
-              if (record.success === false) {
-                if (instructionsReady && record.command === "prompt" && typeof record.error === "string") {
-                  inputFailure = record.error;
+  const outcome = await runOwnedProcess(
+    {
+      command: pi.command,
+      args: [...pi.args, ...piArguments(options, privateInstructions, extensionPaths, session)],
+      cwd,
+      signal,
+      record: session?.record,
+      pipeInput: privateInstructions,
+      causedByCleanup,
+      onCancel() {
+        // EOF can make an acknowledged child exit before cleanup can find its descendants.
+        if (!instructionsReady) input?.destroy();
+      },
+      onFinish() {
+        if (parser) state.apply(parser.end(), Date.now());
+      },
+      setup(child, marker, { cancel, isStopping }) {
+        // On Windows this is the pid of the launcher.
+        if (child.pid !== undefined && process.platform !== "win32") session?.usedBy(child.pid);
+        const stdin = (input = child.stdin);
+        const childParser = (parser = createEventParser(
+          stdin
+            ? (record) => {
+                if (isStopping()) return;
+                if (
+                  record.type === "extension_ui_request" &&
+                  ["confirm", "select", "input", "editor"].includes(record.method)
+                ) {
+                  dialogFailure = `Agent "${agent.name}" requested an interactive ${record.method} dialog. Use extensions that can run unattended.`;
+                  cancel();
+                  return;
                 }
-                input.end();
-              } else if (
-                instructionsReady &&
-                record.command === "prompt" &&
-                record.success === true &&
-                record.data?.disposition === "handled"
-              ) {
-                // A handled prompt does not start a run, so there may be no agent_settled to shut Pi down.
-                promptHandled = true;
-                input.end();
+                if (stdin.destroyed || stdin.writableEnded) return;
+                if (
+                  record.type === "entry_appended" &&
+                  record.entry?.customType === INSTRUCTIONS_READY &&
+                  record.entry.data === marker &&
+                  !instructionsReady
+                ) {
+                  instructionsReady = true;
+                  stdin.write(`${JSON.stringify({ type: "prompt", id: marker, message: `Task: ${options.task}` })}\n`);
+                } else if (!instructionsReady && record.type === "extension_error") {
+                  inputFailure =
+                    typeof record.extensionPath === "string" && record.extensionPath !== instructionReceiver
+                      ? `Extension "${record.extensionPath}" failed during startup`
+                      : "The instruction receiver failed before confirming delivery";
+                  if (typeof record.error === "string") inputFailure += `: ${record.error}`;
+                  stdin.end();
+                } else if (record.type === "response" && record.id === marker) {
+                  if (record.success === false) {
+                    if (instructionsReady && record.command === "prompt" && typeof record.error === "string") {
+                      inputFailure = record.error;
+                    }
+                    stdin.end();
+                  } else if (
+                    instructionsReady &&
+                    record.command === "prompt" &&
+                    record.success === true &&
+                    record.data?.disposition === "handled"
+                  ) {
+                    // A handled prompt does not start a run, so there may be no agent_settled to shut Pi down.
+                    promptHandled = true;
+                    stdin.end();
+                  }
+                }
               }
+            : undefined,
+        ));
+        stdin?.on("error", (error: Error) => {
+          inputFailure ??= `The instruction pipe failed: ${error.message}`;
+          cancel();
+        });
+        child.stdout.on("data", (chunk: Buffer) => {
+          state.apply(childParser.write(chunk), Date.now());
+          reportProgress();
+        });
+        child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+          const buffered = stderr + chunk;
+          if (extensionPaths.length && !loadFailure) {
+            const start = buffered.indexOf('Failed to load extension "');
+            if (start !== -1) {
+              const line = buffered.slice(start, start + STDERR_LIMIT);
+              const end = line.indexOf("\n");
+              if (end !== -1) loadFailure = line.slice(0, end).trimEnd();
+              else if (line.length === STDERR_LIMIT) loadFailure = line.trimEnd();
             }
           }
-        : undefined,
-    );
-    input?.on("error", (error: Error) => {
-      inputFailure ??= `The instruction pipe failed: ${error.message}`;
-      if (!finished) cancel();
-    });
-    const owned = (resources.owned = trackOwnership(child, marker, resources.launch?.scratch?.directory));
-    let termination: Promise<Error | undefined> = Promise.resolve(undefined);
-    let releaseTimer: NodeJS.Timeout | undefined;
-    let channelsHeld = false;
-    let closed = false;
-    let spawned = false;
-    let finished = false;
-    let stopping = false;
-    let signalFailure: Error | undefined;
-    const finish = (outcome: Outcome) => {
-      if (finished) return;
-      finished = true;
-      signal?.removeEventListener("abort", cancel);
-      input?.destroy();
-      state.apply(parser.end(), Date.now());
-      owned.stop();
-      resolve(outcome);
-    };
-    const releaseChannelsAfterCleanup = () => {
-      if (isRunning(child)) return;
-      void termination.then(() => {
-        if (closed) return;
-        // The grace period is part of the cancellation deadline, not an addition to it.
-        releaseTimer ??= setTimeout(
-          () => {
-            channelsHeld = true;
-            child.stdout.destroy();
-            child.stderr.destroy();
-          },
-          Math.min(CHANNEL_GRACE_MS, remainingMs(resources)),
-        );
-      });
-    };
-    const cancel = () => {
-      if (stopping) return;
-      stopping = true;
-      resources.cancelledAt ??= Date.now();
-      // EOF can make an acknowledged child exit before cleanup can find its descendants.
-      if (!instructionsReady) input?.destroy();
-      termination = terminateProcessTree(child, marker, owned, causedByCleanup).then(
-        () => undefined,
-        (error: Error) => error,
-      );
-      // A child that outlives cleanup may never close, so the failure cannot wait for it.
-      void termination.then((cleanupFailure) => {
-        if (!cleanupFailure || !isRunning(child)) return;
-        child.stdout.destroy();
-        child.stderr.destroy();
-        child.unref();
-        finish({ code: null, signal: null, terminationFailure: cleanupFailure });
-      });
-      releaseChannelsAfterCleanup();
-    };
-
-    child.stdout.on("data", (chunk: Buffer) => {
-      state.apply(parser.write(chunk), Date.now());
-      reportProgress();
-    });
-    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
-      const buffered = stderr + chunk;
-      if (extensionPaths.length && !loadFailure) {
-        const start = buffered.indexOf('Failed to load extension "');
-        if (start !== -1) {
-          const line = buffered.slice(start, start + STDERR_LIMIT);
-          const end = line.indexOf("\n");
-          if (end !== -1) loadFailure = line.slice(0, end).trimEnd();
-          else if (line.length === STDERR_LIMIT) loadFailure = line.trimEnd();
-        }
-      }
-      stderr = buffered.slice(-STDERR_LIMIT);
-    });
-    child.on("spawn", () => {
-      spawned = true;
-    });
-    child.on("error", (error) => {
-      if (spawned) {
-        signalFailure ??= error;
-        return;
-      }
-      finish({ code: null, signal: null, launchError: error });
-    });
-    child.on("exit", () => {
-      input?.destroy();
-      if (stopping) releaseChannelsAfterCleanup();
-    });
-    // The child can close before termination of its descendants finishes, so both must complete. The job stays
-    // queryable until then.
-    child.on("close", (code, exitSignal) => {
-      closed = true;
-      clearTimeout(releaseTimer);
-      void termination.then((cleanupFailure) => {
-        finish({
-          code,
-          signal: exitSignal,
-          terminationFailure: cleanupFailure ?? signalFailure ?? (channelsHeld ? new Error(HELD_CHANNEL) : undefined),
+          stderr = buffered.slice(-STDERR_LIMIT);
         });
-      });
-    });
-
-    signal?.addEventListener("abort", cancel, { once: true });
-    if (signal?.aborted) cancel();
-    else input?.write(`${JSON.stringify({ type: INSTRUCTION_FRAME, id: marker, instructions: agent.instructions })}\n`);
-  });
+        stdin?.write(`${JSON.stringify({ type: INSTRUCTION_FRAME, id: marker, instructions: agent.instructions })}\n`);
+      },
+    },
+    resources,
+  );
   reportProgress(true);
   // A child that outlived cleanup has no exit status.
   const exitStatus = outcome.signal ?? outcome.code;
@@ -470,7 +335,7 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
       : { status: "cancelled", usage: state.usage(), ...partialOutput };
   }
   if (outcome.launchError) return failed(`Failed to launch pi: ${outcome.launchError.message}`);
-  if (outcome.code !== null && outcome.code === launchFailureCode) {
+  if (outcome.code !== null && outcome.code === resources.launch?.launchFailureCode) {
     return { status: "failed", error: stderr.trim() || "Failed to launch pi", usage: state.usage() };
   }
   if (dialogFailure) return failed(dialogFailure);
