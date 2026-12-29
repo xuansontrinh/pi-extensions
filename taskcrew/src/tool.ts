@@ -13,6 +13,7 @@ import { resolveTask, type ResolvedTask } from "./resolve.js";
 import {
   describeCall,
   failureHeading,
+  MAX_VIEW_CHARS,
   printable,
   renderProgress,
   TOO_LONG,
@@ -23,18 +24,16 @@ import {
 import { runAgent, type RunResult } from "./runner.js";
 import type { Scheduler } from "./scheduler.js";
 import {
+  emptyUsage,
   THINKING_LEVELS,
   type AgentDefinition,
   type SubagentConfig,
   type SubagentTask,
   type ThinkingLevel,
   type ToolActivity,
-  type Usage,
 } from "./types.js";
 import { FINAL_STATUSES, finalizedCall, type CallResult } from "./verification.js";
 
-/** While a task runs and in the inspector, only the end of a long reply is kept. */
-export const MAX_VIEW_CHARS = 50_000;
 /** A long session keeps only its most recent tasks. */
 const MAX_BOARD_TASKS = 100;
 export const REPLY_WITHHELD = "The conversation does not tell reliably what this task replied.";
@@ -109,8 +108,17 @@ export function createTaskBoard() {
   const views = new Map<string, TaskView>();
   const listeners = new Set<BoardListener>();
   const notify: BoardListener = (view, removed) => listeners.forEach((listener) => listener(view, removed));
+  let lastNumber = 0;
 
   return {
+    get lastNumber() {
+      return lastNumber;
+    },
+    resumeNumbering(lastSaved: number): void {
+      lastNumber = Math.max(lastNumber, lastSaved);
+    },
+    nextNumber: () => ++lastNumber,
+    get: (id: string) => views.get(id),
     list: (): TaskView[] => [...views.values()],
 
     set(view: TaskView): void {
@@ -282,8 +290,6 @@ async function prepare(
   return prepared;
 }
 
-export const emptyUsage: Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 };
-
 function newView(id: string, item: Prepared): TaskView {
   const { agent, title, task, model, thinkingLevel } = { ...item.request, ...("resolved" in item && item.resolved) };
   const optional = { ...(title && { title }), ...(model && { model }), ...(thinkingLevel && { thinkingLevel }) };
@@ -411,8 +417,7 @@ export interface SubagentToolOptions {
   config: SubagentConfig;
   scheduler: Scheduler;
   signal?: AbortSignal;
-  /** The number of the last task that the session already has. */
-  lastTaskNumber?: number;
+  board?: ReturnType<typeof createTaskBoard>;
 }
 
 export function createSubagentTool({
@@ -420,11 +425,10 @@ export function createSubagentTool({
   config,
   scheduler,
   signal: sessionSignal,
-  lastTaskNumber = 0,
+  board = createTaskBoard(),
 }: SubagentToolOptions) {
   /** Settles once the previous call has queued its tasks or given up, because discovery and approval finish in any order. */
   let admission: Promise<void> = Promise.resolve();
-  const board = createTaskBoard();
 
   return {
     ...SUBAGENT_TOOL,
@@ -452,7 +456,11 @@ export function createSubagentTool({
       admission = new Promise<void>((resolve) => (admitted = resolve));
       const views: TaskView[] = [];
       const showOnBoard = (view: TaskView) =>
-        board.set(isByOtherTool && FINAL_STATUSES.includes(view.status) ? withholdReply(view) : view);
+        board.set({
+          ...(isByOtherTool && FINAL_STATUSES.includes(view.status) ? withholdReply(view) : view),
+          kind: "agent",
+          mode: "foreground",
+        });
       const reportProgress = () =>
         onUpdate?.({
           content: [{ type: "text", text: renderProgress(views, { now: Date.now() }).join("\n") }],
@@ -466,7 +474,7 @@ export function createSubagentTool({
           await turn;
           return tasks;
         }, signal);
-        views.push(...prepared.map((item) => newView(String(++lastTaskNumber), item)));
+        views.push(...prepared.map((item) => newView(String(board.nextNumber()), item)));
         views.forEach(showOnBoard);
         reportProgress();
         // A temporary parent can have a session file that it never writes to, but it has no session directory.

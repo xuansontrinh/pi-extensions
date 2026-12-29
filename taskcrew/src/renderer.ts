@@ -29,12 +29,17 @@ export {
   type CallDetails,
 } from "./verification.js";
 
+/** While a task runs and in the inspector, only the end of a long reply is kept. */
+export const MAX_VIEW_CHARS = 50_000;
+
 /** `unknown` is only for a task that is restored from the parent's session without its outcome. */
 export type TaskStatus = "queued" | "running" | "completed" | "failed" | "cancelled" | "unknown";
 
 export interface TaskView {
   /** The number of the task in its session. */
   id: string;
+  kind?: "agent" | "shell";
+  mode?: "foreground" | "background";
   agent: string;
   title?: string;
   task: string;
@@ -58,7 +63,10 @@ export interface TaskView {
 }
 
 /** What is saved of a finished task, without its progress. Sessions saved by older versions have no numbers. */
-export type TaskResult = Omit<TaskView, "id" | "tools" | "toolCount" | "lastTool" | "history" | "isRestored"> & {
+export type TaskResult = Omit<
+  TaskView,
+  "id" | "kind" | "mode" | "tools" | "toolCount" | "lastTool" | "history" | "isRestored"
+> & {
   number?: number;
 };
 

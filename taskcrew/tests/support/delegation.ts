@@ -1,6 +1,6 @@
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
-import { createEventBus } from "@earendil-works/pi-coding-agent";
+import { createEventBus, SessionManager } from "@earendil-works/pi-coding-agent";
 import { expect, onTestFinished, vi } from "vitest";
 import extension from "../../index.js";
 import { DEFAULT_CONFIG } from "../../src/config.js";
@@ -176,7 +176,8 @@ export async function loadExtension() {
       if (!registered) throw new Error("The extension did not register a tool named subagent.");
       return registered;
     },
-    startSession: (ctx?: ToolContext) => emit("session_start", "startup", ctx),
+    startSession: (ctx?: ToolContext) =>
+      emit("session_start", "startup", { sessionManager: SessionManager.inMemory(ctx?.cwd), ...ctx }),
     shutdown: (reason: "quit" | "reload" | "new" | "resume" | "fork", ctx?: ToolContext) =>
       emit("session_shutdown", reason, ctx),
   };

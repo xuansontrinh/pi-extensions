@@ -1,7 +1,8 @@
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { isRecord } from "./events.js";
-import type { TaskView } from "./renderer.js";
-import { emptyUsage, MAX_VIEW_CHARS, REPLY_WITHHELD, SUBAGENT_TOOL } from "./tool.js";
+import { MAX_VIEW_CHARS, type TaskView } from "./renderer.js";
+import { REPLY_WITHHELD, SUBAGENT_TOOL } from "./tool.js";
+import { emptyUsage } from "./types.js";
 import {
   digestOf,
   finalizedCall,
@@ -221,7 +222,14 @@ export function savedTasks(session: Session): TaskView[] {
     .flatMap(savedResults)
     .flatMap((result) => finalizedCall(result).tasks);
   return startedTasks(branch).map(({ number, ...started }): TaskView => {
-    const view = { ...started, id: String(number), tools: [], isRestored: true as const };
+    const view = {
+      ...started,
+      id: String(number),
+      kind: "agent" as const,
+      mode: "foreground" as const,
+      tools: [],
+      isRestored: true as const,
+    };
     const outcome = [...replied, ...recorded].find((task) => task.number === number);
     if (!outcome) return { ...view, status: "unknown", usage: emptyUsage, output: NOT_RECORDED };
     // Only a cancelled task can have ended without a reply and an error.

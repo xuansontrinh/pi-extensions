@@ -61,6 +61,8 @@ export interface Usage {
   turns: number;
 }
 
+export const emptyUsage: Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 };
+
 export interface ToolActivity {
   name: string;
   /** `unfinished` is a call in a saved history that has no result. */

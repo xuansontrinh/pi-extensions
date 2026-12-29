@@ -1,13 +1,19 @@
-import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import { SessionManager, type ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
+import taskcrew from "../index.js";
+import { NUMBERS_ENTRY } from "../src/transcript.js";
 import { inspectTasks } from "./support/activity.js";
+import { answerRuns, completed } from "./support/delegation.js";
 import {
   blockTask,
+  createOfflineSession,
   gate,
   LARGE,
   openPi,
   openSavedPi,
   overlappingCalls,
+  PARENT_REPLY,
   scout,
   sequence,
   sharingId,
@@ -174,6 +180,52 @@ describe("the number of a task", { timeout: 20_000 }, () => {
     const numbered = ["scout", "#1", "scout", "#2"];
     expect(labelsIn((await (await resume()).panes()).conversation)).toEqual([...numbered, ...numbered]);
   });
+
+  it.each(["direct", "nested"])(
+    "continues on an SDK resume without binding extensions when the first call is %s",
+    async (kind) => {
+      const home = await scoutHome();
+      const sessionManager = SessionManager.inMemory(home.cwd);
+      answerRuns(() => completed("The finding"));
+      const delegate: ExtensionFactory = (pi) => {
+        pi.registerTool({
+          name: "delegate",
+          label: "Delegate",
+          description: "Delegates a batch to TaskCrew.",
+          parameters: { type: "object", properties: {} },
+          async execute(_id, _params, _signal, _onUpdate, ctx) {
+            return (await ctx.executeTool("subagent", { tasks: [billing] })).result;
+          },
+        });
+      };
+      const calls = [
+        fauxToolCall("subagent", { tasks: [auth] }),
+        kind === "direct" ? fauxToolCall("subagent", { tasks: [billing] }) : fauxToolCall("delegate", {}),
+      ];
+      for (const call of calls) {
+        const model = fauxProvider();
+        model.setResponses([
+          fauxAssistantMessage([call], { stopReason: "toolUse" }),
+          fauxAssistantMessage(PARENT_REPLY),
+        ]);
+        const { session } = await createOfflineSession(model, {
+          ...home,
+          sessionManager,
+          extensions: [taskcrew, delegate],
+        });
+        try {
+          await session.prompt("Delegate the work.");
+        } finally {
+          session.dispose();
+        }
+      }
+
+      const saved = sessionManager
+        .getEntries()
+        .flatMap((entry) => (entry.type === "custom" && entry.customType === NUMBERS_ENTRY ? [entry.data] : []));
+      expect(saved).toMatchObject([{ numbers: [1] }, { numbers: [2] }]);
+    },
+  );
 
   it("is not used again after going back to before the task, not even in a resumed session", async () => {
     const { pi, sessionManager, resume } = await openSavedPi();
