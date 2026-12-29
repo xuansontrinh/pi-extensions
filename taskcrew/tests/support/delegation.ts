@@ -4,9 +4,10 @@ import { createEventBus, SessionManager } from "@earendil-works/pi-coding-agent"
 import { expect, onTestFinished, vi } from "vitest";
 import extension from "../../index.js";
 import { DEFAULT_CONFIG } from "../../src/config.js";
+import { createTaskLifecycle } from "../../src/lifecycle.js";
 import { createScheduler } from "../../src/scheduler.js";
 import { runAgent, type RunOptions, type RunResult } from "../../src/runner.js";
-import { createSubagentTool } from "../../src/tool.js";
+import { createSubagentTool, createTaskBoard } from "../../src/tool.js";
 import type { SubagentConfig, Usage } from "../../src/types.js";
 import { patient } from "./readiness.js";
 import { makeTempDir, writeFileIn } from "./temp-dir.js";
@@ -61,7 +62,7 @@ export function answerRuns(answer: (options: RunOptions) => RunResult): void {
     .mockImplementation(async (options) => answer(options));
 }
 
-export function holdRuns(): HeldRun[] {
+export function holdRuns(onAbort: (options: RunOptions) => RunResult = () => cancelled): HeldRun[] {
   const runs: HeldRun[] = [];
   vi.mocked(runAgent)
     .mockReset()
@@ -77,8 +78,8 @@ export function holdRuns(): HeldRun[] {
             },
           };
           runs.push(run);
-          if (options.signal?.aborted) run.finish(cancelled);
-          options.signal?.addEventListener("abort", () => run.finish(cancelled), { once: true });
+          if (options.signal?.aborted) run.finish(onAbort(options));
+          options.signal?.addEventListener("abort", () => run.finish(onAbort(options)), { once: true });
         }),
     );
   return runs;
@@ -151,7 +152,7 @@ export function sessionTool({ agentDir }: Home, settings: Partial<SubagentConfig
   }) as unknown as RegisteredTool;
 }
 
-export async function loadExtension() {
+export async function loadExtension(options?: Parameters<typeof extension>[1]) {
   const handlers = new Map<string, ((event: unknown, ctx: unknown) => unknown)[]>();
   const tools: RegisteredTool[] = [];
   const api: Record<string, unknown> = {
@@ -164,7 +165,7 @@ export async function loadExtension() {
     get: (target, key) =>
       typeof key === "string" && key !== "then" && !(key in target) ? vi.fn() : Reflect.get(target, key),
   });
-  await extension(pi as never);
+  await extension(pi as never, options);
 
   const emit = async (type: string, reason: string, ctx: unknown = {}) => {
     for (const handler of handlers.get(type) ?? []) await handler({ type, reason }, ctx);
@@ -181,4 +182,12 @@ export async function loadExtension() {
     shutdown: (reason: "quit" | "reload" | "new" | "resume" | "fork", ctx?: ToolContext) =>
       emit("session_shutdown", reason, ctx),
   };
+}
+
+export async function managedCrewSession(home: Home, ctx = toolContext(home.cwd)) {
+  const lifecycle = createTaskLifecycle({ board: createTaskBoard() });
+  const extension = await loadExtension({ lifecycle });
+  onTestFinished(() => extension.shutdown("quit", ctx));
+  await extension.startSession(ctx);
+  return { tool: extension.tool, lifecycle, ctx };
 }

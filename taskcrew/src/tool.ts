@@ -8,6 +8,7 @@ import {
 import { discoverAgents, resolveAgent, UnknownAgentError, type Discovery, type ProjectTrust } from "./agents.js";
 import { describeExtensionSource } from "./extensions.js";
 import { createHistoryStore, type HistoryStore } from "./history.js";
+import { createTaskLifecycle, type TaskExecution, type TaskLifecycle } from "./lifecycle.js";
 import { until } from "./process-ownership.js";
 import { resolveTask, type ResolvedTask } from "./resolve.js";
 import {
@@ -30,13 +31,11 @@ import {
   type SubagentConfig,
   type SubagentTask,
   type ThinkingLevel,
-  type ToolActivity,
 } from "./types.js";
-import { FINAL_STATUSES, finalizedCall, type CallResult } from "./verification.js";
+import { finalizedCall, REPLY_WITHHELD, type CallResult } from "./verification.js";
 
 /** A long session keeps only its most recent tasks. */
 const MAX_BOARD_TASKS = 100;
-export const REPLY_WITHHELD = "The conversation does not tell reliably what this task replied.";
 
 const taskProperties = {
   agent: { type: "string", description: "Name of the agent to delegate to." },
@@ -59,11 +58,19 @@ export const SUBAGENT_TOOL = {
   description:
     "Delegate work to agents that each run in a separate Pi process with a fresh conversation. " +
     "Give either agent and task for one task, or tasks for a parallel batch. Preferably give each task a title. " +
-    "A batch returns a JSON array in input order, one object per task with agent and status, and output or error.",
+    "A foreground batch returns a JSON array in input order, one object per task with agent and status, and output or error. " +
+    "A background acknowledgement lists task numbers and statuses, not final replies.",
+  promptGuidelines: [
+    "For prerequisite work, use subagent in the foreground and wait for the final replies before continuing; a background acknowledgement is not completion.",
+  ],
   parameters: {
     type: "object",
     properties: {
       ...taskProperties,
+      background: {
+        type: "boolean",
+        description: "Run the single task or the entire batch in the background. Defaults to false.",
+      },
       tasks: {
         type: "array",
         description: "Tasks to run in parallel. Do not combine with agent and task.",
@@ -96,12 +103,6 @@ export type ToolUpdate = (update: ToolProgress) => void;
 
 /** `removed` lists the tasks that the board does not keep, which can include the updated one. */
 type BoardListener = (view: TaskView, removed: string[]) => void;
-
-/** For an ended task of a call by another tool: that tool can have changed the reply, and no session tells what it was. */
-export const withholdReply = ({ error: _error, ...task }: TaskView): TaskView => ({
-  ...task,
-  output: task.status === "cancelled" ? "" : REPLY_WITHHELD,
-});
 
 /** The latest state of each task of a parent session, keyed by task identity. */
 export function createTaskBoard() {
@@ -161,6 +162,7 @@ export function createTaskBoard() {
 
 interface Request {
   mode: "single" | "parallel";
+  background: boolean;
   tasks: SubagentTask[];
 }
 
@@ -199,10 +201,11 @@ function parseRequest(params: unknown, maxBatchSize: number): Request {
   if (typeof params !== "object" || params === null || Array.isArray(params)) {
     throw new Error("Give either agent and task, or tasks.");
   }
-  const { tasks, ...single } = params as Record<string, unknown>;
+  const { tasks, background = false, ...single } = params as Record<string, unknown>;
+  if (typeof background !== "boolean") throw new Error("background must be a boolean.");
   if (tasks === undefined) {
     if (Object.keys(single).length === 0) throw new Error("Nothing to run: give either agent and task, or tasks.");
-    return { mode: "single", tasks: [parseTask(single, "The task")] };
+    return { mode: "single", background, tasks: [parseTask(single, "The task")] };
   }
   if (Object.keys(single).length > 0) throw new Error("Give either agent and task, or tasks, not both.");
   if (!Array.isArray(tasks) || tasks.length === 0) throw new Error("tasks must be a non-empty array.");
@@ -211,7 +214,7 @@ function parseRequest(params: unknown, maxBatchSize: number): Request {
       `A batch may hold at most ${maxBatchSize} tasks, got ${tasks.length}. Split it into smaller calls.`,
     );
   }
-  return { mode: "parallel", tasks: tasks.map((task, index) => parseTask(task, `tasks[${index}]`)) };
+  return { mode: "parallel", background, tasks: tasks.map((task, index) => parseTask(task, `tasks[${index}]`)) };
 }
 
 function projectTrustOf(agentDir: string, ctx: ToolContext): ProjectTrust {
@@ -290,36 +293,22 @@ async function prepare(
   return prepared;
 }
 
-function newView(id: string, item: Prepared): TaskView {
-  const { agent, title, task, model, thinkingLevel } = { ...item.request, ...("resolved" in item && item.resolved) };
-  const optional = { ...(title && { title }), ...(model && { model }), ...(thinkingLevel && { thinkingLevel }) };
-  const view = { id, agent, task, ...optional, usage: emptyUsage, tools: [], output: "" };
-  if ("unknownAgent" in item) return { ...view, status: "failed", error: item.unknownAgent };
-  return { ...view, status: "queued" };
-}
-
 interface Run {
   agentDir: string;
   cwd: string;
   projectTrusted: boolean;
   scheduler: Scheduler;
-  signal: AbortSignal;
   history: HistoryStore | undefined;
-  track(change: Partial<TaskView>): void;
 }
 
-/** Returns the complete output, of which the tracked view keeps only the end. */
-async function runPrepared(
-  item: Prepared,
-  { agentDir, cwd, projectTrusted, scheduler, signal, history, track }: Run,
-): Promise<string> {
-  if ("unknownAgent" in item) return "";
-  const { agent, resolved, request } = item;
-  let tools: ToolActivity[] = [];
-  const start = () => {
-    const markRunning = () => track({ status: "running", startedAt: Date.now() });
-    const hasExtensions = !!agent.extensions?.length;
-    if (!hasExtensions) markRunning();
+function runPrepared(
+  { agent, resolved, request }: Extract<Prepared, { agent: AgentDefinition }>,
+  { agentDir, cwd, projectTrusted, scheduler, history }: Run,
+  { signal, onStart, onProgress, onHistory }: TaskExecution,
+): Promise<RunResult> {
+  return scheduler.schedule(() => {
+    // Remote extensions can wait for Pi's shared cache even after taking a crew slot.
+    if (!agent.extensions?.length) onStart();
     return runAgent({
       agent,
       agentDir,
@@ -332,39 +321,17 @@ async function runPrepared(
         history: {
           async startSession() {
             const session = await history.startSession(signal);
-            // After a cancellation, no child starts that could save anything.
-            if (session && !signal.aborted) track({ history: { file: session.file, startedAt: Date.now() } });
+            if (session && !signal.aborted) onHistory({ file: session.file, startedAt: Date.now() });
             return session;
           },
         },
       }),
-      ...(hasExtensions && { onStart: markRunning }),
+      onStart,
       onProgress(progress) {
-        tools = progress.tools;
-        const { toolCount = tools.length } = progress;
-        track({ ...progress, toolCount, output: progress.output.slice(-MAX_VIEW_CHARS) });
+        onProgress({ ...progress, toolCount: progress.toolCount ?? progress.tools.length });
       },
     });
-  };
-  let result: RunResult;
-  try {
-    result = await scheduler.schedule(start, signal);
-  } catch (error) {
-    result = signal.aborted
-      ? { status: "cancelled", usage: emptyUsage }
-      : { status: "failed", error: (error as Error).message, usage: emptyUsage };
-  }
-  const { status, usage, error, output = result.partialOutput ?? "" } = result;
-  track({
-    status,
-    endedAt: Date.now(),
-    usage,
-    // A run can end before its tools do.
-    tools: tools.flatMap((tool, index) => (tool.state === "running" ? [] : [{ number: index + 1, ...tool }])),
-    output: output.slice(-MAX_VIEW_CHARS),
-    ...(error && { error }),
-  });
-  return output;
+  }, signal);
 }
 
 function errorText({ status, error }: TaskResult): string {
@@ -418,6 +385,7 @@ export interface SubagentToolOptions {
   scheduler: Scheduler;
   signal?: AbortSignal;
   board?: ReturnType<typeof createTaskBoard>;
+  lifecycle?: TaskLifecycle;
 }
 
 export function createSubagentTool({
@@ -425,14 +393,15 @@ export function createSubagentTool({
   config,
   scheduler,
   signal: sessionSignal,
-  board = createTaskBoard(),
+  board,
+  lifecycle = createTaskLifecycle({ board: board ?? createTaskBoard() }),
 }: SubagentToolOptions) {
   /** Settles once the previous call has queued its tasks or given up, because discovery and approval finish in any order. */
   let admission: Promise<void> = Promise.resolve();
 
   return {
     ...SUBAGENT_TOOL,
-    board,
+    board: lifecycle.board,
 
     /** For the calls from now on. The limit on concurrency applies to tasks that already wait, too. */
     configure(next: SubagentConfig): void {
@@ -448,25 +417,15 @@ export function createSubagentTool({
       onUpdate: ToolUpdate | undefined,
       ctx: ToolContext,
       isByOtherTool = false,
-    ): Promise<ToolResult> {
+      onBackground?: (final: Promise<ToolResult>) => void,
+    ): Promise<ToolResult<CallDetails | { background: true }>> {
       const request = parseRequest(params, config.maxBatchSize);
       const signal = AbortSignal.any([callSignal, sessionSignal].filter((s) => s !== undefined));
       const turn = admission;
       let admitted!: () => void;
       admission = new Promise<void>((resolve) => (admitted = resolve));
-      const views: TaskView[] = [];
-      const showOnBoard = (view: TaskView) =>
-        board.set({
-          ...(isByOtherTool && FINAL_STATUSES.includes(view.status) ? withholdReply(view) : view),
-          kind: "agent",
-          mode: "foreground",
-        });
-      const reportProgress = () =>
-        onUpdate?.({
-          content: [{ type: "text", text: renderProgress(views, { now: Date.now() }).join("\n") }],
-          details: { mode: request.mode, tasks: [...views] },
-        });
-      let running: Promise<string>[];
+      let views: TaskView[] = [];
+      let running: ReturnType<TaskLifecycle["startBatch"]>;
       try {
         const prepared = await untilAborted(async () => {
           const discovery = await discoverAgents({ agentDir, cwd: ctx.cwd });
@@ -474,9 +433,7 @@ export function createSubagentTool({
           await turn;
           return tasks;
         }, signal);
-        views.push(...prepared.map((item) => newView(String(board.nextNumber()), item)));
-        views.forEach(showOnBoard);
-        reportProgress();
+        signal.throwIfAborted();
         // A temporary parent can have a session file that it never writes to, but it has no session directory.
         const history =
           config.history.enabled && ctx.sessionManager.getSessionDir() !== ""
@@ -486,31 +443,67 @@ export function createSubagentTool({
                 onWarning: (message) => warnUser(ctx, message),
               })
             : undefined;
-        running = prepared.map((item, index) =>
-          runPrepared(item, {
-            agentDir,
-            cwd: ctx.cwd,
-            projectTrusted: ctx.isProjectTrusted(),
-            scheduler,
-            signal,
-            history,
-            track(change) {
-              views[index] = { ...views[index]!, ...change };
-              showOnBoard(views[index]!);
-              reportProgress();
-            },
+        const run = { agentDir, cwd: ctx.cwd, projectTrusted: ctx.isProjectTrusted(), scheduler, history };
+        running = lifecycle.startBatch(
+          prepared.map((item) => {
+            const { agent, title, task, model, thinkingLevel } = {
+              ...item.request,
+              ...("resolved" in item && item.resolved),
+            };
+            const identity = {
+              agent,
+              task,
+              ...(title && { title }),
+              ...(model && { model }),
+              ...(thinkingLevel && { thinkingLevel }),
+            };
+            return {
+              kind: "agent",
+              identity,
+              run:
+                "unknownAgent" in item
+                  ? { status: "failed", error: item.unknownAgent, usage: emptyUsage }
+                  : (execution) => runPrepared(item, run, execution),
+            };
           }),
+          {
+            signal,
+            background: request.background,
+            withholdReplies: isByOtherTool,
+            onUpdate(tasks) {
+              views = tasks;
+              onUpdate?.({
+                content: [{ type: "text", text: renderProgress(tasks, { now: Date.now() }).join("\n") }],
+                details: { mode: request.mode, tasks },
+              });
+            },
+          },
         );
       } finally {
         // A call that leaves early still holds its place, so later calls cannot overtake the one it waited behind.
         void turn.then(admitted);
       }
-      const outputs = await Promise.all(running);
-      const tasks = views.map((view, index) => {
-        const { id, tools: _tools, toolCount: _toolCount, lastTool: _lastTool, history: _history, ...task } = view;
-        return { ...task, number: Number(id), output: outputs[index]! };
-      });
-      return request.mode === "single" ? singleResult(tasks[0]!) : batchResult(tasks);
+      const finalResult = (results: RunResult[]) => {
+        const tasks = views.map((view, index) => {
+          const {
+            id,
+            kind: _kind,
+            mode: _mode,
+            tools: _tools,
+            toolCount: _toolCount,
+            lastTool: _lastTool,
+            history: _history,
+            ...task
+          } = view;
+          const { output, partialOutput } = results[index]!;
+          return { ...task, number: Number(id), output: output ?? partialOutput ?? "" };
+        });
+        return request.mode === "single" ? singleResult(tasks[0]!) : batchResult(tasks);
+      };
+      const response = await running.response;
+      if (Array.isArray(response)) return finalResult(response);
+      onBackground?.(running.final.then(finalResult));
+      return { content: [{ type: "text", text: JSON.stringify(response) }], details: { background: true } };
     },
   };
 }

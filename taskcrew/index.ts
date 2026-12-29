@@ -10,7 +10,7 @@ import { Container, Spacer, Text, TuiMainScreen, type Component } from "@earendi
 import { DEFAULT_CONFIG, loadConfig } from "./src/config.js";
 import { cleanupHistory } from "./src/history-cleanup.js";
 import { createInspector } from "./src/inspector.js";
-import { createTaskLifecycle } from "./src/lifecycle.js";
+import { createTaskLifecycle, type TaskLifecycle } from "./src/lifecycle.js";
 import {
   createLiveArea,
   describeCall,
@@ -31,7 +31,6 @@ import {
   createTaskBoard,
   SUBAGENT_TOOL,
   warnUser,
-  withholdReply,
   type ToolContext,
   type ToolProgress,
   type ToolUpdate,
@@ -57,7 +56,7 @@ import {
   type CallPlace,
 } from "./src/transcript.js";
 import type { SubagentConfig } from "./src/types.js";
-import { listIn, valueIn } from "./src/verification.js";
+import { listIn, valueIn, withholdReply } from "./src/verification.js";
 import { reclaimCompilerScratch } from "./src/windows-scratch.js";
 
 type SubagentTool = ReturnType<typeof createSubagentTool>;
@@ -78,9 +77,10 @@ interface StartedCall {
   place: CallPlace;
   isSubagent: boolean;
   tasks: TaskView[];
-  /** Whether its tasks have ended, so that their outcomes were recorded. */
+  /** Whether execution, rather than the transcript fallback, accounts for this call. */
   isRecorded: boolean;
   hasResult: boolean;
+  isBackground?: boolean;
   /** Whether the inspector has the result that Pi saved. */
   isFinalized: boolean;
 }
@@ -134,12 +134,10 @@ async function removeExpiredHistory(ctx: ExtensionContext): Promise<void> {
 
 export default function subagentExtension(
   pi: ExtensionAPI,
-  {
-    lifecycle: injected,
-  }: { lifecycle?: { board?: ReturnType<typeof createTaskBoard>; shutdown(): Promise<void> } } = {},
+  { lifecycle: injected }: { lifecycle?: TaskLifecycle | Pick<TaskLifecycle, "shutdown"> } = {},
 ): void {
-  const board = injected?.board ?? createTaskBoard();
-  const lifecycle = injected ?? createTaskLifecycle({ board });
+  const lifecycle = injected && "startBatch" in injected ? injected : createTaskLifecycle({ board: createTaskBoard() });
+  const { board } = lifecycle;
   const sessionController = new AbortController();
   let session: { tool: Promise<SubagentTool>; calls: Set<Promise<unknown>> } | undefined;
   let closeView: (() => void) | undefined;
@@ -180,7 +178,7 @@ export default function subagentExtension(
         config,
         scheduler: createScheduler({ maxConcurrency: config.maxConcurrency }),
         signal: sessionController.signal,
-        board,
+        lifecycle,
       });
     });
     tool.catch(() => {
@@ -254,7 +252,7 @@ export default function subagentExtension(
       const call = subagentCalls[index]!;
       if (call.isFinalized) continue;
       call.isFinalized = true;
-      board.finalize(call.tasks, result);
+      if (!call.isBackground) board.finalize(call.tasks, result);
     }
   }
 
@@ -276,26 +274,37 @@ export default function subagentExtension(
       const nested: Pick<StartedCall, "tasks"> = { tasks: [] };
       if (!started) nestedCalls.add(nested);
       let taskIds: string[] = [];
+      let origin: string | null = null;
+      const isOnOriginBranch = () => origin === null || ctx.sessionManager.getBranch().some(({ id }) => id === origin);
       const savedIds = new Set<string>();
       // Other extensions can change what they get in place, so they get copies.
       const reportProgress: ToolUpdate = (update) => {
         const { tasks } = update.details;
         const isFirst = taskIds.length === 0;
-        taskIds = tasks.map(({ id }) => id);
-        const numbers = taskIds.map(Number);
-        if (isFirst && isAnnounced) {
-          pi.appendEntry<CallNumbers>(NUMBERS_ENTRY, { place: started?.place, numbers });
+        const isBackground = tasks[0]?.mode === "background";
+        if (isFirst) {
+          taskIds = tasks.map(({ id }) => id);
+          const numbers = taskIds.map(Number);
+          if (isAnnounced) {
+            pi.appendEntry<CallNumbers>(NUMBERS_ENTRY, { place: started?.place, numbers });
+            origin = ctx.sessionManager.getLeafId();
+          }
+          if (started) settleNumbers(started.place.position, numbers);
         }
-        if (started) {
-          if (started.tasks.length === 0) settleNumbers(started.place.position, numbers);
-          started.tasks = tasks;
-          currentRun = startedCalls;
-        } else nested.tasks = tasks;
-        for (const task of tasks) {
-          if (!isAnnounced || !task.history || savedIds.has(task.id)) continue;
-          savedIds.add(task.id);
-          pi.appendEntry(HISTORY_ENTRY, describeStart(task));
+        if (isFirst || !isBackground) {
+          if (started) {
+            started.tasks = tasks;
+            currentRun = startedCalls;
+          } else nested.tasks = tasks;
         }
+        if (isAnnounced && (!isBackground || isOnOriginBranch())) {
+          for (const task of tasks) {
+            if (!task.history || savedIds.has(task.id)) continue;
+            savedIds.add(task.id);
+            pi.appendEntry(HISTORY_ENTRY, describeStart(task));
+          }
+        }
+        if (isBackground) return;
         // The parent's conversation gets no more of the activity than its row shows.
         const reported = tasks.map(({ history: _history, lastTool: _lastTool, ...task }) => ({
           ...task,
@@ -307,9 +316,25 @@ export default function subagentExtension(
         );
       };
       const call = tool
-        .then((ready) => ready.execute(toolCallId, params, signal, reportProgress, ctx, isAnnounced && !started))
+        .then((ready) =>
+          ready.execute(toolCallId, params, signal, reportProgress, ctx, isAnnounced && !started, (final) => {
+            if (started) started.isBackground = true;
+            if (origin) for (const id of taskIds) lastEntries.set(id, origin);
+            // A detached result never supplies evidence for the acknowledgement saved at the call's place.
+            const recording = final
+              .then(({ details }) => {
+                if (savedIds.size > 0 && isOnOriginBranch()) {
+                  pi.appendEntry(OUTCOMES_ENTRY, describeOutcomes(undefined, outcomesOf(details)));
+                }
+              })
+              .catch(() => warnUser(ctx, "TaskCrew: could not record background crew outcomes."))
+              .finally(() => calls.delete(recording));
+            calls.add(recording);
+          }),
+        )
         .then((result) => {
           if (started) started.isRecorded = true;
+          if ("background" in result.details) return result;
           // The conversation has no result of a call by another tool, but its tasks can have a saved history.
           if (started || savedIds.size > 0) {
             pi.appendEntry(OUTCOMES_ENTRY, describeOutcomes(started?.place, outcomesOf(result.details)));
@@ -457,7 +482,9 @@ export default function subagentExtension(
     if (subagentCalls.length > 0) {
       const results = latestResults(ctx.sessionManager);
       // Also those already finalized, because a record that was saved since can contradict theirs.
-      subagentCalls.forEach(({ tasks }, index) => board.finalize(tasks, results[index]));
+      subagentCalls.forEach(({ tasks, isBackground }, index) => {
+        if (!isBackground) board.finalize(tasks, results[index]);
+      });
     }
     const ungrouped = ungroupedTurns(ctx.sessionManager);
     // A group on screen has lost its list of results, and would show its turn next to the new group.
@@ -612,6 +639,7 @@ export default function subagentExtension(
     closeView?.();
     const closing = session;
     session = undefined;
-    await Promise.all([lifecycle.shutdown(), Promise.allSettled(closing?.calls ?? [])]);
+    await Promise.all([lifecycle.shutdown(), injected !== lifecycle && injected?.shutdown()]);
+    await Promise.allSettled(closing?.calls ?? []);
   });
 }

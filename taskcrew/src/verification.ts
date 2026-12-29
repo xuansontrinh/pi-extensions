@@ -32,6 +32,14 @@ type Returned = Pick<CallResult, "content" | "isError">;
 type Outcomes = Pick<CallDetails, "mode" | "tasks">;
 
 export const FINAL_STATUSES: TaskStatus[] = ["completed", "failed", "cancelled"];
+export const REPLY_WITHHELD = "The conversation does not tell reliably what this task replied.";
+
+/** A calling tool can change the reply without saving the original in Pi's transcript. */
+export const withholdReply = ({ error: _error, ...task }: TaskView): TaskView => ({
+  ...task,
+  output: task.status === "cancelled" ? "" : REPLY_WITHHELD,
+});
+
 const USAGE_FIELDS: (keyof Usage)[] = ["input", "output", "cacheRead", "cacheWrite", "cost", "turns"];
 
 /** How the content of a call starts if its only task did not complete. */

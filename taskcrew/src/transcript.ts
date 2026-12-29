@@ -1,7 +1,7 @@
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { isRecord } from "./events.js";
 import { MAX_VIEW_CHARS, type TaskView } from "./renderer.js";
-import { REPLY_WITHHELD, SUBAGENT_TOOL } from "./tool.js";
+import { SUBAGENT_TOOL } from "./tool.js";
 import { emptyUsage } from "./types.js";
 import {
   digestOf,
@@ -11,6 +11,7 @@ import {
   outcomesOf,
   readCall,
   readStartedTask,
+  REPLY_WITHHELD,
   valueIn,
   verifyCall,
   type CallDetails,
