@@ -1,7 +1,11 @@
-import type { Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
+import { getMarkdownTheme, type MessageRenderer, type Theme, type ThemeColor } from "@earendil-works/pi-coding-agent";
 import {
+  Box,
+  Markdown,
   replaceControlCharacters,
+  Spacer,
   stripTerminalSequences,
+  Text,
   truncateToWidth,
   TuiMainScreen,
   visibleWidth,
@@ -113,6 +117,35 @@ const STATUS_WIDTH = 12;
 /** Models write most of what is shown, and a control sequence in it could redraw the parent's terminal. */
 export const printable = (line: string) =>
   replaceControlCharacters(stripTerminalSequences(line).replaceAll("\t", "   "));
+
+export function completionText(text: string): string {
+  // Pi's display helper recognizes the sequences it emits, not every CSI or 8-bit terminal sequence.
+  const sequences =
+    /(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|(?:\x1b[\]PX^_]|[\x90\x98\x9d-\x9f])[\s\S]*?(?:\x07|\x1b\\|\x9c)/g;
+  return text
+    .replace(sequences, "")
+    .replaceAll("\r\n", "\n")
+    .replaceAll("\t", " ")
+    .split("\n")
+    .map(printable)
+    .join("\n");
+}
+
+export const renderCompletion: MessageRenderer = ({ customType, content }, { outputPad }, theme) => {
+  const text =
+    typeof content === "string"
+      ? content
+      : content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n");
+  const box = new Box(outputPad, 1, (line) => theme.bg("customMessageBg", line));
+  box.addChild(new Text(theme.fg("customMessageLabel", theme.bold(`[${customType}]`)), 0, 0));
+  box.addChild(new Spacer(1));
+  box.addChild(
+    new Markdown(text.split("\n").map(printable).join("\n"), 0, 0, getMarkdownTheme(), {
+      color: (line) => theme.fg("customMessageText", line),
+    }),
+  );
+  return box;
+};
 
 const oneLine = (text: string, max: number) => {
   const flat = text.replace(/\s+/g, " ").trim();

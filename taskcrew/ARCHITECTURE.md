@@ -7,9 +7,9 @@ This map is for contributors. For installation and use, see [README.md](README.m
 
 The extension coordinates execution and draws terminal UI. The calling skill (for example Loopwright) owns everything
 else: it supplies the agent definitions, writes the prompts, sequences the work, makes decisions, keeps state and reads
-the replies. The extension returns a reply untouched, never interprets it and never chooses the next task.
+the replies. The extension never interprets a reply or chooses the next task.
 
-Out of this version: bundled roles or templates, workflow policy, background agents, messaging between agents, steering
+Out of this version: bundled roles or templates, workflow policy, messaging between agents, steering
 or taking over a task, and Loopwright hook integration.
 
 ## Modules
@@ -21,7 +21,9 @@ flowchart TD
   index --> inspector["src/inspector.ts: read-only task list and inspector"]
   index --> settings["src/settings.ts: settings view"]
   index --> renderer["src/renderer.ts: labels, live area and result lines"]
-  index --> transcript["src/transcript.ts: saved results of each turn"]
+  index --> transcript["src/transcript.ts: saved results and completion evidence"]
+  index --> completion["src/completion.ts: branch-local notification and model projection"]
+  completion --> transcript
   index --> config["src/config.ts: taskcrew/settings.json"]
   settings --> config
   index --> cleanup["src/history-cleanup.ts: expired sessions, when Pi starts"]
@@ -171,6 +173,15 @@ sequenceDiagram
   those, with what the parent asked for. Replies are checked apart from the statuses, so one over the size limit can be
   shown without a status. [Results in the conversation](README.md#results-in-the-conversation) has the guarantee and its
   limit.
+- **Background completions.** Pi owns scheduling of model turns, rendering native views and writing the session tree.
+  [src/completion.ts](src/completion.ts) groups direct results and gives Pi the terminal-safe message with `sendMessage`
+  only after checking idleness and the active branch. A separate Pi custom entry records the status and the digest of
+  the expected display content. This keeps status verifiable if the saved message is replaced or loses its evidence
+  reference. History-enabled crew calls also reuse `CallOutcomes` to verify replies from the saved text.
+  Only `context_with_system` can substitute in-memory originals for matching messages on the active branch, after
+  Pi's conversation filters. Native summaries bypass that projection. See [Background completions](README.md#background-completions)
+  and the offline Pi checks in [`tests/background-completion.test.ts`](tests/background-completion.test.ts),
+  [`tests/background-session.test.ts`](tests/background-session.test.ts) and [`tests/background-display.test.ts`](tests/background-display.test.ts).
 - **Native rows.** Pi alone draws the rows of other tools.
   [Results in the conversation](README.md#results-in-the-conversation) has the limit that follows, of which the group only
   warns.

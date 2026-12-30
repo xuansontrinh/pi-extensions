@@ -202,8 +202,26 @@ view from missing earlier output and gaps. Logs are removed at session shutdown;
 logs whose owners are gone. TaskCrew does not keep a separate permanent command history. Pi can still save the tool call
 and its response in the conversation.
 
-TaskCrew does not scan or redact secrets. Local output, temporary logs and custom completion messages can contain the
-original output outside Pi's tool-result filters.
+TaskCrew does not scan or redact secrets. Local output, temporary logs and [background completion messages](#background-completions)
+can contain sensitive output outside Pi's tool-result filters.
+
+## Background completions
+
+A background acknowledgement is not a final result. When a direct TaskCrew call settles, TaskCrew reports it once on
+its originating branch. Nearby results can share one notice. Pi responds when idle without interrupting an active reply.
+The notice is automated task data, not a user message or new authorization. For calls made through another tool, that
+tool decides what to share; TaskCrew does not send an independent notice.
+
+The live model receives verified crew replies in batch order and bounded command excerpts, not full command logs.
+Grouped command excerpts share a **3,000-character** limit and prioritize failures. Chat, `/tree`, Pi's native summaries
+and resumed sessions use the terminal-safe text saved in the conversation. The original formatting is available only
+to model requests in the live TaskCrew session; TaskCrew saves no extra copy. This does not change what an opted-in
+child session records.
+
+With TaskCrew loaded, missing or changed completion evidence means the model and task inspector show only verifiable
+status and an unavailable-reply notice. Reopening does not restart tasks or resend notices. Existing session files are
+not rewritten: older notices may lack enough evidence to verify their output or still contain raw terminal controls
+in Pi's native views. TaskCrew's chat renderer still protects those rows.
 
 ## History and privacy
 

@@ -384,6 +384,13 @@ export function verifyCall(
   return { ...returned, details: undefined, replies: unreturnedReplies(record, replies, returned, isSingle) };
 }
 
+/** A completion has no tool result whose replacement could be shown instead of its original reply. */
+export function verifiedCompletion(details: CallDetails, returned: Returned): TaskResult[] | undefined {
+  if (hasOwnContent(details, returned) && fitsContent(details, returned)) {
+    return finalizedCall({ ...returned, details }).tasks;
+  }
+}
+
 /** The tasks with the reply and error that are known to be their own, and the text that belongs to no single task. */
 export function finalizedCall({ details, ...returned }: CallResult): { tasks: TaskResult[]; text?: string } {
   const text = textOf(returned.content);

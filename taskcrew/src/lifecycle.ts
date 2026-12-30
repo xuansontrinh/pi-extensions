@@ -266,12 +266,16 @@ export function createTaskLifecycle({
     acknowledgeOnStart,
     ...work
   }: Work & Pick<Caller, "signal" | "background" | "acknowledgeOnStart">) {
-    const { numbers, response } = startBatch([work], {
+    const { numbers, response, final } = startBatch([work], {
       ...(signal && { signal }),
       background: background ?? false,
       acknowledgeOnStart: acknowledgeOnStart ?? false,
     });
-    return { number: numbers[0]!, response: response.then((value) => (Array.isArray(value) ? value[0]! : value)) };
+    return {
+      number: numbers[0]!,
+      response: response.then((value) => (Array.isArray(value) ? value[0]! : value)),
+      final: final.then(([result]) => result!),
+    };
   }
 
   return {

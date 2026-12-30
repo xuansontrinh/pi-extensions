@@ -1,10 +1,11 @@
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { isRecord } from "./events.js";
-import { MAX_VIEW_CHARS, type TaskView } from "./renderer.js";
+import { MAX_VIEW_CHARS, type TaskResult, type TaskView } from "./renderer.js";
 import { SUBAGENT_TOOL } from "./tool.js";
 import { emptyUsage } from "./types.js";
 import {
   digestOf,
+  FINAL_STATUSES,
   finalizedCall,
   isTaskNumber,
   listIn,
@@ -12,7 +13,9 @@ import {
   readCall,
   readStartedTask,
   REPLY_WITHHELD,
+  tryRead,
   valueIn,
+  verifiedCompletion,
   verifyCall,
   type CallDetails,
   type CallResult,
@@ -39,6 +42,9 @@ export const HISTORY_ENTRY = "subagent-history";
 /** The entry that keeps the numbers of a call's tasks from being given again if Pi is killed before they end. */
 export const NUMBERS_ENTRY = "subagent-numbers";
 
+export const COMPLETION_MESSAGE = "taskcrew:completion";
+export const COMPLETION_ENTRY = "taskcrew:completion-evidence";
+
 const NOT_RECORDED = "How this task ended was not recorded. Pi may have stopped before it could save the outcome.";
 
 /** Which call this is. Its own ID does not tell, because a provider can repeat it even within a turn. */
@@ -64,7 +70,99 @@ export interface CallOutcomes<Place extends CallPlace | undefined = CallPlace> {
   digest: string;
 }
 
+export interface CrewCompletionEvidence {
+  block: number;
+  isError: boolean;
+  record: CallOutcomes;
+}
+
+export interface CompletionStatus {
+  kind: "agent" | "shell";
+  number: number;
+  status: (typeof FINAL_STATUSES)[number];
+}
+
+export const completionStatusText = ({ kind, number, status }: CompletionStatus) =>
+  `${kind === "shell" ? "Command" : "Crew task"} #${number} ${status}`;
+
+export interface CompletionRecord {
+  contentDigest: string;
+  statuses: CompletionStatus[];
+  crew: CrewCompletionEvidence[];
+}
+
 type Session = ExtensionContext["sessionManager"];
+type CompletionEntry = Extract<SessionEntry, { type: "custom_message" }>;
+
+interface SavedCompletion {
+  entry: CompletionEntry;
+  evidence: { id: string; record?: CompletionRecord } | undefined;
+  verified: boolean;
+}
+
+export function completionEntries(branch: SessionEntry[]): SavedCompletion[] {
+  const completions: SavedCompletion[] = [];
+  const edits = new Map(
+    branch.flatMap((entry) => (entry.type === "context_edit" ? [[entry.targetId, entry.replacement] as const] : [])),
+  );
+  let evidence: SavedCompletion["evidence"];
+  for (const entry of branch) {
+    if (entry.type === "custom" && entry.customType === COMPLETION_ENTRY) {
+      const record = valueIn(entry.data, "record");
+      const statuses = listIn(record, "statuses");
+      const valid = tryRead(
+        () =>
+          typeof valueIn(record, "contentDigest") === "string" &&
+          Array.isArray(valueIn(record, "crew")) &&
+          statuses?.every(
+            (status) =>
+              isRecord(status) &&
+              isTaskNumber(status.number) &&
+              (status.kind === "agent" || status.kind === "shell") &&
+              FINAL_STATUSES.includes(status.status),
+          ) &&
+          valueIn(entry.data, "digest") === digestOf(record),
+      );
+      evidence = { id: entry.id, ...(valid && { record: record as CompletionRecord }) };
+    } else if (
+      entry.type === "custom_message" &&
+      (entry.customType === COMPLETION_MESSAGE || (evidence && entry.details === evidence.id))
+    ) {
+      // The branch order pairs the evidence even when a message hook removes its reference.
+      const edit = edits.get(entry.id);
+      const verified =
+        matchesCompletion(entry, evidence) &&
+        (edit === undefined || (edit !== null && matchesCompletion({ ...entry, content: edit.content }, evidence)));
+      completions.push({ entry, evidence, verified });
+      evidence = undefined;
+    } else if (entry.type === "message" && entry.message.role !== "system") {
+      evidence = undefined;
+    }
+  }
+  return completions;
+}
+
+export const matchesCompletion = (
+  { customType, content, details }: Pick<CompletionEntry, "customType" | "details"> & { content: unknown },
+  evidence: SavedCompletion["evidence"],
+) =>
+  customType === COMPLETION_MESSAGE &&
+  evidence?.record !== undefined &&
+  details === evidence.id &&
+  tryRead(() => digestOf(content)) === evidence.record.contentDigest;
+
+export interface TaskOrigin {
+  sessionId: string;
+  entryId: string;
+}
+
+export function taskOrigin(session: Session): TaskOrigin | undefined {
+  const entryId = session.getLeafId();
+  if (entryId) return { sessionId: session.getSessionId(), entryId };
+}
+
+export const onTaskOrigin = ({ sessionId, entryId }: TaskOrigin, session: Session) =>
+  sessionId === session.getSessionId() && session.getBranch().some(({ id }) => id === entryId);
 
 const parentReplyIn = (entry: SessionEntry) =>
   entry.type === "message" && entry.message.role === "assistant" ? entry.message : undefined;
@@ -134,12 +232,13 @@ const startedTasks = (entries: SessionEntry[]) =>
       : [],
   );
 
-const recordsOf = (entries: SessionEntry[], ownPlace: CallPlace): CallDetails[] =>
-  entries.filter(isRecordEntry).flatMap((entry) => {
-    const data = valueIn(entry, "data");
-    const call = isPlace(valueIn(data, "place"), ownPlace) ? readCall(valueIn(data, "outcomes")) : undefined;
-    return call && valueIn(data, "digest") === digestOf([ownPlace, call]) ? [call] : [];
-  });
+function readOutcomesAt(data: unknown, place: CallPlace) {
+  const call = isPlace(valueIn(data, "place"), place) ? readCall(valueIn(data, "outcomes")) : undefined;
+  return call && valueIn(data, "digest") === digestOf([place, call]) ? call : undefined;
+}
+
+const recordsOf = (entries: SessionEntry[], place: CallPlace): CallDetails[] =>
+  entries.filter(isRecordEntry).flatMap((entry) => readOutcomesAt(valueIn(entry, "data"), place) ?? []);
 
 /** The numbers that calls gave their tasks when these were queued. */
 const givenNumbers = (entries: SessionEntry[]) =>
@@ -215,6 +314,40 @@ export const savedResults = (turn: Turn): CallResult[] =>
 export const latestResults = (session: Session): CallResult[] =>
   turnsOf(session.getBranch()).slice(-1).flatMap(savedResults);
 
+export function completionCrew(branch: SessionEntry[], { entry, evidence, verified }: SavedCompletion) {
+  const legacy = evidence === undefined && Array.isArray(entry.details);
+  const records = legacy ? listIn(entry, "details") : evidence?.record?.crew;
+  if (!records?.length) return [];
+  const numbers = givenNumbers(branch);
+  const content = listIn(entry, "content");
+  const allowReply =
+    verified || (legacy && !branch.some((other) => other.type === "context_edit" && other.targetId === entry.id));
+  return records.flatMap<{ tasks: TaskResult[]; text: string | undefined }>((evidence) => {
+    const record = valueIn(evidence, "record");
+    const place = valueIn(record, "place");
+    const replyId = valueIn(place, "replyId");
+    const position = valueIn(place, "position");
+    if (typeof replyId !== "string" || typeof position !== "number") return [];
+    const call = readOutcomesAt(record, { replyId, position });
+    const given = numbers.find((other) => isPlace(other.place, { replyId, position }))?.numbers;
+    if (
+      !call ||
+      call.tasks.length !== given?.length ||
+      !call.tasks.every(({ number }, index) => number === given[index])
+    )
+      return [];
+    const block = valueIn(evidence, "block");
+    const isError = valueIn(evidence, "isError");
+    const part = typeof block === "number" ? content?.[block] : undefined;
+    const text = valueIn(part, "text");
+    if (allowReply && valueIn(part, "type") === "text" && typeof text === "string" && typeof isError === "boolean") {
+      const tasks = verifiedCompletion(call, { content: [{ type: "text", text }], isError });
+      if (tasks) return [{ tasks, text }];
+    }
+    return [{ tasks: call.tasks, text: undefined }];
+  });
+}
+
 /** The tasks of the current branch whose children saved their sessions, with what the parent's session tells of them. */
 export function savedTasks(session: Session): TaskView[] {
   const branch = session.getBranch();
@@ -222,6 +355,13 @@ export function savedTasks(session: Session): TaskView[] {
   const replied = turnsOf(branch)
     .flatMap(savedResults)
     .flatMap((result) => finalizedCall(result).tasks);
+  const completions = completionEntries(branch).flatMap((completion) => completionCrew(branch, completion));
+  const background = new Map(
+    completions.flatMap(({ tasks, text }) =>
+      tasks.map((task) => [task.number, text === undefined ? { ...task, output: REPLY_WITHHELD } : task] as const),
+    ),
+  );
+  const outcomes = [...replied, ...recorded];
   return startedTasks(branch).map(({ number, ...started }): TaskView => {
     const view = {
       ...started,
@@ -231,7 +371,9 @@ export function savedTasks(session: Session): TaskView[] {
       tools: [],
       isRestored: true as const,
     };
-    const outcome = [...replied, ...recorded].find((task) => task.number === number);
+    const completion = background.get(number);
+    if (completion) return { ...completion, ...view, output: completion.output.slice(-MAX_VIEW_CHARS) };
+    const outcome = outcomes.find((task) => task.number === number);
     if (!outcome) return { ...view, status: "unknown", usage: emptyUsage, output: NOT_RECORDED };
     // Only a cancelled task can have ended without a reply and an error.
     const isWithheld = outcome.status !== "cancelled" && !outcome.output && !outcome.error;

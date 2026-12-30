@@ -1,13 +1,17 @@
+import { randomUUID } from "node:crypto";
 import {
   getAgentDir,
   type ExtensionAPI,
+  type ExtensionCommandContext,
   type ExtensionContext,
+  type ExtensionToolContext,
   type ExtensionUIContext,
   type MessageStartEvent,
   type MessageUpdateEvent,
 } from "@earendil-works/pi-coding-agent";
 import { Container, Spacer, Text, TuiMainScreen, type Component } from "@earendil-works/pi-tui";
 import { registerManagedCommand } from "./src/command.js";
+import { createCompletionDelivery } from "./src/completion.js";
 import { DEFAULT_CONFIG, loadConfig } from "./src/config.js";
 import { cleanupHistory } from "./src/history-cleanup.js";
 import { createInspector } from "./src/inspector.js";
@@ -19,6 +23,7 @@ import {
   refreshElapsedTimes,
   renderCall,
   renderCallResult,
+  renderCompletion,
   renderGroup,
   renderProgress,
   unchangedDetails,
@@ -37,6 +42,8 @@ import {
   type ToolUpdate,
 } from "./src/tool.js";
 import {
+  COMPLETION_MESSAGE,
+  completionEntries,
   describeOutcomes,
   describeStart,
   GROUP_ENTRY,
@@ -46,23 +53,30 @@ import {
   latestReplyId,
   latestResults,
   NUMBERS_ENTRY,
+  onTaskOrigin,
   OUTCOMES_ENTRY,
   recordedNumbers,
   savedResults,
   savedTasks,
   sharesIdWithOtherTool,
   shownTurns,
+  taskOrigin,
   ungroupedTurns,
   type CallNumbers,
   type CallPlace,
+  type CompletionStatus,
+  type TaskOrigin,
 } from "./src/transcript.js";
 import type { SubagentConfig } from "./src/types.js";
-import { listIn, valueIn, withholdReply } from "./src/verification.js";
+import { FINAL_STATUSES, listIn, REPLY_WITHHELD, valueIn, withholdReply } from "./src/verification.js";
 import { reclaimCompilerScratch } from "./src/windows-scratch.js";
 
 type SubagentTool = ReturnType<typeof createSubagentTool>;
 
 const LIVE_AREA = "subagents";
+const TASKCREW_COMMAND = "taskcrew";
+const TASKCREW_COMMAND_DESCRIPTION = "Inspect crew tasks (read-only) or configure TaskCrew with /taskcrew settings.";
+const COMPLETION_WAKE = "--internal-completion-wake";
 
 const SHARED_ID_WARNING =
   "Warning: another tool's call has the same ID, so Pi's own rows above may show wrong, missing or duplicate results.";
@@ -140,7 +154,24 @@ export default function subagentExtension(
   const lifecycle = injected && "startBatch" in injected ? injected : createTaskLifecycle({ board: createTaskBoard() });
   const { board } = lifecycle;
   const sessionController = new AbortController();
-  const commands = registerManagedCommand(pi, sessionController.signal, lifecycle);
+  const wakeArgs = `${COMPLETION_WAKE}=${randomUUID()}`;
+  let completionWake: ((ctx: ExtensionCommandContext) => Promise<void>) | undefined;
+  const deliverCompletion = createCompletionDelivery(pi, sessionController.signal, (wake) => {
+    if (completionWake) return;
+    // Pi emits no event when a tree guard cancels navigation, and waitForIdle is only available to commands.
+    const command = pi
+      .getCommands()
+      .find(
+        ({ name, source, description }) =>
+          source === "extension" &&
+          description === TASKCREW_COMMAND_DESCRIPTION &&
+          (name === TASKCREW_COMMAND || name.startsWith(`${TASKCREW_COMMAND}:`)),
+      );
+    if (!command) return;
+    completionWake = wake;
+    pi.sendUserMessage(`/${command.name} ${wakeArgs}`, { expandPromptTemplates: true });
+  });
+  const commands = registerManagedCommand(pi, sessionController.signal, lifecycle, deliverCompletion);
   let session: { tool: Promise<SubagentTool>; calls: Set<Promise<unknown>> } | undefined;
   let closeView: (() => void) | undefined;
   let boardSettings = DEFAULT_CONFIG.board;
@@ -162,8 +193,10 @@ export default function subagentExtension(
   const callsByInput = new WeakMap<object, StartedCall | undefined>();
   /** What the label of a call shows, by the arguments that Pi draws its row with. */
   const labelsByArgs = new WeakMap<object, CallLabel>();
-  /** The latest entry of the session when each task had ended, by task ID. Only branches with it have the task. */
-  const lastEntries = new Map<string, string>();
+  /** Background tasks follow the branch where they started, even if they settle on another one. */
+  const taskOrigins = new Map<string, TaskOrigin>();
+  const directBackgroundCrew = new Set<string>();
+  const pendingHistory: { origin: TaskOrigin; type: string; data: unknown }[] = [];
   /** All tool calls of the parent's latest reply, as Pi draws them. */
   let repliedCalls: RepliedCall[] = [];
   let hasLiveArea = false;
@@ -226,19 +259,16 @@ export default function subagentExtension(
     labelCalls();
   }
 
-  /** The tasks of the board that ended on another branch than the current one. */
-  function abandonedTasks(views: TaskView[]): Set<string> {
-    const branch = new Set(shownSession?.getBranch().map(({ id }) => id));
-    const isAbandoned = (entry: string | undefined) => entry !== undefined && !branch.has(entry);
-    return new Set(
-      views.flatMap(({ id, kind }) => {
-        const hidden =
-          kind === "shell"
-            ? !shownSession || !commands.onOrigin(Number(id), shownSession)
-            : isAbandoned(lastEntries.get(id));
-        return hidden ? [id] : [];
-      }),
-    );
+  function visibleTask({ id, kind }: TaskView, manager: ExtensionContext["sessionManager"]) {
+    if (kind === "shell") return !!commands.onOrigin(Number(id), manager);
+    const origin = taskOrigins.get(id);
+    return !origin || onTaskOrigin(origin, manager);
+  }
+
+  function recordHistory(ctx: ToolContext, origin: TaskOrigin, type: string, data: unknown) {
+    if (sessionController.signal.aborted) return;
+    if (onTaskOrigin(origin, ctx.sessionManager)) pi.appendEntry(type, data);
+    else pendingHistory.push({ origin, type, data });
   }
 
   /**
@@ -274,7 +304,7 @@ export default function subagentExtension(
       params: object,
       signal: AbortSignal | undefined,
       onUpdate: ToolUpdate | undefined,
-      ctx: ToolContext,
+      ctx: ExtensionToolContext,
     ) {
       sessionController.signal.throwIfAborted();
       session ??= openSession();
@@ -285,9 +315,8 @@ export default function subagentExtension(
       const nested: Pick<StartedCall, "tasks"> = { tasks: [] };
       if (!started) nestedCalls.add(nested);
       let taskIds: string[] = [];
-      let origin: string | null = null;
-      const isOnOriginBranch = () => origin === null || ctx.sessionManager.getBranch().some(({ id }) => id === origin);
-      const savedIds = new Set<string>();
+      let origin: TaskOrigin | undefined;
+      const historyIds = new Set<string>();
       // Other extensions can change what they get in place, so they get copies.
       const reportProgress: ToolUpdate = (update) => {
         const { tasks } = update.details;
@@ -298,7 +327,7 @@ export default function subagentExtension(
           const numbers = taskIds.map(Number);
           if (isAnnounced) {
             pi.appendEntry<CallNumbers>(NUMBERS_ENTRY, { place: started?.place, numbers });
-            origin = ctx.sessionManager.getLeafId();
+            origin = taskOrigin(ctx.sessionManager);
           }
           if (started) settleNumbers(started.place.position, numbers);
         }
@@ -308,11 +337,11 @@ export default function subagentExtension(
             currentRun = startedCalls;
           } else nested.tasks = tasks;
         }
-        if (isAnnounced && (!isBackground || isOnOriginBranch())) {
+        if (origin) {
           for (const task of tasks) {
-            if (!task.history || savedIds.has(task.id)) continue;
-            savedIds.add(task.id);
-            pi.appendEntry(HISTORY_ENTRY, describeStart(task));
+            if (!task.history || historyIds.has(task.id)) continue;
+            historyIds.add(task.id);
+            recordHistory(ctx, origin, HISTORY_ENTRY, describeStart(task));
           }
         }
         if (isBackground) return;
@@ -329,13 +358,24 @@ export default function subagentExtension(
       const call = tool
         .then((ready) =>
           ready.execute(toolCallId, params, signal, reportProgress, ctx, isAnnounced && !started, (final) => {
-            if (started) started.isBackground = true;
-            if (origin) for (const id of taskIds) lastEntries.set(id, origin);
-            // A detached result never supplies evidence for the acknowledgement saved at the call's place.
+            if (started) {
+              started.isBackground = true;
+              taskIds.forEach((id) => directBackgroundCrew.add(id));
+            }
+            const home = origin;
+            if (!home) return;
+            for (const id of taskIds) taskOrigins.set(id, home);
             const recording = final
-              .then(({ details }) => {
-                if (savedIds.size > 0 && isOnOriginBranch()) {
-                  pi.appendEntry(OUTCOMES_ENTRY, describeOutcomes(undefined, outcomesOf(details)));
+              .then((result) => {
+                if (started) {
+                  deliverCompletion(ctx, home, {
+                    kind: "agent",
+                    result,
+                    ...(historyIds.size > 0 && { historyPlace: started.place }),
+                  });
+                } else if (historyIds.size > 0) {
+                  // Only the calling tool decides what it discloses from nested work.
+                  recordHistory(ctx, home, OUTCOMES_ENTRY, describeOutcomes(undefined, outcomesOf(result.details)));
                 }
               })
               .catch(() => warnUser(ctx, "TaskCrew: could not record background crew outcomes."))
@@ -347,11 +387,11 @@ export default function subagentExtension(
           if (started) started.isRecorded = true;
           if ("background" in result.details) return result;
           // The conversation has no result of a call by another tool, but its tasks can have a saved history.
-          if (started || savedIds.size > 0) {
+          if (started || historyIds.size > 0) {
             pi.appendEntry(OUTCOMES_ENTRY, describeOutcomes(started?.place, outcomesOf(result.details)));
           }
-          const leaf = shownSession?.getLeafId();
-          if (leaf) taskIds.forEach((id) => lastEntries.set(id, leaf));
+          const leaf = shownSession && taskOrigin(shownSession);
+          if (leaf) taskIds.forEach((id) => taskOrigins.set(id, leaf));
           return structuredClone({ ...result, details: { ...result.details, place: started?.place } });
         });
       calls.add(call);
@@ -400,6 +440,7 @@ export default function subagentExtension(
     },
   });
 
+  pi.registerMessageRenderer(COMPLETION_MESSAGE, renderCompletion);
   pi.registerEntryRenderer(GROUP_ENTRY, (entry, { expanded, keyHint }, theme) => {
     function draw(session: ExtensionContext["sessionManager"]): Component {
       const groups = new Container();
@@ -518,7 +559,26 @@ export default function subagentExtension(
     // Awaited, because a Pi that runs one prompt could exit before the removal.
     if (reason === "startup") await removeExpiredHistory(ctx);
   });
-  pi.on("session_tree", (_event, ctx) => showSession(ctx));
+  pi.on("session_tree", (_event, ctx) => {
+    for (let index = 0; index < pendingHistory.length;) {
+      const { origin, type, data } = pendingHistory[index]!;
+      if (onTaskOrigin(origin, ctx.sessionManager)) {
+        pi.appendEntry(type, data);
+        pendingHistory.splice(index, 1);
+      } else index++;
+    }
+    showSession(ctx);
+  });
+  function warnAboutBackgroundWork(_event: unknown, ctx: ExtensionContext) {
+    if (
+      ctx.hasUI &&
+      board.list().some(({ mode, status }) => mode === "background" && !FINAL_STATUSES.includes(status))
+    ) {
+      ctx.ui.notify("TaskCrew: switching sessions will stop running background tasks.", "warning");
+    }
+  }
+  pi.on("session_before_switch", warnAboutBackgroundWork);
+  pi.on("session_before_fork", warnAboutBackgroundWork);
 
   async function showView(ui: ExtensionUIContext, createView: (host: ViewHost) => View): Promise<void> {
     const open = (overlay: boolean) =>
@@ -575,14 +635,24 @@ export default function subagentExtension(
     });
   }
 
-  pi.registerCommand("taskcrew", {
-    description: "Inspect crew tasks (read-only) or configure TaskCrew with /taskcrew settings.",
+  pi.registerCommand(TASKCREW_COMMAND, {
+    description: TASKCREW_COMMAND_DESCRIPTION,
     async handler(args, ctx) {
+      if (args.startsWith(COMPLETION_WAKE)) {
+        // A wake deferred by Pi can outlive the runner that requested it.
+        if (args !== wakeArgs || !completionWake) return;
+        try {
+          await completionWake(ctx);
+        } finally {
+          completionWake = undefined;
+        }
+        return;
+      }
       if (ctx.mode !== "tui") return;
       if (args.trim() === "settings") return showView(ctx.ui, (host) => settingsIn(ctx, host, host.close));
       const { sessionManager } = ctx;
       const boardTasks = board.list();
-      const abandoned = abandonedTasks(boardTasks);
+      const abandoned = new Set(boardTasks.filter((view) => !visibleTask(view, sessionManager)).map(({ id }) => id));
       const restored = sessionTasks().filter(
         ({ id }) => abandoned.has(id) || !boardTasks.some((view) => view.id === id),
       );
@@ -607,12 +677,56 @@ export default function subagentExtension(
           },
           onChange: () => tui.requestRender(),
         });
-        const shown = board.list().filter(({ id }) => !abandoned.has(id));
+        let verified = new Map<string, CompletionStatus>();
+        let leaf: string | null | undefined;
+        const inspectsCompletion = ({ id, kind, mode, status }: TaskView) =>
+          FINAL_STATUSES.includes(status) &&
+          (kind === "shell" ? mode === "background" && commands.isDirect(Number(id)) : directBackgroundCrew.has(id));
+        const hasVerifiedCompletion = ({ id, kind, status }: TaskView, completions = verified) => {
+          const recorded = completions.get(id);
+          return recorded?.kind === kind && recorded?.status === status;
+        };
+        const inspectReply = (view: TaskView) => {
+          if (!inspectsCompletion(view) || hasVerifiedCompletion(view)) return view;
+          const { error: _error, commandOutput: _commandOutput, ...status } = view;
+          const output =
+            view.kind === "shell"
+              ? "Command output is unavailable because its completion could not be verified."
+              : REPLY_WITHHELD;
+          return { ...status, output };
+        };
+        function refreshCompletionReplies({ updateInspector = true } = {}) {
+          const settled = board.list().filter(inspectsCompletion);
+          if (settled.length === 0) return;
+          const now = sessionManager.getLeafId();
+          if (leaf === now) return;
+          leaf = now;
+          const previous = verified;
+          verified = new Map(
+            completionEntries(sessionManager.getBranch()).flatMap(({ verified, evidence }) =>
+              verified ? (evidence?.record?.statuses ?? []).map((status) => [String(status.number), status]) : [],
+            ),
+          );
+          if (!updateInspector) return;
+          for (const view of settled) {
+            if (
+              hasVerifiedCompletion(view, previous) !== hasVerifiedCompletion(view) &&
+              visibleTask(view, sessionManager)
+            ) {
+              inspector.update(inspectReply(view));
+            }
+          }
+        }
+        refreshCompletionReplies({ updateInspector: false });
+        const shown = board
+          .list()
+          .filter(({ id }) => !abandoned.has(id))
+          .map(inspectReply);
         const views = [...restored, ...shown].toSorted((a, b) => Number(a.id) - Number(b.id));
         views.forEach((view) => inspector.update(view));
         if (views.length > 1) inspector.openList();
         const unsubscribe = board.subscribe((view, removed) => {
-          if (view.kind !== "shell" || commands.onOrigin(Number(view.id), sessionManager)) inspector.update(view);
+          if (visibleTask(view, sessionManager)) inspector.update(inspectReply(view));
           const saved = removed.length > 0 ? sessionTasks() : [];
           for (const id of removed.filter((id) => !abandoned.has(id))) {
             const task = saved.find((view) => view.id === id);
@@ -626,6 +740,7 @@ export default function subagentExtension(
         return {
           render(width) {
             finalizeSavedCalls(sessionManager);
+            refreshCompletionReplies();
             return (settings ?? inspector).render(width);
           },
           handleInput: (data) => (settings ?? inspector).handleInput(data),
@@ -647,6 +762,8 @@ export default function subagentExtension(
   // Pi can exit as soon as the handlers return, so child processes must be gone by then.
   pi.on("session_shutdown", async () => {
     sessionController.abort();
+    completionWake = undefined;
+    pendingHistory.length = 0;
     closeView?.();
     const closing = session;
     session = undefined;

@@ -1,5 +1,6 @@
 import { StringDecoder } from "node:string_decoder";
 import type { createCommandLogStore } from "./command-logs.js";
+import type { RunResult } from "./runner.js";
 
 export const COMMAND_OUTPUT_LIMITS = {
   recentLines: 2_000,
@@ -24,6 +25,31 @@ export function commandOutputNotice(info: CommandOutputInfo): string {
   if (info.gap) return "Output truncated; there is a gap between the temporary log and recent output.";
   if (info.missing) return "Output truncated; earlier output is unavailable.";
   return info.truncated ? "Output truncated here; earlier output is available from the temporary log." : "";
+}
+
+export type CommandSummary = Pick<RunResult, "status" | "durationMs" | "exitCode" | "error">;
+
+export function formatCommandResult(
+  number: number,
+  { status, durationMs, exitCode, error }: CommandSummary,
+  info: CommandOutputInfo,
+  excerpt: { text: string; truncated: boolean },
+): string {
+  const timing = [
+    durationMs === undefined ? undefined : `${durationMs} ms`,
+    exitCode === undefined ? undefined : `exit code ${exitCode}`,
+  ]
+    .filter(Boolean)
+    .join(", ");
+  return [
+    `Command #${number} ${status}${timing ? ` (${timing})` : ""}.`,
+    error,
+    commandOutputNotice(info),
+    excerpt.truncated && "Excerpt truncated; recent retained output can be requested with taskcrew_output.",
+    excerpt.text,
+  ]
+    .filter(Boolean)
+    .join("\n");
 }
 
 type LogStore = ReturnType<typeof createCommandLogStore>;
@@ -196,12 +222,12 @@ export function createCommandOutput(logs: LogStore) {
     info,
     page,
     recent: () => recent.toString(),
-    excerpt(success: boolean) {
+    excerpt(success: boolean, remaining = Infinity) {
       const { lines, chars } = success ? COMMAND_OUTPUT_LIMITS.success : COMMAND_OUTPUT_LIMITS.failure;
       const start = tailStart(recent, lines, 0);
       const end = recent.length - (recent.at(-1) === LF ? 1 : 0);
       const window = recent.toString("utf8", start, end);
-      let cut = Math.max(0, window.length - chars);
+      let cut = Math.max(0, window.length - Math.min(chars, remaining));
       if (cut > 0 && /[\uDC00-\uDFFF]/.test(window[cut]!)) cut++;
       return { text: window.slice(cut), truncated: start > 0 || cut > 0 || info.truncated };
     },

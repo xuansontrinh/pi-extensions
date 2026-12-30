@@ -1,8 +1,11 @@
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
 import { describeCall, type TaskResult } from "../src/renderer.js";
 import {
+  COMPLETION_MESSAGE,
   describeOutcomes,
   describeStart,
   GROUP_ENTRY,
@@ -16,13 +19,14 @@ import {
   shownTurns,
   ungroupedTurns,
 } from "../src/transcript.js";
+import { completionControls } from "./support/background-conversation.js";
 import { NOW, taskView } from "./support/inspection.js";
 import { unreadable } from "./support/outcomes.js";
+import { makeTempDir } from "./support/temp-dir.js";
 
 const requests = ["Review auth", "Review billing"].map((task) => ({ agent: "scout", task }));
 
-function savedTurn() {
-  const session = SessionManager.inMemory("/project");
+function savedTurn(session = SessionManager.inMemory("/project")) {
   const calls = requests.map((request, index) => fauxToolCall("subagent", request, { id: `call-${index}` }));
   const replyId = session.appendMessage(fauxAssistantMessage(calls, { stopReason: "toolUse" }));
   const results = calls.map(({ id, name }) =>
@@ -132,6 +136,36 @@ describe("the tasks with a saved history", () => {
       { id: "2", status: "cancelled", output: "" },
     ]);
   });
+
+  it.each([false, true])(
+    "verifies a legacy completion only when its saved reply still matches (replaced: %s)",
+    async (replace) => {
+      const dir = await makeTempDir();
+      const { session, replyId } = savedTurn(SessionManager.create(dir, join(dir, "sessions")));
+      const place = { replyId, position: 0 };
+      session.appendCustomEntry(NUMBERS_ENTRY, { place, numbers: [1] });
+      session.appendCustomEntry(HISTORY_ENTRY, start("1"));
+      const { id: _id, tools: _tools, ...task } = taskView({ status: "completed" });
+      const reply = `Verified final reply ${completionControls[0]} ends here`;
+      const content = [{ type: "text" as const, text: reply }];
+      const isError = false;
+      const record = describeOutcomes(place, describeCall("single", [{ ...task, number: 1 }], { content, isError }));
+      const saved = replace ? [{ type: "text" as const, text: "Replaced reply" }] : content;
+      session.appendCustomMessageEntry(COMPLETION_MESSAGE, saved, true, [{ block: 0, isError, record }]);
+      const file = session.getSessionFile()!;
+      const before = await readFile(file, "utf8");
+
+      const restored = savedTasks(SessionManager.open(file));
+      expect(restored).toMatchObject([{ status: "completed" }]);
+      if (replace) {
+        expect(restored[0]!.output).toContain("does not tell reliably");
+        expect(restored[0]!.output).not.toContain("Replaced reply");
+      } else {
+        expect(restored[0]!.output).toMatch(/Verified final reply.*ends here/);
+      }
+      expect(await readFile(file, "utf8")).toBe(before);
+    },
+  );
 
   it.each([
     ["no data", undefined],

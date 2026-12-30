@@ -359,24 +359,24 @@ function withoutReturned(task: TaskResult): TaskResult {
   return task.status === "completed" ? { ...task, output: "" } : task;
 }
 
-function boundedResult(text: string, mode: Request["mode"], tasks: TaskResult[]): ToolResult {
-  const problem = sizeProblem(text);
+function replyResult(text: string, mode: Request["mode"], tasks: TaskResult[], background: boolean): ToolResult {
+  const problem = background ? undefined : sizeProblem(text);
   if (problem) return toolResult(problem, mode, tasks, true);
   return toolResult(text, mode, tasks.map(withoutReturned));
 }
 
-function singleResult(task: TaskResult): ToolResult {
-  if (task.status === "completed") return boundedResult(task.output, "single", [task]);
+function singleResult(task: TaskResult, background: boolean): ToolResult {
+  if (task.status === "completed") return replyResult(task.output, "single", [task], background);
   return toolResult(failureHeading(task) + errorText(task), "single", [withoutReturned(task)], true);
 }
 
-function batchResult(tasks: TaskResult[]): ToolResult {
+function batchResult(tasks: TaskResult[], background: boolean): ToolResult {
   const entries = tasks.map((task) =>
     task.status === "completed"
       ? { agent: task.agent, status: task.status, output: task.output }
       : { agent: task.agent, status: task.status, error: errorText(task) },
   );
-  return boundedResult(JSON.stringify(entries), "parallel", tasks);
+  return replyResult(JSON.stringify(entries), "parallel", tasks, background);
 }
 
 export interface SubagentToolOptions {
@@ -483,7 +483,7 @@ export function createSubagentTool({
         // A call that leaves early still holds its place, so later calls cannot overtake the one it waited behind.
         void turn.then(admitted);
       }
-      const finalResult = (results: RunResult[]) => {
+      const finalResult = (results: RunResult[], background: boolean) => {
         const tasks = views.map((view, index) => {
           const {
             id,
@@ -498,11 +498,11 @@ export function createSubagentTool({
           const { output, partialOutput } = results[index]!;
           return { ...task, number: Number(id), output: output ?? partialOutput ?? "" };
         });
-        return request.mode === "single" ? singleResult(tasks[0]!) : batchResult(tasks);
+        return request.mode === "single" ? singleResult(tasks[0]!, background) : batchResult(tasks, background);
       };
       const response = await running.response;
-      if (Array.isArray(response)) return finalResult(response);
-      onBackground?.(running.final.then(finalResult));
+      if (Array.isArray(response)) return finalResult(response, false);
+      onBackground?.(running.final.then((results) => finalResult(results, !isByOtherTool)));
       return { content: [{ type: "text", text: JSON.stringify(response) }], details: { background: true } };
     },
   };

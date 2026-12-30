@@ -9,13 +9,20 @@ import {
   type ToolLoadout,
 } from "@earendil-works/pi-coding-agent";
 import { createCommandLogStore } from "./command-logs.js";
-import { COMMAND_OUTPUT_LIMITS, commandOutputNotice, createCommandOutput } from "./command-output.js";
+import {
+  COMMAND_OUTPUT_LIMITS,
+  commandOutputNotice,
+  createCommandOutput,
+  formatCommandResult,
+} from "./command-output.js";
 import { DEFAULT_TIMEOUT_SECONDS, runCommand } from "./command-runner.js";
+import type { createCompletionDelivery } from "./completion.js";
 import { readConfig } from "./config.js";
 import { isRecord } from "./events.js";
 import type { TaskLifecycle } from "./lifecycle.js";
 import { RUN_MARKER_VARIABLE, until } from "./process-ownership.js";
-import { NUMBERS_ENTRY, type CallNumbers } from "./transcript.js";
+import { NUMBERS_ENTRY, onTaskOrigin, taskOrigin, type CallNumbers, type TaskOrigin } from "./transcript.js";
+import { warnUser } from "./tool.js";
 import type { SubagentConfig } from "./types.js";
 
 const COMMAND_TOOL = "taskcrew_command";
@@ -120,24 +127,27 @@ function localShell(pi: ExtensionAPI, ctx: ExtensionContext, bashActive: boolean
   return shell;
 }
 
-export function registerManagedCommand(pi: ExtensionAPI, sessionSignal: AbortSignal, lifecycle: TaskLifecycle) {
+export function registerManagedCommand(
+  pi: ExtensionAPI,
+  sessionSignal: AbortSignal,
+  lifecycle: TaskLifecycle,
+  deliverCompletion: ReturnType<typeof createCompletionDelivery>,
+) {
   const logs = createCommandLogStore(COMMAND_OUTPUT_LIMITS);
   const origins = new Map<
     number,
-    { session: string; entry: string; capture: ReturnType<typeof createCommandOutput> }
+    { origin: TaskOrigin; capture: ReturnType<typeof createCommandOutput>; direct: boolean }
   >();
+  const directCalls = new WeakSet<object>();
+  pi.on("tool_call", ({ toolName, parentToolCallId, input }) => {
+    if (toolName === COMMAND_TOOL && !parentToolCallId) directCalls.add(input);
+  });
   const unsubscribe = lifecycle.board.subscribe((_view, removed) => {
     for (const id of removed) origins.delete(Number(id));
   });
   const onOrigin = (task: number, session: ExtensionContext["sessionManager"]) => {
-    const origin = origins.get(task);
-    if (
-      origin &&
-      origin.session === session.getSessionId() &&
-      session.getBranch().some(({ id }) => id === origin.entry)
-    ) {
-      return origin.capture;
-    }
+    const command = origins.get(task);
+    if (command && onTaskOrigin(command.origin, session)) return command.capture;
   };
   let config: SubagentConfig | undefined;
   let loadingConfig: Promise<SubagentConfig> | undefined;
@@ -209,7 +219,7 @@ export function registerManagedCommand(pi: ExtensionAPI, sessionSignal: AbortSig
       }
       const { autoBackgroundSeconds } = current.commands;
       const capture = createCommandOutput(logs);
-      const { number, response } = lifecycle.start({
+      const { number, response, final } = lifecycle.start({
         kind: "shell",
         identity: { agent: "Command", task: input.command },
         signal,
@@ -221,21 +231,29 @@ export function registerManagedCommand(pi: ExtensionAPI, sessionSignal: AbortSig
         run: (execution) => runCommand({ command: input.command, cwd, shell: current.shell, capture }, execution),
       });
       pi.appendEntry<CallNumbers>(NUMBERS_ENTRY, { place: undefined, numbers: [number] });
-      const entry = ctx.sessionManager.getLeafId();
-      if (entry) origins.set(number, { session: ctx.sessionManager.getSessionId(), entry, capture });
+      const origin = taskOrigin(ctx.sessionManager);
+      const direct = directCalls.has(args);
+      if (origin) origins.set(number, { origin, capture, direct });
       const result = await response;
-      if ("background" in result) return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
-      const { status, error, exitCode, durationMs } = result;
+      if ("background" in result) {
+        if (origin && direct) {
+          void final
+            .then(({ status, durationMs, exitCode, error }) => {
+              const summary = {
+                status,
+                ...(durationMs !== undefined && { durationMs }),
+                ...(exitCode !== undefined && { exitCode }),
+                ...(error !== undefined && { error }),
+              };
+              deliverCompletion(ctx, origin, { kind: "shell", number, capture, summary });
+            })
+            .catch(() => warnUser(ctx, "TaskCrew: could not report the background command outcome."));
+        }
+        return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
+      }
+      const { status, exitCode, durationMs } = result;
       const excerpt = capture.excerpt(status === "completed");
-      const text = [
-        `Command #${number} ${status} (${durationMs ?? 0} ms${exitCode === undefined ? "" : `, exit code ${exitCode}`}).`,
-        error,
-        commandOutputNotice(capture.info),
-        excerpt.truncated && "Excerpt truncated; recent retained output can be requested with taskcrew_output.",
-        excerpt.text,
-      ]
-        .filter(Boolean)
-        .join("\n");
+      const text = formatCommandResult(number, result, capture.info, excerpt);
       return {
         content: [{ type: "text", text }],
         details: { task: number, status, exitCode, durationMs, ...capture.info, excerptTruncated: excerpt.truncated },
@@ -334,6 +352,7 @@ export function registerManagedCommand(pi: ExtensionAPI, sessionSignal: AbortSig
   pi.on("session_tree", reconcile);
   return {
     onOrigin,
+    isDirect: (task: number) => origins.get(task)?.direct === true,
     configure(value: SubagentConfig) {
       config = value;
     },
