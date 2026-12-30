@@ -247,6 +247,7 @@ async function prepare(
   agentDir: string,
   ctx: ToolContext,
   signal: AbortSignal,
+  onApproval?: (pending: boolean) => void,
 ): Promise<Prepared[]> {
   const projectTrust = projectTrustOf(agentDir, ctx);
   const parent = {
@@ -255,7 +256,7 @@ async function prepare(
   };
   const approve = ctx.hasUI
     ? (agent: AgentDefinition) =>
-        untilAborted(() => {
+        untilAborted(async () => {
           const message = [
             printable(
               `The project agent "${agent.name}" from ${agent.filePath} is repo-controlled. Only continue for repositories you trust.`,
@@ -267,7 +268,12 @@ async function prepare(
               ...agent.extensions.map((source) => `- ${printable(describeExtensionSource(agent.filePath, source))}`),
             );
           }
-          return ctx.ui.confirm("Run project agent?", message.join("\n"), { signal });
+          onApproval?.(true);
+          try {
+            return await ctx.ui.confirm("Run project agent?", message.join("\n"), { signal });
+          } finally {
+            onApproval?.(false);
+          }
         }, signal)
     : undefined;
 
@@ -304,11 +310,12 @@ interface Run {
 function runPrepared(
   { agent, resolved, request }: Extract<Prepared, { agent: AgentDefinition }>,
   { agentDir, cwd, projectTrusted, scheduler, history }: Run,
-  { signal, onStart, onProgress, onHistory }: TaskExecution,
+  { signal, onPrepare, onStart, onDispatch, onProgress, onHistory }: TaskExecution,
 ): Promise<RunResult> {
   return scheduler.schedule(() => {
     // Remote extensions can wait for Pi's shared cache even after taking a crew slot.
-    if (!agent.extensions?.length) onStart();
+    if (agent.extensions?.length) onPrepare?.();
+    else onStart();
     return runAgent({
       agent,
       agentDir,
@@ -326,7 +333,8 @@ function runPrepared(
           },
         },
       }),
-      onStart,
+      onResolvingExtensions: onStart,
+      ...(onDispatch && { onStart: onDispatch }),
       onProgress(progress) {
         onProgress({ ...progress, toolCount: progress.toolCount ?? progress.tools.length });
       },
@@ -418,6 +426,7 @@ export function createSubagentTool({
       ctx: ToolContext,
       isByOtherTool = false,
       onBackground?: (final: Promise<ToolResult>) => void,
+      onApproval?: (pending: boolean) => void,
     ): Promise<ToolResult<CallDetails | { background: true }>> {
       const request = parseRequest(params, config.maxBatchSize);
       const signal = AbortSignal.any([callSignal, sessionSignal].filter((s) => s !== undefined));
@@ -429,7 +438,7 @@ export function createSubagentTool({
       try {
         const prepared = await untilAborted(async () => {
           const discovery = await discoverAgents({ agentDir, cwd: ctx.cwd });
-          const tasks = await prepare(request, discovery, agentDir, ctx, signal);
+          const tasks = await prepare(request, discovery, agentDir, ctx, signal, onApproval);
           await turn;
           return tasks;
         }, signal);
@@ -493,6 +502,7 @@ export function createSubagentTool({
             toolCount: _toolCount,
             lastTool: _lastTool,
             history: _history,
+            dispatched: _dispatched,
             ...task
           } = view;
           const { output, partialOutput } = results[index]!;

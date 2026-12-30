@@ -27,10 +27,8 @@ const run = promisify(execFile);
 const windows = process.platform === "win32";
 const settings = { maxConcurrency: 2, history: { enabled: true, retentionDays: 1 } };
 const settingsWithDefaults = {
+  ...DEFAULT_CONFIG,
   ...settings,
-  maxBatchSize: 8,
-  board: { mode: "compact", maxTasks: "auto", order: "active" },
-  commands: DEFAULT_CONFIG.commands,
 };
 
 afterEach(() => vi.restoreAllMocks());
@@ -130,7 +128,16 @@ describe("the history settings", () => {
 
     expect({ text, isError }).toEqual({ text: replyTo("Review auth"), isError: false });
     expect(home.childSessions().map(({ file }) => file)).toEqual([expired]);
-    expect(notices.map(({ notifyType, message }) => [notifyType, message])).toEqual([
+    const refusal = notices.find(({ message }) => /managed commands|taskcrew_command/i.test(message ?? ""));
+    if (spoil === letOthersWrite) {
+      expect(refusal).toMatchObject({
+        notifyType: "warning",
+        message: expect.stringContaining(settingsOf(home.agentDir)),
+      });
+    }
+    expect(
+      notices.filter((notice) => notice !== refusal).map(({ notifyType, message }) => [notifyType, message]),
+    ).toEqual([
       ["warning", expect.stringMatching(/^TaskCrew: could not check for expired history: .*settings\.json/)],
       ["warning", expect.stringMatching(/^TaskCrew: .* without saving their history: .*settings\.json/)],
     ]);

@@ -10,14 +10,10 @@ import {
   LARGE,
   openPi,
   openSavedPi,
-  rowsIn,
   scout,
-  selectedIn,
-  SETTINGS_ROW,
   SMALL,
   tasks,
   waitForSettingsFeedback,
-  waitForSettingsSelection,
   type Pi,
 } from "./support/display.js";
 import { numbersIn, openList, press } from "./support/history-view.js";
@@ -25,6 +21,7 @@ import { DAY_MS, ownDirOf, recordOf, settingsOf, writtenSession } from "./suppor
 import { KEYS, patient, scoutHome } from "./support/inspection.js";
 import { isRule, styleOf } from "./support/layout.js";
 import { jsonl } from "./support/pi-events.js";
+import { rowsIn, selectedIn, SETTINGS_ROW, waitForSettingsSelection } from "./support/settings.js";
 import { makeTempDir, writeFileIn } from "./support/temp-dir.js";
 
 vi.mock("../src/runner.js");
@@ -38,8 +35,11 @@ const DEFAULTS = {
   "Board mode": "Compact",
   "Visible tasks": "Auto",
   "Show first": "Active and failed first",
-  "Max concurrency": "4",
+  "Max concurrent crew members": "4",
   "Max batch size": "8",
+  "Managed commands": "Off ▾",
+  "Auto-background commands": "Off · Inactive",
+  "Background shortcut": "Alt+↓ ▾",
   "Save child sessions": "Off",
   "Retention (days)": "14",
 };
@@ -160,7 +160,7 @@ describe("the settings", slow, () => {
   });
 
   const numbers: [Label, (value: number) => object][] = [
-    ["Max concurrency", (maxConcurrency) => ({ maxConcurrency })],
+    ["Max concurrent crew members", (maxConcurrency) => ({ maxConcurrency })],
     ["Max batch size", (maxBatchSize) => ({ maxBatchSize })],
     ["Retention (days)", (retentionDays) => ({ history: { retentionDays } })],
   ];
@@ -203,8 +203,9 @@ describe("the settings", slow, () => {
     await openSettings(pi);
 
     const selected = [selectedIn(pi)];
-    for (const _label of LABELS.slice(1)) {
-      expect(pi.screen()).toMatch(/\bEnter (?:Change|Edit)\b.*\bEsc\S* Back$/m);
+    for (const label of LABELS.slice(0, -1)) {
+      expect(pi.screen()).toMatch(/\bEsc\S* Back$/m);
+      if (label !== "Auto-background commands") expect(pi.screen()).toMatch(/\bEnter (?:Change|Edit)\b/m);
       await press(pi, KEYS.down);
       selected.push(selectedIn(pi));
     }
@@ -220,9 +221,14 @@ describe("the layout of the settings", slow, () => {
     "Board mode": "Compact shows running, queued and failed tasks. Full includes completed and cancelled tasks.",
     "Visible tasks": "Auto fits the terminal height. Choose Auto, 3, 5, 8 or 10 rows. Counts include all tasks.",
     "Show first": "Choose which tasks stay visible when the board fills up. The task list always shows newest first.",
-    "Max concurrency":
-      "Maximum tasks running at once. Raising it fills open slots. Lowering it never stops running tasks.",
-    "Max batch size": "Maximum tasks in one delegation. This does not change how many can run at once.",
+    "Max concurrent crew members":
+      "Only crew members use these slots. Raising this limit starts queued work. Lowering it never stops running tasks.",
+    "Max batch size": "Maximum crew members in a single request. Larger batches are rejected before any task starts.",
+    "Managed commands":
+      "Off by default. Enable once to run local commands without a TaskCrew prompt each time. Switching Off does not stop running tasks.",
+    "Auto-background commands": "Enable Managed commands to change this delay. Your saved value is preserved.",
+    "Background shortcut":
+      "Move eligible foreground tasks without restarting them. The task list also works without a shortcut.",
     "Save child sessions":
       "Save new child sessions locally for later inspection. Files may contain private tool inputs and results.",
     "Retention (days)": "At startup, remove expired inactive sessions. Turning off saving does not turn off cleanup.",
@@ -281,8 +287,11 @@ describe("the layout of the settings", slow, () => {
       expect.stringMatching(/^ +Visible tasks +Auto$/),
       expect.stringMatching(/^ +Show first +Active and failed first$/),
       expect.stringMatching(/^EXECUTION ─+$/),
-      expect.stringMatching(/^ +Max concurrency +4$/),
+      expect.stringMatching(/^ +Max concurrent crew members +4$/),
       expect.stringMatching(/^ +Max batch size +8$/),
+      expect.stringMatching(/^ +Managed commands +Off ▾$/),
+      expect.stringMatching(/^ +Auto-background commands +Off · Inactive$/),
+      expect.stringMatching(/^ +Background shortcut +Alt\+↓ ▾$/),
       expect.stringMatching(/^HISTORY ─+$/),
       expect.stringMatching(/^ +Save child sessions +Off$/),
       expect.stringMatching(/^ +Retention \(days\) +14$/),
@@ -314,7 +323,14 @@ describe("the layout of the settings", slow, () => {
     expect(styleIn(pi, "Settings")?.color).not.toBe(name?.color);
 
     const label = styleIn(pi, "Visible tasks");
-    const value = styleIn(pi, "Auto");
+    const value = styleOf(
+      "Auto",
+      pi
+        .written()
+        .split("\n")
+        .filter((line) => line.includes("Visible tasks"))
+        .join("\n"),
+    );
     expect(label?.bold).toBe(false);
     expect(value?.bold).toBe(true);
     expect(value?.color).not.toBe(label?.color);
@@ -347,7 +363,9 @@ describe("the layout of the settings", slow, () => {
       await select(pi, label);
       expect(helpIn(pi)).toBe(HELP[label]);
       const isNumber = /^\d+$/.test(DEFAULTS[label]);
-      expect(panelIn(pi).at(-1)).toMatch(isNumber ? / Enter Edit / : / Enter Change /);
+      const hints = panelIn(pi).at(-1);
+      if (label === "Auto-background commands") expect(hints).not.toMatch(/ Enter /);
+      else expect(hints).toMatch(isNumber ? / Enter Edit / : / Enter Change /);
     }
   });
 
@@ -514,7 +532,7 @@ describe("changed settings", slow, () => {
     for (const label of ["Board mode", "Visible tasks", "Show first", "Save child sessions"] as const) {
       await enter(pi, label);
     }
-    await setNumber(pi, "Max concurrency", 3);
+    await setNumber(pi, "Max concurrent crew members", 3);
     await setNumber(pi, "Max batch size", 5);
     await setNumber(pi, "Retention (days)", 30);
     await pi.close();
@@ -522,10 +540,11 @@ describe("changed settings", slow, () => {
     const restarted = await openPi(home);
     await openSettings(restarted);
     expect(valuesIn(restarted)).toEqual({
+      ...DEFAULTS,
       "Board mode": "Full",
       "Visible tasks": "3",
       "Show first": "Newest first",
-      "Max concurrency": "3",
+      "Max concurrent crew members": "3",
       "Max batch size": "5",
       "Save child sessions": "On",
       "Retention (days)": "30",
@@ -569,10 +588,10 @@ describe("changed settings", slow, () => {
     const finished = () => pi.runs.map((run) => run.finished);
     await openSettings(pi);
 
-    await setNumber(pi, "Max concurrency", 3);
+    await setNumber(pi, "Max concurrent crew members", 3);
     await waitForStartedTasks(pi.runs, 3);
     expect(startedTasks(pi.runs)).toEqual(tasks.slice(0, 3));
-    await setNumber(pi, "Max concurrency", 1);
+    await setNumber(pi, "Max concurrent crew members", 1);
     expect(finished()).toEqual([false, false, false]);
 
     await pi.finish("Review auth");

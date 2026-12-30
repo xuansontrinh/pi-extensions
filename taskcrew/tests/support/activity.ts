@@ -15,6 +15,11 @@ import { standInPi } from "./stand-in-pi.js";
 
 export const ENTER = "\r";
 
+/** Held runners wait for the test to signal that the child actually spawned. */
+export function dispatchRuns(pi: Pi) {
+  for (const { options, finished } of pi.runs) if (!finished) options.onStart?.();
+}
+
 export const toolStart = (toolCallId: string, toolName: string, args: unknown = {}) => ({
   type: "tool_execution_start",
   toolCallId,

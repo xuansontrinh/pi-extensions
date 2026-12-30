@@ -19,6 +19,7 @@ it("reports all command statuses once even when failures leave no success excerp
   const controller = new AbortController();
   onTestFinished(() => controller.abort());
   const sessionManager = SessionManager.inMemory("/project");
+  const beforeLaunch = sessionManager.appendCustomEntry("before-launch");
   sessionManager.appendCustomEntry("command-launch");
   const origin = taskOrigin(sessionManager)!;
   const ctx = { sessionManager, isIdle: () => true } as Partial<ExtensionCommandContext> as ExtensionCommandContext;
@@ -27,7 +28,7 @@ it("reports all command statuses once even when failures leave no success excerp
   });
   const on = vi.fn();
   const requestWake = vi.fn<Parameters<typeof createCompletionDelivery>[2]>();
-  const deliver = createCompletionDelivery(
+  const { deliver, waiting } = createCompletionDelivery(
     {
       on,
       sendMessage,
@@ -54,7 +55,16 @@ it("reports all command statuses once even when failures leave no success excerp
   expect(requestWake).toHaveBeenCalledOnce();
   expect(sendMessage).not.toHaveBeenCalled();
 
+  const busy = { ...ctx, isIdle: () => false };
+  expect(waiting(ctx)).toBe(false);
+  expect(waiting(busy)).toBe(true);
+  expect(waiting({ ...busy, sessionManager: SessionManager.inMemory("/project") })).toBe(false);
+  sessionManager.branch(beforeLaunch);
+  expect(waiting(busy)).toBe(false);
+  sessionManager.branch(origin.entryId);
+  expect(waiting(busy)).toBe(true);
   await requestWake.mock.calls[0]![0](ctx);
+  expect(waiting(busy)).toBe(false);
   const settled = on.mock.calls.find(([event]) => event === "agent_settled")![1];
   settled(undefined, ctx);
   await vi.runAllTimersAsync();

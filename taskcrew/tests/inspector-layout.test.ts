@@ -1,3 +1,5 @@
+import { homedir } from "node:os";
+import { join, sep } from "node:path";
 import { initTheme, ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
 import {
   Container,
@@ -28,7 +30,7 @@ import {
   scoutSession,
   taskView,
 } from "./support/inspection.js";
-import { isRule, namingTheme, styleOf } from "./support/layout.js";
+import { isRule, namingTheme, styleOf, terminalLayouts } from "./support/layout.js";
 
 type Session = Pick<Awaited<ReturnType<typeof scoutSession>>, "children" | "pi">;
 
@@ -243,6 +245,67 @@ describe("the sections of the inspector", () => {
     for (const text of ["acme/fast", "thinking high", "↑1.2k ↓567", "$0.0421"]) expect(secondary).toContain(text);
   });
 
+  it.each(terminalLayouts)("fit the launch directory and output at $width columns in $palette", ({ width, theme }) => {
+    const view = taskView({
+      id: "7",
+      kind: "shell",
+      task: "npm test",
+      cwd: join(homedir(), "acme-shop"),
+      timeoutMs: 600_000,
+      output: "PASS checkout",
+    });
+    const { inspector, screen } = inspectTasks([view, newer], { width, theme });
+    const meta = screen()
+      .split("\n")
+      .find((row) => row.includes("Timeout"))!;
+    expect(meta).toContain(`~${sep}acme-shop · Timeout 10m`);
+    expect(meta).toMatch(/ +Task 2 of 2 · #7$/);
+    expect(screen()).toMatch(/^OUTPUT ─+ Latest output$/m);
+    if (theme === namingTheme) {
+      expect(styleOf("Latest output", inspector.render(width).join("\n"))?.color).toBe("muted");
+    }
+
+    const cwd = join(homedir(), "界".repeat(80), "checkout");
+    const commandOutput = { truncated: true, gap: false, missing: true, moreAvailable: false };
+    inspector.update({ ...view, cwd, commandOutput });
+    expect(screen()).toMatch(/^….*checkout · Timeout 10m +Task 2 of 2 · #7$/m);
+    expect(screen()).toMatch(/^OUTPUT ─+ Latest output$/m);
+    expect(screen()).toContain("earlier output is unavailable");
+    expect(screen()).toContain(view.output);
+    for (const info of [commandOutput, "unverified"] as const) {
+      inspector.update({ ...view, commandOutput: info, output: "" });
+      expect(screen()).toMatch(/^OUTPUT ─+ Unavailable$/m);
+      expect(screen()).toContain("Command output is unavailable");
+    }
+  });
+
+  it.each(terminalLayouts)("explain only the crew queue at $width columns in $palette", ({ width, theme }) => {
+    const queued = taskView({ id: "1", status: "queued" });
+    const { inspector, screen, press } = inspectTasks([queued], { width, theme });
+    const waiting = "Waiting for a crew member slot.";
+    const limit = "Commands do not count toward this limit.";
+    expect(screen()).toContain("○ Queued");
+    expect(screen()).toContain(`${waiting}\n${limit}`);
+    if (theme === namingTheme) {
+      const written = inspector.render(width).join("\n");
+      expect(styleOf(waiting, written)?.color).toBe("warning");
+      expect(styleOf(limit, written)?.color).toBe("muted");
+    }
+    expect(press("p")).not.toContain(waiting);
+    expect(press("p")).toContain(waiting);
+    for (const [view, label] of [
+      [{ ...queued, dispatched: false }, "○ Preparing"],
+      [{ ...queued, status: "running", dispatched: false }, "○ Preparing"],
+      [{ ...queued, status: "running", dispatched: true }, "▶ Running"],
+      [{ ...queued, kind: "shell", task: "npm test" }, "○ Preparing"],
+    ] as const) {
+      inspector.update(view);
+      expect(screen()).toContain(label);
+      expect(screen()).not.toContain(waiting);
+      expect(screen()).not.toContain(limit);
+    }
+  });
+
   it("have the numbered actions with their durations below a heading that counts them", () => {
     const { rows } = inspect();
     const recent = rows();
@@ -393,7 +456,7 @@ describe("the result of a call in Pi's transcript", { timeout: 20_000 }, () => {
     const task: Partial<TaskView> = { status: "completed", output: "Final notes" };
     const transcript = plain([await transcriptOf("The result is over the limit.", [task])]);
 
-    expect(transcript).toMatch(/over the limit[\s\S]*✓ scout[\s\S]*Final notes/);
+    expect(transcript).toMatch(/over the limit[\s\S]*✓ Completed +Crew scout[\s\S]*Final notes/);
   });
 
   it("shows the error of a failed task once", async () => {

@@ -1,28 +1,47 @@
 import { randomUUID } from "node:crypto";
 import { chmod, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { getCurrentSystemPrompt, getCurrentTools } from "@earendil-works/pi-ai";
-import { createBashToolDefinition, type ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import { getCurrentSystemPrompt } from "@earendil-works/pi-ai";
+import {
+  createBashToolDefinition,
+  createCodemodeExtension,
+  type ExtensionFactory,
+} from "@earendil-works/pi-coding-agent";
 import { expect, it, onTestFinished, vi } from "vitest";
 import * as processOwnership from "../src/process-ownership.js";
-import { delegationHome } from "./support/delegation.js";
-import { gate } from "./support/display.js";
+import { completionMessages, observeConversation, waitForCompletion } from "./support/background-conversation.js";
+import { delegationHome, holdRuns, writeProjectAgent } from "./support/delegation.js";
+import { gate, scout } from "./support/display.js";
 import { suiteTimeout } from "./support/ownership.js";
 import { patient } from "./support/readiness.js";
 import { writeSettings } from "./support/settings.js";
-import { approvalDialog, expectReceipt, heldCommand, shellHome, shellSession } from "./support/shell-session.js";
+import {
+  approvalDialog,
+  expectManagedHidden,
+  expectManagedRefusals,
+  expectReceipt,
+  heldCommand,
+  managedTools,
+  modelRequest,
+  nestedCalls,
+  setManagedCommands,
+  shellHome,
+  shellSession,
+} from "./support/shell-session.js";
 import { within } from "./support/task-lifecycle.js";
 import { withPendingWork, writeFileIn } from "./support/temp-dir.js";
 
 const original = "printf unauthorized > forbidden";
-const edited = "printf permitted > edited; printf result-before-filter";
+vi.mock("../src/runner.js");
+
+const edited = "printf permitted >> edited; printf result-before-filter";
 const filtered = "Result replaced by policy";
 
-it.each(["ask", "allow"])(
-  "%s honors managed call denials and edits and applies result filters to the foreground response",
+it(
+  "runs authorized commands repeatedly without a TaskCrew dialog, honoring Pi call edits, denials and result filters",
   suiteTimeout,
-  async (permission) => {
-    const home = await shellHome({ commands: { permission } });
+  async () => {
+    const home = await shellHome();
     const approve = vi.fn(async () => true);
     const calls = vi.fn();
     const hook: ExtensionFactory = (pi) => {
@@ -39,21 +58,16 @@ it.each(["ask", "allow"])(
     };
     const { command, lifecycle } = await shellSession(home, { after: [hook, approvalDialog(approve)] });
 
-    const result = await command("taskcrew_command", { command: "printf unedited > unedited" }, "edited");
-    const denied = await command("taskcrew_command", { command: original, background: true }, "denied");
-
-    expect(result).toMatchObject({ isError: false, text: filtered });
-    expect(lifecycle.inspect(1)?.output).toContain("result-before-filter");
-    expect(denied).toMatchObject({ isError: true, text: expect.stringContaining("Denied by command policy") });
-    expect(calls.mock.calls).toEqual([["taskcrew_command"], ["taskcrew_command"]]);
-    if (permission === "ask") {
-      expect(approve).toHaveBeenCalledOnce();
-      expect(approve.mock.calls.flat().join("\n")).toContain(edited);
-      expect(approve.mock.calls.flat().join("\n")).toContain(home.cwd);
-    } else {
-      expect(approve).not.toHaveBeenCalled();
+    for (const id of ["first", "second"]) {
+      const result = await command("taskcrew_command", { command: "printf unedited > unedited" }, id);
+      expect(result).toMatchObject({ isError: false, text: filtered });
     }
-    await expect(readFile(join(home.cwd, "edited"), "utf8")).resolves.toBe("permitted");
+    expect(lifecycle.inspect(1)?.output).toContain("result-before-filter");
+    const denied = await command("taskcrew_command", { command: original, background: true }, "denied");
+    expect(denied).toMatchObject({ isError: true, text: expect.stringContaining("Denied by command policy") });
+    expect(calls.mock.calls).toEqual([["taskcrew_command"], ["taskcrew_command"], ["taskcrew_command"]]);
+    expect(approve).not.toHaveBeenCalled();
+    await expect(readFile(join(home.cwd, "edited"), "utf8")).resolves.toBe("permittedpermitted");
     for (const file of ["unedited", "forbidden"]) {
       await expect(readFile(join(home.cwd, file))).rejects.toMatchObject({ code: "ENOENT" });
     }
@@ -64,7 +78,7 @@ it.each([{ timeout: -1 }, { background: "true" }, { command: "" }])(
   "rejects invalid final input from a Pi call hook before asking or launching: %j",
   suiteTimeout,
   async (invalid) => {
-    const home = await shellHome({ commands: { permission: "ask" } });
+    const home = await shellHome();
     const approve = vi.fn(async () => true);
     const edit = vi.fn((input: object) => Object.assign(input, invalid));
     const hook: ExtensionFactory = (pi) => {
@@ -82,53 +96,62 @@ it.each([{ timeout: -1 }, { background: "true" }, { command: "" }])(
   },
 );
 
-it.each(["declined", "cancelled", "unavailable"])(
-  "does not launch when approval is %s",
-  suiteTimeout,
-  async (choice) => {
-    const home = await shellHome({ commands: { permission: "ask" } });
-    const requested = gate();
-    const answer = gate();
-    const confirm = vi.fn(async () => {
+it("does not launch if Pi cancels the turn while an extension decision is pending", suiteTimeout, async () => {
+  const home = await shellHome();
+  const requested = gate();
+  const answer = gate();
+  const decision: ExtensionFactory = (pi) => {
+    pi.on("tool_call", async ({ toolName }) => {
+      if (toolName !== "taskcrew_command") return;
       requested.open();
       await answer.opened;
-      if (choice === "unavailable") throw new Error("No approval response");
-      return choice === "cancelled";
     });
-    const { lifecycle, results, session, startCommand } = await shellSession(home, {
-      after: [approvalDialog(confirm)],
-    });
+  };
+  const { lifecycle, results, session, startCommand } = await shellSession(home, { after: [decision] });
 
-    await withPendingWork(async (track) => {
-      const turn = startCommand(
-        track,
-        "taskcrew_command",
-        { command: original, background: true },
-        "approval",
-        answer.open,
-      );
-      await within(Promise.race([requested.opened, turn]), "the approval dialog");
-      expect(confirm).toHaveBeenCalledOnce();
-      expect(results).toHaveLength(0);
-      expect(lifecycle.move(1)).toBe(false);
-      const abort = choice === "cancelled" ? track(session.abort(), answer.open) : undefined;
-      answer.open();
-      await within(turn, "the refused command turn");
-      await abort;
+  await withPendingWork(async (track) => {
+    const turn = startCommand(
+      track,
+      "taskcrew_command",
+      { command: original, background: true },
+      "decision",
+      answer.open,
+    );
+    await within(Promise.race([requested.opened, turn]), "the pending Pi hook");
+    expect(results).toHaveLength(0);
+    expect(lifecycle.move(1)).toBe(false);
+    const abort = track(session.abort(), answer.open);
+    answer.open();
+    await within(Promise.all([turn, abort]), "the cancelled tool turn");
 
-      if (choice !== "cancelled") expect(results[0]).toMatchObject({ isError: true });
-      expect(["queued", "running", "completed"]).not.toContain(lifecycle.inspect(1)?.status);
-      await expect(readFile(join(home.cwd, "forbidden"))).rejects.toMatchObject({ code: "ENOENT" });
-    });
-  },
-);
+    expect(["queued", "running", "completed"]).not.toContain(lifecycle.inspect(1)?.status);
+    await expect(readFile(join(home.cwd, "forbidden"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+});
+
+it("keeps crew trust approval separate from managed command opt-in", suiteTimeout, async () => {
+  const home = await shellHome();
+  await writeProjectAgent(home, "scout");
+  const confirm = vi.fn(async () => false);
+  const runs = holdRuns();
+  const pi = await shellSession(home, { after: [approvalDialog(confirm)] });
+
+  expect(await pi.command("taskcrew_command", { command: "printf local" }, "command")).toMatchObject({
+    isError: false,
+  });
+  expect(confirm).not.toHaveBeenCalled();
+  expect(await pi.command("subagent", scout("Review project changes."), "crew")).toMatchObject({ isError: true });
+  expect(confirm).toHaveBeenCalledOnce();
+  expect(runs).toHaveLength(0);
+});
 
 it(
-  "runs the response hook for the move receipt once without reapproval or filtering late local output",
+  "runs the result hook only on the move receipt and preserves late local output and the completion message",
   suiteTimeout,
   async () => {
-    const home = await shellHome({ commands: { permission: "ask" } });
+    const home = await shellHome();
     const approve = vi.fn(async () => true);
+    const observed = observeConversation();
     const seen = vi.fn();
     const hook: ExtensionFactory = (pi) => {
       pi.on("tool_result", (event) => {
@@ -139,17 +162,19 @@ it(
     };
     const { command, release } = heldCommand(
       home.cwd,
-      "approved",
+      "movable",
       "console.log('started');",
       "console.log('late local output');",
     );
-    const { lifecycle, result, startCommand } = await shellSession(home, { after: [approvalDialog(approve), hook] });
+    const { lifecycle, result, session, startCommand } = await shellSession(home, {
+      after: [approvalDialog(approve), hook, observed.extension],
+    });
 
     await withPendingWork(async (track) => {
-      const turn = startCommand(track, "taskcrew_command", { command }, "approved", release);
+      const turn = startCommand(track, "taskcrew_command", { command }, "movable", release);
       await vi.waitFor(() => expect(lifecycle.inspect(1)?.output).toContain("started"), patient);
       expect(lifecycle.move(1)).toBe(true);
-      expect(await result("approved")).toMatchObject({ isError: false, text: filtered });
+      expect(await result("movable")).toMatchObject({ isError: false, text: filtered });
       expectReceipt({ isError: false, text: seen.mock.calls[0]![0] }, 1);
       await within(turn, "the parent reply before late output");
       const final = track(within(lifecycle.wait(1), "the late command result"), release);
@@ -157,8 +182,11 @@ it(
 
       expect(await final).toMatchObject({ status: "completed", output: expect.stringContaining("late local output") });
       expect(lifecycle.inspect(1)?.output).toContain("late local output");
+      const request = await waitForCompletion(observed, "late local output");
+      expect(completionMessages(request, "late local output")).toHaveLength(1);
+      await within(session.waitForIdle(), "settling the background completion turn");
       expect(seen).toHaveBeenCalledOnce();
-      expect(approve).toHaveBeenCalledOnce();
+      expect(approve).not.toHaveBeenCalled();
     });
   },
 );
@@ -229,26 +257,27 @@ it.each(["before", "after"] as const)(
 );
 
 it.each(["rpc", "json", "print"] as const)(
-  "does not execute managed commands in %s mode even with Allow",
+  "does not execute managed commands in %s mode even with trusted opt-in",
   suiteTimeout,
   async (mode) => {
     const home = await shellHome();
-    const { command, lifecycle } = await shellSession(home, { mode });
-
-    expect(await command("taskcrew_command", { command: original, background: true }, "headless")).toMatchObject({
+    const pi = await shellSession(home, { mode, after: [nestedCalls] });
+    pi.session.setActiveToolsByName([...new Set([...pi.session.getActiveToolNames(), ...managedTools])]);
+    expectManagedHidden(await modelRequest(pi));
+    expect(await pi.command("taskcrew_command", { command: original, background: true }, "headless")).toMatchObject({
       isError: true,
     });
-    expect(lifecycle.inspect(1)).toBeUndefined();
-    await expect(readFile(join(home.cwd, "forbidden"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expectManagedRefusals(pi, home.cwd, 1);
+    expect(pi.lifecycle.inspect(1)).toBeUndefined();
   },
 );
 
 it.skipIf(process.platform === "win32")(
-  "does not accept an Allow setting that other users can write",
+  "does not accept an On setting that other users can write",
   suiteTimeout,
   async () => {
     const home = await delegationHome();
-    await chmod(await writeSettings(home.agentDir, { commands: { permission: "allow" } }), 0o666);
+    await chmod(await writeSettings(home.agentDir, { commands: { enabled: true } }), 0o666);
     const { command, lifecycle } = await shellSession(home);
 
     expect(await command("taskcrew_command", { command: original }, "unsafe-settings")).toMatchObject({
@@ -336,24 +365,28 @@ it.each(["before", "after"] as const)(
       });
     };
     const home = await shellHome();
-    const { session, prompt, requests } = await shellSession(home, { [order]: [instructions] });
-    await prompt();
-    const available = getCurrentSystemPrompt(requests[0]!.messages);
-    expect(available).toContain(marker);
-    expect(getCurrentTools(requests[0]!.messages).map(({ name }) => name)).toContain("taskcrew_command");
-
+    const pi = await shellSession(home, { [order]: [instructions] });
+    const available = await modelRequest(pi);
+    expect(available.system).toContain(marker);
+    expect(available.tools).toEqual(expect.arrayContaining(managedTools));
     const declared = guidelines ?? [];
-    await writeSettings(home.agentDir, { commands: { permission: "off" } });
-    await session.reload();
-    await prompt();
-    const unavailable = getCurrentSystemPrompt(requests[1]!.messages);
-    expect(unavailable).toContain(marker);
-    expect(unavailable).not.toContain("taskcrew_command");
+    pi.session.setActiveToolsByName(["bash", "taskcrew_output"]);
+    const outputOnly = await modelRequest(pi);
+    expect(outputOnly.tools).toEqual(["bash", "taskcrew_output"]);
+    expect(outputOnly.system).toContain(marker);
+    expect(outputOnly.system).not.toContain("taskcrew_command");
 
+    await writeSettings(home.agentDir, { commands: { enabled: false } });
+    await pi.session.reload();
+    pi.session.setActiveToolsByName(available.tools);
+    const unavailable = await modelRequest(pi);
+    expect(unavailable.system).toContain(marker);
+    expectManagedHidden(unavailable);
     expect(declared.length, "native taskcrew_command promptGuidelines").toBeGreaterThan(0);
     for (const rule of declared) {
-      expect(available).toContain(rule);
-      expect(unavailable).not.toContain(rule);
+      expect(available.system.split(rule)).toHaveLength(2);
+      expect(outputOnly.system).not.toContain(rule);
+      expect(unavailable.system).not.toContain(rule);
     }
     const guidance = declared.join("\n");
     expect(guidance).toContain("taskcrew_command");
@@ -376,28 +409,73 @@ it.each(["before", "after"] as const)(
   },
 );
 
+it("leaves Codemode's own listing and earlier messages intact while Off", suiteTimeout, async () => {
+  let listing: string | undefined;
+  const observe: ExtensionFactory = (api) => {
+    api.on("before_agent_start", ({ systemPromptOptions }) => {
+      listing = systemPromptOptions.sections.codemode;
+    });
+  };
+  const home = await shellHome();
+  const pi = await shellSession(home, { before: [createCodemodeExtension({ mode: "only" }), observe] });
+  const prior = "earlier-managed-result";
+  expect((await pi.command("taskcrew_command", { command: `printf ${prior}` }, "prior")).isError).toBe(false);
+  await setManagedCommands(pi, "Off");
+  pi.session.setActiveToolsByName(["bash", "codemode", ...managedTools]);
+  const request = await modelRequest(pi);
+  expect(request.tools).toEqual(["codemode"]);
+  for (const name of managedTools) expect(listing).toContain(name);
+  expect(request.system).toContain(listing);
+  expect(pi.requests.at(-1)!.messages).toContainEqual(
+    expect.objectContaining({
+      role: "toolResult",
+      toolName: "taskcrew_command",
+      content: expect.arrayContaining([expect.objectContaining({ text: expect.stringContaining(prior) })]),
+    }),
+  );
+});
+
 it.each(["before", "after"] as const)(
-  "leaves replacement prompts set %s TaskCrew intact without bypassing Ask approval",
+  "leaves replacement prompts set %s TaskCrew intact without bypassing Pi command policy",
   suiteTimeout,
   async (order) => {
-    const replacement = "Respond with a concise summary for this project.";
+    const replacement = "Summarize prior taskcrew_command and taskcrew_output calls.";
+    let deny = true;
     const replace: ExtensionFactory = (pi) => {
       pi.on("before_agent_start", () => ({ systemPrompt: replacement }));
+      pi.on("tool_call", ({ toolName }) => {
+        if (deny && toolName === "taskcrew_command") return { block: true, reason: "Denied by command policy" };
+      });
     };
-    const home = await shellHome({ commands: { permission: "ask" } });
+    const home = await shellHome();
     const approve = vi.fn(async () => false);
-    const { prompt, command, lifecycle, requests } = await shellSession(home, {
+    const pi = await shellSession(home, {
       before: order === "before" ? [replace] : [],
-      after: [...(order === "after" ? [replace] : []), approvalDialog(approve)],
+      after: [...(order === "after" ? [replace] : []), approvalDialog(approve), nestedCalls],
     });
-    await prompt();
-    expect(getCurrentSystemPrompt(requests[0]!.messages)).toBe(replacement);
-    expect(getCurrentTools(requests[0]!.messages).map(({ name }) => name)).toContain("taskcrew_command");
-
-    expect(await command("taskcrew_command", { command: original }, "not-approved")).toMatchObject({ isError: true });
-    expect(approve).toHaveBeenCalledOnce();
-    expect(lifecycle.inspect(1)).toBeUndefined();
-    await expect(readFile(join(home.cwd, "forbidden"))).rejects.toMatchObject({ code: "ENOENT" });
+    const available = await modelRequest(pi);
+    expect(available.system).toBe(replacement);
+    expect(available.tools).toContain("taskcrew_command");
+    expect(await pi.command("taskcrew_command", { command: original }, "refused")).toMatchObject({
+      isError: true,
+      text: expect.stringContaining("Denied by command policy"),
+    });
+    expect(pi.lifecycle.inspect(1)).toBeUndefined();
+    deny = false;
+    const retained = "private-managed-output";
+    expect(await pi.command("nested_command", { command: `printf ${retained}` }, "authorized")).toMatchObject({
+      isError: false,
+      text: expect.stringContaining(retained),
+    });
+    await setManagedCommands(pi, "Off");
+    pi.session.setActiveToolsByName(available.tools);
+    const hidden = await modelRequest(pi);
+    expect(hidden.system).toBe(replacement);
+    for (const name of managedTools) expect(hidden.tools).not.toContain(name);
+    expect(pi.session.getCallableToolNames()).toEqual(expect.arrayContaining(managedTools));
+    await expectManagedRefusals(pi, home.cwd, 1, retained);
+    expect(approve).not.toHaveBeenCalled();
+    expect(pi.lifecycle.inspect(2)).toBeUndefined();
   },
 );
 

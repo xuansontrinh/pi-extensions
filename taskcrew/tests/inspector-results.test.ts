@@ -3,7 +3,7 @@ import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type { RunResult } from "../src/runner.js";
 import { createTaskBoard } from "../src/tool.js";
 import { OUTCOMES_ENTRY } from "../src/transcript.js";
-import { inspectFirstTask } from "./support/activity.js";
+import { dispatchRuns, inspectFirstTask } from "./support/activity.js";
 import { completed, failed } from "./support/delegation.js";
 import {
   changeDetails,
@@ -156,7 +156,7 @@ describe("the inspector after Pi has finalized the results", { timeout: 20_000 }
 
       const results = ["Tokens expire late", "Model overloaded"];
       const group = await expectOneGroup(pi, [...results, ...partialReply], [...results, "Half an answer"]);
-      expect(group).toMatch(/^TaskCrew: 1 completed · 1 failed/);
+      expect(group).toMatch(/^TASKCREW  Results · 1 completed · 1 failed/);
       await inspectFirstTask(pi);
       const [auth, billing = ""] = await inspectedTasks(pi, 2);
       expect(auth).toContain("Tokens expire late");
@@ -174,7 +174,7 @@ describe("the inspector after Pi has finalized the results", { timeout: 20_000 }
       await finishAll(pi, outcomes.slice(0, 2));
 
       const group = await expectOneGroup(pi, ["Tokens expire late", "Model overloaded"]);
-      expect(group).toMatch(/^TaskCrew: 2 calls without statuses/);
+      expect(group).toMatch(/^TASKCREW  Results · 2 calls without statuses/);
       await inspectFirstTask(pi);
       const screens = await inspectedTasks(pi, 2);
       expectOwnMetadataOnly(screens);
@@ -250,6 +250,7 @@ describe.each(["regular", "fullscreen"] as const)("the inspector during a turn i
     expect(pi.screen()).not.toMatch(ORIGINALS);
     if (isSequential) {
       pi.press(KEYS.left);
+      dispatchRuns(pi);
       await pi.report("Review billing", "grep", "Halfway there");
       expect(pi.screen()).toMatch(/scout(?: #2)? +▶ Running/);
       for (const text of ["Task 1 of 2 · #2", "grep", "Halfway there"]) expect(pi.screen()).toContain(text);

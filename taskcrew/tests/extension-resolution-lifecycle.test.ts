@@ -9,6 +9,7 @@ import { BUDGET_MS } from "../src/process-ownership.js";
 import { runAgent } from "../src/runner.js";
 import { createScheduler } from "../src/scheduler.js";
 import { createSubagentTool, type ToolContext } from "../src/tool.js";
+import { inspectTasks } from "./support/activity.js";
 import { delegationHome, globalAgentsDir, toolContext, writeAgent, type Home } from "./support/delegation.js";
 import { suiteTimeout } from "./support/ownership.js";
 import { agent, runOptions, startUntilReady } from "./support/run-agent.js";
@@ -186,6 +187,9 @@ it("starts the task clock only after admission to the shared package cache", asy
   expect(first).toMatchObject({ status: "running", startedAt: expect.any(Number) });
   expect(second).toMatchObject({ status: "queued" });
   expect(second).not.toHaveProperty("startedAt");
+  const { screen } = inspectTasks([second!]);
+  expect(screen()).toContain("○ Preparing");
+  expect(screen()).not.toContain("Waiting for a crew member slot.");
   expect(tool.board.list()[1]).toMatchObject({ status: "failed", startedAt: admittedAt });
   expect(resolver).toHaveBeenCalledTimes(2);
 });

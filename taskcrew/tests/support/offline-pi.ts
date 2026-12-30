@@ -15,6 +15,7 @@ interface OfflineOptions {
   extensions: ExtensionFactory[];
   settingsManager?: SettingsManager;
   tools?: string[];
+  excludeTools?: string[];
   resourceLoaderReloadOptions?: NonNullable<
     Parameters<typeof createAgentSessionServices>[0]["resourceLoaderReloadOptions"]
   >;

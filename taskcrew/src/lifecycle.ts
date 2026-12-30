@@ -1,6 +1,6 @@
 import { addAbortListener } from "node:events";
 import { BUDGET_MS } from "./process-ownership.js";
-import { MAX_VIEW_CHARS, type TaskView } from "./renderer.js";
+import { formatTimeout, MAX_VIEW_CHARS, type TaskView } from "./renderer.js";
 import type { RunResult } from "./runner.js";
 import type { createTaskBoard } from "./tool.js";
 import { emptyUsage, type Progress } from "./types.js";
@@ -11,7 +11,9 @@ type ManagedView = TaskView & Required<Pick<TaskView, "kind" | "mode">>;
 
 export interface TaskExecution {
   signal: AbortSignal;
+  onPrepare?(): void;
   onStart(): void;
+  onDispatch?(): void;
   onExecutionEnd(): void;
   onProgress(progress: Progress): void;
   onHistory(history: NonNullable<TaskView["history"]>): void;
@@ -19,12 +21,12 @@ export interface TaskExecution {
 
 interface Work {
   kind: ManagedView["kind"];
-  identity?: Pick<TaskView, "agent" | "task" | "title" | "model" | "thinkingLevel">;
+  identity?: Pick<TaskView, "agent" | "task" | "title" | "model" | "thinkingLevel" | "cwd">;
   run: ((execution: TaskExecution) => Promise<RunResult>) | RunResult;
   deadline?: number;
   timeoutMs?: number;
   moveAfterMs?: number;
-  commandOutput?: TaskView["commandOutput"];
+  commandOutput?: RunResult["commandOutput"];
 }
 
 interface Caller {
@@ -43,6 +45,8 @@ interface Acknowledgement {
 interface ActiveTask {
   final: Promise<RunResult>;
   move(): boolean;
+  activeBatch(): number[];
+  moveTargets(): number[];
   cancel(reason?: unknown): void;
 }
 
@@ -86,16 +90,17 @@ export function createTaskLifecycle({
     };
     const acknowledge = () =>
       respond({ background: true, tasks: tasks.map(({ number, view }) => ({ number, status: view.status })) });
+    const activeBatch = () => tasks.filter(({ number }) => active.has(number)).map(({ number }) => number);
+    const moveTargets = () =>
+      closing ||
+      caller?.aborted ||
+      background ||
+      !tasks.some(({ movable }) => movable) ||
+      tasks.some(({ cancelling }) => cancelling)
+        ? []
+        : activeBatch();
     const move = () => {
-      if (
-        closing ||
-        caller?.aborted ||
-        background ||
-        !tasks.some(({ movable }) => movable) ||
-        tasks.some(({ cancelling }) => cancelling)
-      ) {
-        return false;
-      }
+      if (moveTargets().length === 0) return false;
       background = true;
       detachCaller();
       acknowledge();
@@ -118,6 +123,7 @@ export function createTaskLifecycle({
         task: "",
         ...identity,
         ...(commandOutput && { commandOutput }),
+        ...(timeoutMs !== undefined && { timeoutMs }),
         usage: emptyUsage,
         output: "",
         tools: [],
@@ -127,6 +133,7 @@ export function createTaskLifecycle({
       const controller = new AbortController();
       const { signal } = controller;
       let executionEnded = false;
+      let executionTimeout: string | undefined;
       let clearDeadline: (() => void) | undefined;
       let clearAutoMove: (() => void) | undefined;
       let cleanupTimer: NodeJS.Timeout | undefined;
@@ -142,6 +149,10 @@ export function createTaskLifecycle({
         clearDeadline?.();
         clearAutoMove?.();
         clearTimeout(cleanupTimer);
+        if (executionTimeout) {
+          const error = [executionTimeout, result.error].filter(Boolean).join("\n");
+          result = { ...result, status: "failed", error };
+        }
         if (result.status !== "completed" && result.partialOutput === undefined && view.output) {
           result = { ...result, partialOutput: view.output };
         }
@@ -173,7 +184,7 @@ export function createTaskLifecycle({
           });
         }, cleanupTimeoutMs);
       };
-      active.set(number, { final, move, cancel });
+      active.set(number, { final, move, activeBatch, moveTargets, cancel });
       return {
         number,
         final,
@@ -204,15 +215,19 @@ export function createTaskLifecycle({
               signal.throwIfAborted();
               return run({
                 signal,
+                onPrepare() {
+                  update({ dispatched: false });
+                },
                 onStart() {
                   if (view.status !== "queued" || signal.aborted) return;
                   const startedAt = Date.now();
-                  update({ status: "running", startedAt });
+                  update({ status: "running", startedAt, ...(kind === "agent" && { dispatched: false }) });
                   if (signal.aborted) return;
                   if (timeoutMs !== undefined) {
-                    clearDeadline = atDeadline(startedAt + timeoutMs, () =>
-                      cancel(new DOMException("Command execution timed out.", "TimeoutError")),
-                    );
+                    clearDeadline = atDeadline(startedAt + timeoutMs, () => {
+                      executionTimeout = `Execution timed out after ${formatTimeout(timeoutMs)}.`;
+                      cancel(new DOMException(executionTimeout, "TimeoutError"));
+                    });
                   }
                   if (pendingReceipt) {
                     detachCaller();
@@ -220,6 +235,9 @@ export function createTaskLifecycle({
                   } else if (!background && moveAfterMs !== undefined) {
                     clearAutoMove = atDeadline(startedAt + moveAfterMs, move);
                   }
+                },
+                onDispatch() {
+                  if (active.has(number) && !signal.aborted) update({ dispatched: true });
                 },
                 onExecutionEnd() {
                   executionEnded = true;
@@ -287,6 +305,8 @@ export function createTaskLifecycle({
       if (view?.kind && view.mode) return { ...view, kind: view.kind, mode: view.mode };
     },
     move: (number: number) => active.get(number)?.move() ?? false,
+    activeBatch: (number: number) => active.get(number)?.activeBatch() ?? [],
+    moveTargets: (number: number) => active.get(number)?.moveTargets() ?? [],
     cancel: (number: number) => active.get(number)?.cancel(),
     async wait(number: number): Promise<RunResult> {
       const task = active.get(number);

@@ -1,28 +1,39 @@
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { fauxAssistantMessage, fauxProvider, fauxToolCall, type TranscriptContext } from "@earendil-works/pi-ai";
+import {
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxToolCall,
+  getCurrentSystemPrompt,
+  getCurrentTools,
+  type TranscriptContext,
+} from "@earendil-works/pi-ai";
 import {
   createAgentSessionRuntime,
   InteractiveMode,
   SessionManager,
   SettingsManager,
   type AgentSessionEvent,
+  type ExtensionAPI,
   type ExtensionContext,
   type ExtensionFactory,
   type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
-import { expect, onTestFinished, vi } from "vitest";
+import { expect, onTestFinished, vi, type MockInstance } from "vitest";
 import subagentExtension from "../../index.js";
 import { createTaskLifecycle } from "../../src/lifecycle.js";
 import { createTaskBoard } from "../../src/tool.js";
 import { delegationHome } from "./delegation.js";
+import { ENTER } from "./activity.js";
 import { createOfflineSession, LARGE, memoryTerminal, PARENT_REPLY } from "./display.js";
+import { KEYS } from "./inspection.js";
 import { patient } from "./readiness.js";
 import { shellQuote } from "./shell-quote.js";
 import { writeSettings } from "./settings.js";
+import { within } from "./task-lifecycle.js";
 import { withPendingWork } from "./temp-dir.js";
 
-export const managedCommands = { commands: { permission: "allow" } };
+export const managedCommands = { commands: { enabled: true } };
 
 export async function shellHome(settings: Record<string, unknown> = managedCommands) {
   const home = await delegationHome();
@@ -51,6 +62,7 @@ export async function shellSession(
     sessionManager = SessionManager.inMemory(home.cwd),
     projectTrusted = true,
     tools,
+    excludeTools,
   }: {
     before?: ExtensionFactory[];
     after?: ExtensionFactory[];
@@ -58,11 +70,18 @@ export async function shellSession(
     sessionManager?: SessionManager;
     projectTrusted?: boolean;
     tools?: string[];
+    excludeTools?: string[];
   } = {},
 ) {
   vi.stubEnv("PI_OFFLINE", "1");
   const model = fauxProvider();
   const lifecycle = createTaskLifecycle({ board: createTaskBoard() });
+  const selectors: MockInstance<ExtensionAPI["setActiveTools"]>[] = [];
+  onTestFinished(() => selectors.forEach((spy) => spy.mockRestore()));
+  const taskcrew: ExtensionFactory = (api) => {
+    selectors.push(vi.spyOn(api, "setActiveTools"));
+    return subagentExtension(api, { lifecycle });
+  };
   const runtime = await createAgentSessionRuntime(
     (options) =>
       createOfflineSession(model, {
@@ -70,7 +89,8 @@ export async function shellSession(
         settingsManager: SettingsManager.inMemory({ quietStartup: true }),
         resourceLoaderReloadOptions: { resolveProjectTrust: async () => projectTrusted },
         ...(tools ? { tools } : {}),
-        extensions: [...before, (pi) => subagentExtension(pi, { lifecycle }), ...after],
+        ...(excludeTools ? { excludeTools } : {}),
+        extensions: [...before, taskcrew, ...after],
       }),
     { ...home, sessionManager },
   );
@@ -97,7 +117,7 @@ export async function shellSession(
         return fauxAssistantMessage(PARENT_REPLY);
       },
     ]);
-    return session.prompt(calls.length ? "Make these tool calls." : "Continue the conversation.");
+    return runtime.session.prompt(calls.length ? "Make these tool calls." : "Continue the conversation.");
   }
 
   async function result(id: string) {
@@ -134,7 +154,150 @@ export async function shellSession(
     });
   }
 
-  return { ...screen, close, session, lifecycle, prompt, requests, result, results, command, startCommand };
+  return {
+    ...screen,
+    get selectionWrites() {
+      return selectors.flatMap((spy) => spy.mock.calls.map(([names]) => names));
+    },
+    close,
+    runtime,
+    session,
+    model,
+    lifecycle,
+    prompt,
+    requests,
+    result,
+    results,
+    command,
+    startCommand,
+  };
+}
+
+type ShellPi = Awaited<ReturnType<typeof shellSession>>;
+export const managedTools = ["taskcrew_command", "taskcrew_output"];
+export const commandGuidance = /taskcrew_command[^\n]*foreground|foreground[^\n]*taskcrew_command/i;
+
+export async function modelRequest(pi: ShellPi) {
+  const next = pi.requests.length;
+  await pi.prompt();
+  const { messages } = pi.requests[next]!;
+  return {
+    tools: getCurrentTools(messages)
+      .map(({ name }) => name)
+      .sort(),
+    system: getCurrentSystemPrompt(messages),
+  };
+}
+
+export function expectManagedHidden(request: Awaited<ReturnType<typeof modelRequest>>) {
+  for (const name of managedTools) {
+    expect(request.tools).not.toContain(name);
+    expect(request.system).not.toContain(name);
+  }
+}
+
+export async function expectSelectedTools(pi: ShellPi) {
+  const selected = pi.runtime.session.getActiveToolNames().sort();
+  const request = await modelRequest(pi);
+  expect(request.tools).toEqual(selected);
+  if (selected.includes("taskcrew_command")) expect(request.system).toMatch(commandGuidance);
+  else expect(request.system).not.toContain("taskcrew_command");
+  expect(pi.selectionWrites).toEqual([]);
+}
+
+export const nestedCalls: ExtensionFactory = (api) => {
+  for (const kind of ["command", "output"]) {
+    api.registerTool({
+      name: `nested_${kind}`,
+      label: `Nested ${kind}`,
+      description: `Try the managed ${kind} through Pi.`,
+      parameters: { type: "object" },
+      async execute(_id, input, signal, _update, ctx) {
+        const { result, isError } = await ctx.executeTool(`taskcrew_${kind}`, input, signal ? { signal } : undefined);
+        return { ...result, isError, details: { nested: kind, result: result.details } };
+      },
+    });
+  }
+};
+
+export async function expectManagedRefusals(pi: ShellPi, cwd: string, task: number, retained?: string) {
+  for (const kind of ["command", "output"]) {
+    const input = kind === "command" ? { command: "printf denied > forbidden" } : { task };
+    for (const via of ["taskcrew", "nested"]) {
+      const tool = `${via}_${kind}`;
+      const result = await pi.command(tool, input, `refused-${tool}`);
+      if (via === "nested") expect(result.details).toMatchObject({ nested: kind });
+      expect(result.isError, `${tool}: ${result.text}`).toBe(true);
+      if (retained) expect(JSON.stringify(result)).not.toContain(retained);
+    }
+  }
+  await expect(readFile(join(cwd, "forbidden"))).rejects.toMatchObject({ code: "ENOENT" });
+}
+
+type SettingsTerminal = Pick<ReturnType<typeof memoryTerminal>, "press" | "screen">;
+
+const marker = /^ *[›❯] +/;
+const choice = /^(?:Off|On|Alt\+(?:↓|Down)|Ctrl\+Alt\+B|Custom(?:…|\.\.\.)?|\d+ (?:seconds?|minutes?))(?: |$)/;
+const rowText = (row: string) => row.replace(marker, "").trim();
+const selected = (rows: string[], picking = false) =>
+  rows.findIndex((row) => marker.test(row) && choice.test(rowText(row)) === picking);
+
+export async function selectSetting(pi: SettingsTerminal, label: string, picking = false) {
+  const rows = () => pi.screen().split("\n");
+  const target = new RegExp(`^${label}(?: |$)`);
+  for (let step = 0; step < 13; step++) {
+    const screen = rows();
+    const from = selected(screen, picking);
+    const to = screen.findIndex((row) => target.test(rowText(row)));
+    expect(from, "a selected row").toBeGreaterThanOrEqual(0);
+    expect(to, `a row for ${label}`).toBeGreaterThanOrEqual(0);
+    if (from === to) return;
+    pi.press(from > to ? KEYS.up : KEYS.down);
+    await vi.waitFor(() => {
+      const current = rows();
+      const index = selected(current, picking);
+      expect(index).toBeGreaterThanOrEqual(0);
+      expect(rowText(current[index]!)).not.toBe(rowText(screen[from]!));
+    }, patient);
+  }
+  const screen = rows();
+  expect(rowText(screen[selected(screen, picking)] ?? "")).toMatch(target);
+}
+
+export async function chooseSetting(pi: SettingsTerminal, name: string, value: string) {
+  await selectSetting(pi, name);
+  pi.press(ENTER);
+  await vi.waitFor(() => expect(selected(pi.screen().split("\n"), true)).toBeGreaterThanOrEqual(0), patient);
+  await selectSetting(pi, value, true);
+  pi.press(ENTER);
+  await vi.waitFor(() => expect(selected(pi.screen().split("\n"), true)).toBe(-1), patient);
+}
+
+export async function confirmManagedCommands(pi: SettingsTerminal, choice: "Enable" | "Cancel" | "Escape") {
+  await vi.waitFor(() => expect(pi.screen()).toMatch(/Enable managed commands\?/), patient);
+  expect(pi.screen()).toMatch(/^ *[›❯] +Cancel\b/m);
+  if (choice === "Enable") {
+    pi.press(KEYS.down);
+    await vi.waitFor(() => expect(pi.screen()).toMatch(/^ *[›❯] +Enable\b/m), patient);
+  }
+  pi.press(choice === "Escape" ? KEYS.escape : ENTER);
+  await vi.waitFor(() => expect(pi.screen()).not.toContain("Enable managed commands?"), patient);
+}
+
+export async function setManagedCommands(pi: ShellPi, value: "Off" | "On") {
+  await withPendingWork(async (track) => {
+    let closed = false;
+    const panel = track(pi.session.prompt("/taskcrew settings"), () => (closed ? undefined : pi.close()));
+    const heading = /TASKCREW +Settings\b/;
+    await vi.waitFor(() => expect(pi.screen()).toMatch(heading), patient);
+    await chooseSetting(pi, "Managed commands", value);
+    if (value === "On") await confirmManagedCommands(pi, "Enable");
+    await vi.waitFor(() => expect(pi.screen()).toMatch(new RegExp(`Managed commands +${value}\\b`)), patient);
+    pi.press(KEYS.escape);
+    await within(panel, "closing TaskCrew settings");
+    closed = true;
+    await vi.waitFor(() => expect(pi.screen()).not.toMatch(heading), patient);
+  });
 }
 
 export const shellCommand = (...args: string[]) => [process.execPath, ...args].map(shellQuote).join(" ");

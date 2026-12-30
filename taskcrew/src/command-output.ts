@@ -22,7 +22,8 @@ export interface CommandOutputInfo {
 }
 
 export function commandOutputNotice(info: CommandOutputInfo): string {
-  if (info.gap) return "Output truncated; there is a gap between the temporary log and recent output.";
+  if (info.gap)
+    return "Output truncated; earlier output is unavailable in the gap between the temporary log and recent output.";
   if (info.missing) return "Output truncated; earlier output is unavailable.";
   return info.truncated ? "Output truncated here; earlier output is available from the temporary log." : "";
 }

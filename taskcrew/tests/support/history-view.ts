@@ -24,7 +24,8 @@ export async function openList(pi: Pi): Promise<string> {
   return INSPECTED.test(viewIn(pi)) ? press(pi, "l") : viewIn(pi);
 }
 
-export const numbersIn = (list: string): string[] => list.match(/#\d+/g) ?? [];
+/** Ignore the selected task's number in the background and cancellation hints. */
+export const numbersIn = (list: string): string[] => [...list.matchAll(/^[› ]*(#\d+)\b/gm)].map((match) => match[1]!);
 
 /** Inspects the task with this number, whichever scope of the list it is in. */
 export async function openTask(pi: Pi, number: number): Promise<string> {

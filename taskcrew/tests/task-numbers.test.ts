@@ -3,7 +3,7 @@ import { SessionManager, type ExtensionFactory } from "@earendil-works/pi-coding
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import taskcrew from "../index.js";
 import { NUMBERS_ENTRY } from "../src/transcript.js";
-import { inspectTasks } from "./support/activity.js";
+import { dispatchRuns, inspectTasks } from "./support/activity.js";
 import { answerRuns, completed } from "./support/delegation.js";
 import {
   blockTask,
@@ -47,8 +47,9 @@ describe("the number of a task", { timeout: 20_000 }, () => {
     await finishAll(session.pi);
 
     const ran = ["scout", TITLE, "scout", "#2", "scout", "#3"];
+    const results = ["#1", "scout", TITLE, "#2", "scout", "#3", "scout"];
     await liveAndResumed(session, async (shown) => {
-      expect(labelsIn((await shown.panes()).conversation)).toEqual(["scout", ...ran, ...ran]);
+      expect(labelsIn((await shown.panes()).conversation)).toEqual(["scout", ...ran, ...results]);
     });
   });
 
@@ -62,13 +63,14 @@ describe("the number of a task", { timeout: 20_000 }, () => {
       const pi = await openPi(await scoutHome(), options);
       pi.hideSpinner();
       await pi.delegate([skipped, billing, cache, docs], 3);
+      dispatchRuns(pi);
 
       const ran = ["scout", "#1", "scout", "#2", "scout", "#3"];
       const { conversation, live } = await pi.panes();
       expect(labelsIn(conversation)).toEqual([skipped.agent, ...ran]);
       // A small terminal has no room for all three tasks, so any of them may be left out, but not all.
-      if (options.size === SMALL) expect(labelsIn(live).join(" ")).toMatch(/^(?:(scout #[1-3])(?!.*\1)(?: |$))+$/);
-      else expect(labelsIn(live)).toEqual(["scout", "#3", "scout", "#2", "scout", "#1"]);
+      if (options.size === SMALL) expect(labelsIn(live).join(" ")).toMatch(/^(?:(#[1-3] scout)(?!.*\1)(?: |$))+$/);
+      else expect(labelsIn(live)).toEqual(["#3", "scout", "#2", "scout", "#1", "scout"]);
 
       const clears = pi.scrollbackClears();
       await finishAll(pi);
@@ -76,7 +78,7 @@ describe("the number of a task", { timeout: 20_000 }, () => {
       expect(pi.scrollbackClears()).toBe(clears);
       const labels = labelsIn((await pi.panes()).conversation);
       expect(labels.slice(0, 1 + ran.length)).toEqual([skipped.agent, ...ran]);
-      expect(labels.slice(-ran.length)).toEqual(ran);
+      expect(labels.slice(-ran.length)).toEqual(["#1", "scout", "#2", "scout", "#3", "scout"]);
     },
   );
 
@@ -105,6 +107,7 @@ describe("the number of a task", { timeout: 20_000 }, () => {
     async function decide() {
       decision.open();
       await delegated;
+      dispatchRuns(pi);
     }
     return { pi, decide };
   }
@@ -169,7 +172,7 @@ describe("the number of a task", { timeout: 20_000 }, () => {
 
     const { conversation, live } = await pi.panes();
     expect(labelsIn(conversation)).toEqual(numbered);
-    expect(labelsIn(live)).toEqual(["scout", "#2", "scout", "#1"]);
+    expect(labelsIn(live)).toEqual(["#2", "scout", "#1", "scout"]);
   });
 
   it("is that of its own call in a resumed session although the calls share an ID", async () => {
@@ -178,7 +181,8 @@ describe("the number of a task", { timeout: 20_000 }, () => {
     await finishAll(pi);
 
     const numbered = ["scout", "#1", "scout", "#2"];
-    expect(labelsIn((await (await resume()).panes()).conversation)).toEqual([...numbered, ...numbered]);
+    const results = ["#1", "scout", "#2", "scout"];
+    expect(labelsIn((await (await resume()).panes()).conversation)).toEqual([...numbered, ...results]);
   });
 
   it.each(["direct", "nested"])(
@@ -238,12 +242,12 @@ describe("the number of a task", { timeout: 20_000 }, () => {
     await pi.ask("Carry on.");
 
     const resumed = await resume();
-    expect(labelsIn((await resumed.panes()).conversation)).toEqual(["scout", "#1", "scout", "#1"]);
+    expect(labelsIn((await resumed.panes()).conversation)).toEqual(["scout", "#1", "#1", "scout"]);
     await resumed.delegate([cache]);
 
     const { conversation, live } = await resumed.panes();
-    expect(labelsIn(conversation)).toEqual(["scout", "#1", "scout", "#1", "scout", "#3"]);
-    expect(labelsIn(live)).toEqual(["scout", "#3"]);
+    expect(labelsIn(conversation)).toEqual(["scout", "#1", "#1", "scout", "scout", "#3"]);
+    expect(labelsIn(live)).toEqual(["#3", "scout"]);
   });
 });
 

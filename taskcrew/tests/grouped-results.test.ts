@@ -1,6 +1,11 @@
+import { join } from "node:path";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
 import type { RunResult } from "../src/runner.js";
-import { completed, failed } from "./support/delegation.js";
+import { describeNumbers, NUMBERS_ENTRY } from "../src/transcript.js";
+import { requestText } from "./support/background-conversation.js";
+import { answerRuns, completed, failed, globalAgentsDir, writeAgent } from "./support/delegation.js";
 import {
   answerTo,
   countsIn,
@@ -8,14 +13,90 @@ import {
   onlyGroup,
   openPiRunning,
   overlappingCalls,
+  rewriteResults,
   rowsOf,
   scout,
   sequence,
   shownGroups,
   tasks,
 } from "./support/display.js";
+import { suiteTimeout } from "./support/ownership.js";
+import { patient } from "./support/readiness.js";
+import { resultFor } from "./support/saved-child.js";
+import { shellHome, shellSession } from "./support/shell-session.js";
 
 vi.mock("../src/runner.js");
+
+const command = (command: string) => fauxToolCall("taskcrew_command", { command });
+
+it("groups commands around a crew reply in call order without restoring filtered output", suiteTimeout, async () => {
+  const home = await shellHome();
+  await writeAgent(globalAgentsDir(home), "scout");
+  answerRuns(() => completed("Review ready"));
+  const sessionManager = SessionManager.create(home.cwd, join(home.agentDir, "sessions"));
+  const filter = rewriteResults("message_end", (text) => (text.includes("private output") ? "Filtered result" : text));
+  const pi = await shellSession(home, { sessionManager, after: [filter] });
+  pi.resize({ columns: 110, rows: 44 });
+  await pi.prompt(
+    command("printf 'private %s' output"),
+    fauxToolCall("subagent", scout("Check cart")),
+    command("exit 7"),
+  );
+  const request = requestText(pi.requests.at(-1)!);
+  expect(request).toContain("Filtered result");
+  expect(request).not.toMatch(/TASKCREW  Results|private output/);
+  expect(request).toMatch(/Review ready[\s\S]*Command #\d+ failed .*exit code 7/);
+  const check = (text: string) => {
+    expect(text.match(/TASKCREW +Results/g)).toHaveLength(1);
+    expect(text).toContain("2 completed · 1 failed");
+    const rows = ["Filtered result", "Review ready", "exit code 7"];
+    expect(sequence(text, rows)).toEqual(rows);
+    expect(text).not.toContain("private output");
+    expect(text.match(/(?:Completed|Failed) #\d+ +(?:Command|Crew)/g)).toHaveLength(3);
+  };
+  await vi.waitFor(() => check(pi.screen()), patient);
+  await pi.prompt();
+  await vi.waitFor(() => expect(pi.screen()).toContain("Continue the conversation."), patient);
+  check(pi.screen());
+  await pi.close();
+  const resumed = await shellSession(home, { sessionManager: SessionManager.open(sessionManager.getSessionFile()!) });
+  await vi.waitFor(() => check(resumed.history()), patient);
+});
+
+it.each([60, 110])("recovers one command group and a separate receipt in %i columns", suiteTimeout, async (columns) => {
+  const home = await shellHome({});
+  const sessionManager = SessionManager.inMemory(home.cwd);
+  const calls = [command("echo '  '\nid"), command("sleep 5"), command("pwd")];
+  const replyId = sessionManager.appendMessage(fauxAssistantMessage(calls, { stopReason: "toolUse" }));
+  for (const [position, call] of calls.entries()) {
+    const number = position + 1;
+    const background = number === 2;
+    sessionManager.appendCustomEntry(
+      NUMBERS_ENTRY,
+      describeNumbers({ replyId, position }, [number], background, String(call.arguments.command)),
+    );
+    const details = background
+      ? { background, tasks: [{ number, status: "running" }] }
+      : { task: number, status: "completed" };
+    const text = background ? JSON.stringify(details) : number === 1 ? "Command #1 completed.\nExcerpt 1" : "Excerpt 3";
+    sessionManager.appendMessage(resultFor(call.id, call.name, { details, content: [{ type: "text", text }] }));
+  }
+  const pi = await shellSession(home, { sessionManager });
+  pi.resize({ columns, rows: 44 });
+  const check = () => {
+    const text = pi.screen();
+    expect(text.match(/TASKCREW +Results/g)).toHaveLength(1);
+    expect(text).toContain("2 completed");
+    expect(text.match(/Started in background · #2/g)).toHaveLength(1);
+    expect(text.match(/echo '  ' ↵ id/g)).toHaveLength(2);
+    expect(sequence(text, ["Excerpt 1", "Excerpt 3"])).toEqual(["Excerpt 1", "Excerpt 3"]);
+    expect(text).not.toContain('"background":true');
+  };
+  await vi.waitFor(check, patient);
+  await pi.prompt();
+  await vi.waitFor(() => expect(pi.screen()).toContain("Continue the conversation."), patient);
+  check();
+});
 
 const longReply = (topic: string) => [
   `${topic} summary`,

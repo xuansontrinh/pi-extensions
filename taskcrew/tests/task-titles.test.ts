@@ -125,6 +125,7 @@ describe("the title of a task", { timeout: 20_000 }, () => {
 
 describe("tasks without a title", { timeout: 20_000 }, () => {
   const labels = (...numbers: number[]) => numbers.flatMap((number) => ["scout", `#${number}`]);
+  const numberedRows = (...numbers: number[]) => numbers.flatMap((number) => [`#${number}`, "scout"]);
   const labelsIn = (text: string) => sequence(text, ["scout", "#\\d+", ...tasks]);
   /** The inspector can repeat the agent and the number, as the title and next to the model. */
   const inspectedIn = (screen: string) => [...new Set(labelsIn(screen))];
@@ -133,25 +134,25 @@ describe("tasks without a title", { timeout: 20_000 }, () => {
     const views = tasks.map((task, index) => taskView({ id: String(index + 1), task }));
     const rows = renderLive(views, { now: NOW, rows: 10, width }).map((row) => row.slice(0, width));
 
-    expect(labelsIn(plain(rows))).toEqual(labels(4, 3, 2, 1));
+    expect(labelsIn(plain(rows))).toEqual(numberedRows(4, 3, 2, 1));
   });
 
   it("keep their agent and number everywhere, through single calls, a later batch and a resumed session", async () => {
     const { pi, resume } = await openSavedPi();
     const [first, second, third, fourth] = tasks.map(scout);
     const turns = [
-      { calls: [first!, second!], numbered: labels(1, 2), newestFirst: labels(2, 1) },
-      { calls: [{ tasks: [third!, fourth!] }], numbered: labels(3, 4), newestFirst: labels(4, 3) },
+      { calls: [first!, second!], numbers: [1, 2] },
+      { calls: [{ tasks: [third!, fourth!] }], numbers: [3, 4] },
     ];
     const shown: string[] = [];
-    for (const { calls, numbered, newestFirst } of turns) {
+    for (const { calls, numbers } of turns) {
       await pi.delegate(calls, pi.runs.length + 2);
       const { conversation, live } = await pi.panes();
-      expect(labelsIn(live)).toEqual(newestFirst);
-      expect(labelsIn(conversation)).toEqual([...shown, ...numbered]);
+      expect(labelsIn(live)).toEqual(numberedRows(...numbers.toReversed()));
+      expect(labelsIn(conversation)).toEqual([...shown, ...labels(...numbers)]);
       for (const run of pi.runs.slice(-2)) run.finish(completed("Done"));
       await pi.parentReplied();
-      shown.push(...numbered, ...numbered);
+      shown.push(...labels(...numbers), ...numberedRows(...numbers));
     }
 
     pi.command("/taskcrew");
@@ -171,14 +172,14 @@ describe("tasks without a title", { timeout: 20_000 }, () => {
     const resumed = await resume();
     expect(labelsIn((await resumed.panes()).conversation)).toEqual(shown);
     await resumed.delegate([first!]);
-    expect(labelsIn((await resumed.panes()).live)).toEqual(labels(5));
+    expect(labelsIn((await resumed.panes()).live)).toEqual(numberedRows(5));
     resumed.command("/taskcrew");
     await resumed.settle();
     expect(inspectedIn(resumed.screen())).toEqual(labels(5));
     resumed.press(KEYS.escape);
     resumed.runs[0]!.finish(completed("Done"));
     await resumed.parentReplied();
-    expect(labelsIn((await resumed.panes()).conversation)).toEqual([...shown, ...labels(5, 5)]);
+    expect(labelsIn((await resumed.panes()).conversation)).toEqual([...shown, ...labels(5), ...numberedRows(5)]);
   });
 
   it("show their instructions in the inspector only after P, at once and to the end, however long the output", () => {

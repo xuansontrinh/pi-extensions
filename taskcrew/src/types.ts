@@ -17,15 +17,19 @@ export interface BoardSettings {
   order: (typeof BOARD_ORDERS)[number];
 }
 
-export const COMMAND_PERMISSIONS = ["off", "ask", "allow"] as const;
+export const COMMAND_TOOL = "taskcrew_command";
 
 export interface CommandSettings {
-  permission: (typeof COMMAND_PERMISSIONS)[number];
+  enabled: boolean;
   autoBackgroundSeconds: "off" | number;
 }
 
+export const BACKGROUND_SHORTCUTS = ["alt+down", "ctrl+alt+b", "off"] as const;
+export type BackgroundShortcut = (typeof BACKGROUND_SHORTCUTS)[number];
+
 export interface SubagentConfig {
   commands: CommandSettings;
+  backgroundShortcut: BackgroundShortcut;
   maxConcurrency: number;
   maxBatchSize: number;
   history: {

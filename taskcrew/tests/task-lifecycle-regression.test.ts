@@ -1,5 +1,5 @@
 import { getEventListeners } from "node:events";
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { DEFAULT_CONFIG } from "../src/config.js";
 import { createTaskLifecycle } from "../src/lifecycle.js";
 import { createScheduler } from "../src/scheduler.js";
@@ -12,6 +12,7 @@ import {
   toolContext,
   writeAgent,
 } from "./support/delegation.js";
+import { boardRows, headerOf } from "./support/layout.js";
 import { holdTask } from "./support/task-lifecycle.js";
 import { withPendingWork } from "./support/temp-dir.js";
 
@@ -28,6 +29,37 @@ it.each([
   await expect(response).resolves.toMatchObject({ status: "cancelled" });
   expect(run).not.toHaveBeenCalled();
   expect(lifecycle.inspect(number)).not.toHaveProperty("startedAt");
+});
+
+it.each(["foreground", "moved", "background"])("counts a %s command timeout as a failure", async (mode) => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  onTestFinished(() => {
+    vi.useRealTimers();
+  });
+  const board = createTaskBoard();
+  const lifecycle = createTaskLifecycle({ board });
+  await withPendingWork(async (track) => {
+    const options = { kind: "shell" as const, background: mode === "background", timeoutMs: 600_000 };
+    const task = holdTask(track, lifecycle, options);
+    const run = await task.execution();
+    run.onStart();
+    run.onProgress({ output: "partial", tools: [], usage: completed("").usage });
+    await vi.advanceTimersByTimeAsync(options.timeoutMs - 1);
+    expect(run.signal.aborted).toBe(false);
+    if (mode === "moved") expect(lifecycle.move(task.number)).toBe(true);
+    if (mode !== "foreground") await expect(task.response).resolves.toMatchObject({ background: true });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(run.signal.aborted).toBe(true);
+    task.release();
+    const result = await task.final;
+    expect(result).toMatchObject({
+      status: "failed",
+      error: "Execution timed out after 10m.",
+      partialOutput: "partial",
+    });
+    if (mode === "foreground") await expect(task.response).resolves.toEqual(result);
+    expect(headerOf(boardRows(board.list()))).toContain("1 failed");
+  });
 });
 
 it("reports a thrown execution failure and detaches the caller's abort listener", async () => {

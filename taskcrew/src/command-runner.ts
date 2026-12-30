@@ -108,12 +108,7 @@ export async function runCommand(
         return failed(
           `Could not confirm that the command's processes stopped; they may still be running: ${outcome.terminationFailure.message}`,
         );
-      if (signal.aborted)
-        return {
-          ...partial,
-          status: "cancelled",
-          ...(signal.reason?.name === "TimeoutError" && { error: signal.reason.message as string }),
-        };
+      if (signal.aborted) return { ...partial, status: "cancelled" };
       if (startupTimedOut) return failed("Could not confirm owned command launch within the startup deadline.");
       if (outcome.launchError)
         return failed(`Could not safely launch the command with process ownership: ${outcome.launchError.message}`);

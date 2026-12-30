@@ -6,14 +6,15 @@ import { setTimeout as delay } from "node:timers/promises";
 import { isRecord } from "./events.js";
 import { ownDirectory, secureDirectory, stageReplacement, verifySettings } from "./history.js";
 import { errorCode } from "./process-ownership.js";
-import { BOARD_LIMITS, BOARD_MODES, BOARD_ORDERS, COMMAND_PERMISSIONS, type SubagentConfig } from "./types.js";
+import { BACKGROUND_SHORTCUTS, BOARD_LIMITS, BOARD_MODES, BOARD_ORDERS, type SubagentConfig } from "./types.js";
 
 export const DEFAULT_CONFIG: SubagentConfig = {
   maxConcurrency: 4,
   maxBatchSize: 8,
   history: { enabled: false, retentionDays: 14 },
   board: { mode: "compact", maxTasks: "auto", order: "active" },
-  commands: { permission: "off", autoBackgroundSeconds: "off" },
+  commands: { enabled: false, autoBackgroundSeconds: "off" },
+  backgroundShortcut: "alt+down",
 };
 
 /** Only the settings to change, also within a group. */
@@ -70,17 +71,33 @@ function toConfig(filePath: string, settings: Record<string, unknown>, problem: 
     throw refusal(setting, `one of ${choices.map((choice) => JSON.stringify(choice)).join(", ")}`, value);
   }
 
-  const { maxConcurrency, maxBatchSize, history, board, commands } = { ...DEFAULT_CONFIG, ...settings };
+  const { maxConcurrency, maxBatchSize, history, board, commands, backgroundShortcut } = {
+    ...DEFAULT_CONFIG,
+    ...settings,
+  };
   if (!isRecord(history)) throw refusal("history", "a JSON object", history);
   if (!isRecord(board)) throw refusal("board", "a JSON object", board);
   if (!isRecord(commands)) throw refusal("commands", "a JSON object", commands);
   const { enabled, retentionDays } = { ...DEFAULT_CONFIG.history, ...history };
   const { mode, maxTasks, order } = { ...DEFAULT_CONFIG.board, ...board };
-  const { permission, autoBackgroundSeconds } = { ...DEFAULT_CONFIG.commands, ...commands };
+  const { enabled: commandsEnabled, autoBackgroundSeconds } = { ...DEFAULT_CONFIG.commands, ...commands };
   if (typeof enabled !== "boolean") throw refusal("history.enabled", "true or false", enabled);
+  if (typeof commandsEnabled !== "boolean") throw refusal("commands.enabled", "true or false", commandsEnabled);
+  if (
+    autoBackgroundSeconds !== "off" &&
+    (typeof autoBackgroundSeconds !== "number" ||
+      !Number.isSafeInteger(autoBackgroundSeconds) ||
+      autoBackgroundSeconds < 1)
+  )
+    throw refusal(
+      "commands.autoBackgroundSeconds",
+      '"off" or a positive whole number of seconds',
+      autoBackgroundSeconds,
+    );
   return {
     maxConcurrency: positiveInteger("maxConcurrency", maxConcurrency),
     maxBatchSize: positiveInteger("maxBatchSize", maxBatchSize),
+    backgroundShortcut: oneOf("backgroundShortcut", BACKGROUND_SHORTCUTS, backgroundShortcut),
     history: {
       enabled,
       retentionDays: positiveInteger("history.retentionDays", retentionDays),
@@ -92,29 +109,35 @@ function toConfig(filePath: string, settings: Record<string, unknown>, problem: 
       order: oneOf("board.order", BOARD_ORDERS, order),
     },
     commands: {
-      permission: oneOf("commands.permission", COMMAND_PERMISSIONS, permission),
-      autoBackgroundSeconds:
-        autoBackgroundSeconds === "off"
-          ? "off"
-          : positiveInteger("commands.autoBackgroundSeconds", autoBackgroundSeconds),
+      enabled: commandsEnabled,
+      autoBackgroundSeconds,
     },
   };
 }
 
+export interface SettingsSource {
+  agentDir: string;
+  onUntrusted?: ((problem: string) => void) | undefined;
+}
+
 /** Rejects unless the settings can be shown and changed. */
-export async function readConfig({ agentDir }: { agentDir: string }): Promise<SubagentConfig> {
+export async function readConfig({ agentDir, onUntrusted }: SettingsSource): Promise<SubagentConfig> {
   const filePath = settingsFile(agentDir);
   if (!(await hasSettings(filePath))) return { ...DEFAULT_CONFIG };
   const problem = await verifySettings(filePath).then(
     () => undefined,
-    (error: Error) => error.message,
+    (error: Error) => {
+      // A later parse error must not hide a trust refusal.
+      onUntrusted?.(error.message);
+      return error.message;
+    },
   );
   await refuseSpecialFile(filePath);
   return toConfig(filePath, parseSettings(filePath, await readFile(filePath, "utf8")), problem);
 }
 
 /** For running tasks, which do not need the settings if these are obstructed. */
-export async function loadConfig(options: { agentDir: string }): Promise<SubagentConfig> {
+export async function loadConfig(options: SettingsSource): Promise<SubagentConfig> {
   try {
     return await readConfig(options);
   } catch (error) {

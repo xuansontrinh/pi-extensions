@@ -1,27 +1,29 @@
 import { join } from "node:path";
-import { getCurrentSystemPrompt, getCurrentTools } from "@earendil-works/pi-ai";
 import { SessionManager, type ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { expect, it, vi } from "vitest";
-import { openPi } from "./support/display.js";
+import { observeConversation, waitForCompletion } from "./support/background-conversation.js";
 import { suiteTimeout } from "./support/ownership.js";
+import { patient } from "./support/readiness.js";
 import { writeSettings } from "./support/settings.js";
-import { managedCommands, shellHome, shellSession } from "./support/shell-session.js";
+import {
+  commandGuidance,
+  expectManagedHidden,
+  expectManagedRefusals,
+  expectReceipt,
+  expectSelectedTools,
+  heldCommand,
+  managedCommands,
+  managedTools,
+  modelRequest,
+  nestedCalls,
+  setManagedCommands,
+  shellHome,
+  shellSession,
+} from "./support/shell-session.js";
+import { within } from "./support/task-lifecycle.js";
+import { withPendingWork } from "./support/temp-dir.js";
 
 vi.mock("../src/runner.js");
-
-const managed = ["taskcrew_command", "taskcrew_output"];
-const commandGuidance = /taskcrew_command[^\n]*foreground|foreground[^\n]*taskcrew_command/i;
-
-async function modelRequest(pi: Awaited<ReturnType<typeof shellSession>>) {
-  await pi.prompt();
-  const { messages } = pi.requests.at(-1)!;
-  return {
-    tools: getCurrentTools(messages)
-      .map(({ name }) => name)
-      .sort(),
-    system: getCurrentSystemPrompt(messages),
-  };
-}
 
 it.each([
   ["live", "before"],
@@ -29,52 +31,49 @@ it.each([
   ["per-turn", "before"],
   ["per-turn", "after"],
 ] as const)(
-  "keeps the model request read-only with a %s selection made %s TaskCrew",
+  "preserves read-only and read-and-Bash requests with a %s selection made %s TaskCrew",
   suiteTimeout,
   async (selection, order) => {
+    let selected: string[];
     const restrict: ExtensionFactory = (pi) => {
       pi.on("before_agent_start", ({ systemPromptOptions }) => {
-        if (selection === "live") pi.setActiveTools(["read"]);
-        else systemPromptOptions.selectedTools = ["read"];
+        if (selection === "live") pi.setActiveTools([...selected]);
+        else systemPromptOptions.selectedTools = [...selected];
       });
     };
     const pi = await shellSession(await shellHome(), { [order]: [restrict] });
-    expect(pi.session.getActiveToolNames()).toEqual(expect.arrayContaining(["read", "bash", "edit", ...managed]));
-
-    const request = await modelRequest(pi);
-    expect(request.tools).toEqual(["read"]);
-    expect(request.system).not.toContain("taskcrew_command");
-    if (selection === "live") expect(pi.session.getActiveToolNames()).toEqual(["read"]);
+    const active = pi.session.getActiveToolNames();
+    expect(active).toEqual(expect.arrayContaining(["read", "bash", "edit", ...managedTools]));
+    for (selected of [["read"], ["read", "bash"]]) {
+      pi.session.setActiveToolsByName(active);
+      const request = await modelRequest(pi);
+      expect(request.tools).toEqual([...selected].sort());
+      expectManagedHidden(request);
+      expect(pi.session.getActiveToolNames()).toEqual(selected);
+    }
+    expect(pi.selectionWrites).toEqual([]);
   },
 );
 
 it.each(["startup", "resume"])(
-  "offers eligible managed tools on %s of a session saved before activation",
+  "follows Pi's selection on %s of a session saved before activation",
   suiteTimeout,
   async (event) => {
-    const home = await shellHome({ commands: { permission: "off" } });
+    const home = await shellHome({ commands: { enabled: false } });
     const sessionManager = SessionManager.create(home.cwd, join(home.agentDir, "sessions"));
     const original = await shellSession(home, { sessionManager });
     original.session.setActiveToolsByName(original.session.getActiveToolNames().filter((name) => name !== "edit"));
     const previous = await modelRequest(original);
     expect(previous.tools).toContain("bash");
     expect(previous.tools).not.toContain("edit");
-    for (const name of managed) expect(previous.tools).not.toContain(name);
+    expectManagedHidden(previous);
     await original.close();
 
     const file = sessionManager.getSessionFile()!;
     await writeSettings(home.agentDir, managedCommands);
-    const expected = [...previous.tools, ...managed].sort();
-    if (event === "startup") {
-      const opened = await shellSession(home, { sessionManager: SessionManager.open(file) });
-      const request = await modelRequest(opened);
-      expect(request.tools).toEqual(expected);
-      expect(request.system).toMatch(commandGuidance);
-    } else {
-      const pi = await openPi(home);
-      expect(await pi.runtime.switchSession(file)).toEqual({ cancelled: false });
-      expect(pi.runtime.session.getActiveToolNames().sort()).toEqual(expected);
-    }
+    const pi = await shellSession(home, event === "startup" ? { sessionManager: SessionManager.open(file) } : {});
+    if (event === "resume") expect(await pi.runtime.switchSession(file)).toEqual({ cancelled: false });
+    await expectSelectedTools(pi);
   },
 );
 
@@ -82,102 +81,144 @@ it.each([
   { transition: "tree", reload: false, readOnly: false },
   { transition: "tree and reload", reload: true, readOnly: false },
   { transition: "tree and reload under a live read-only policy", reload: true, readOnly: true },
-])(
-  "respects current tool eligibility and guidance on a turn predating activation after $transition",
-  suiteTimeout,
-  async ({ reload, readOnly }) => {
-    const home = await shellHome({ commands: { permission: "off" } });
-    const sessionManager = SessionManager.inMemory(home.cwd);
-    let restricted = false;
-    const policy: ExtensionFactory = (pi) => {
-      const limit = () => {
-        if (restricted) pi.setActiveTools(["read"]);
-      };
-      pi.on("session_tree", limit);
-      pi.on("session_start", limit);
+])("follows Pi on a turn predating activation after $transition", suiteTimeout, async ({ reload, readOnly }) => {
+  const home = await shellHome({ commands: { enabled: false } });
+  const sessionManager = SessionManager.inMemory(home.cwd);
+  let restricted = false;
+  const policy: ExtensionFactory = (pi) => {
+    const limit = () => {
+      if (restricted) pi.setActiveTools(["read"]);
     };
-    const pi = await shellSession(home, { sessionManager, before: [policy] });
-    pi.session.setActiveToolsByName(pi.session.getActiveToolNames().filter((name) => name !== "edit"));
-    const previous = await modelRequest(pi);
-    const preActivation = sessionManager.getLeafId()!;
-    for (const name of managed) expect(previous.tools).not.toContain(name);
-    expect(previous.system).not.toContain("taskcrew_command");
+    pi.on("session_tree", limit);
+    pi.on("session_start", limit);
+  };
+  const pi = await shellSession(home, { sessionManager, before: [policy] });
+  const selected = ["read", "bash", ...managedTools];
+  pi.session.setActiveToolsByName(selected);
+  const previous = await modelRequest(pi);
+  const preActivation = sessionManager.getLeafId()!;
+  expectManagedHidden(previous);
 
-    await writeSettings(home.agentDir, managedCommands);
-    await pi.session.reload();
-    const expected = [...previous.tools, ...managed].sort();
-    expect((await modelRequest(pi)).tools).toEqual(expected);
-
-    restricted = readOnly;
-    await pi.session.navigateTree(preActivation);
-    if (reload) await pi.session.reload();
-    const request = await modelRequest(pi);
-    expect(request.tools).toEqual(readOnly ? ["read"] : expected);
-    if (readOnly) expect(request.system).not.toContain("taskcrew_command");
-    else expect(request.system).toMatch(commandGuidance);
-  },
-);
+  await setManagedCommands(pi, "On");
+  expect((await modelRequest(pi)).tools).toEqual([...selected].sort());
+  restricted = readOnly;
+  await pi.session.navigateTree(preActivation);
+  if (reload) await pi.session.reload();
+  await expectSelectedTools(pi);
+  if (readOnly) expect(pi.session.getActiveToolNames()).toEqual(["read"]);
+});
 
 it(
-  "withdraws managed tools on reload with Off and restores only policy-suspended tools with Allow",
+  "applies Off and On immediately, preserving explicit removals and the output and completion of an existing task",
   suiteTimeout,
   async () => {
     const home = await shellHome();
-    const pi = await shellSession(home);
-    const { tools: initial } = await modelRequest(pi);
-    expect(initial).toEqual(expect.arrayContaining(managed));
+    const observed = observeConversation();
+    const pi = await shellSession(home, { after: [observed.extension, nestedCalls] });
+    const initial = await modelRequest(pi);
+    expect(initial.tools).toEqual(expect.arrayContaining(managedTools));
+    expect(initial.system).toMatch(commandGuidance);
 
-    const withoutOutput = initial.filter((name) => name !== "taskcrew_output");
-    pi.session.setActiveToolsByName(withoutOutput);
-    await writeSettings(home.agentDir, { commands: { permission: "off" } });
-    await pi.session.reload();
-    const native = initial.filter((name) => !managed.includes(name));
-    expect((await modelRequest(pi)).tools).toEqual(native);
+    const restricted = initial.tools.filter((name) => name !== "edit");
+    pi.session.setActiveToolsByName(restricted);
+    const work = heldCommand(home.cwd, "off", "console.log('Checking cart');", "console.log('Cart checks complete.');");
+    const cancel = heldCommand(home.cwd, "cancel", "console.log('Can still cancel');");
+    await withPendingWork(async (track) => {
+      const start = (command: string, id: string, release: () => Promise<void>) =>
+        pi.startCommand(track, "taskcrew_command", { command, background: true }, id, release);
+      const turn = start(work.command, "work", work.release);
+      const task = expectReceipt(await pi.result("work"));
+      await within(turn, "the parent reply while the first command runs");
+      const other = start(cancel.command, "cancel", cancel.release);
+      const cancelledTask = expectReceipt(await pi.result("cancel"));
+      await within(other, "the parent reply while both commands run");
+      await vi.waitFor(() => expect(pi.lifecycle.inspect(task)?.output).toContain("Checking cart"), patient);
+      const final = track(pi.lifecycle.wait(task), work.release);
+      const cancelled = track(pi.lifecycle.wait(cancelledTask), cancel.release);
 
-    await writeSettings(home.agentDir, managedCommands);
-    await pi.session.reload();
-    expect((await modelRequest(pi)).tools).toEqual(withoutOutput);
+      await setManagedCommands(pi, "Off");
+      const off = await modelRequest(pi);
+      expect(off.tools).toEqual(restricted.filter((name) => !managedTools.includes(name)));
+      expectManagedHidden(off);
+      expect.soft(pi.session.getActiveToolNames().sort()).toEqual(restricted);
+      await expectManagedRefusals(pi, home.cwd, task, "Checking cart");
+      expect(pi.lifecycle.inspect(task)).toMatchObject({
+        status: "running",
+        output: expect.stringContaining("Checking cart"),
+      });
+      pi.lifecycle.cancel(cancelledTask);
+      await expect(within(cancelled, "cancellation while Off")).resolves.toMatchObject({ status: "cancelled" });
+      await work.release();
+      await expect(within(final, "command finishing while Off")).resolves.toMatchObject({ status: "completed" });
+      await waitForCompletion(observed, "Cart checks complete.");
+      await within(pi.session.waitForIdle(), "settling the completion turn");
+
+      await setManagedCommands(pi, "On");
+      const on = await modelRequest(pi);
+      expect(on.tools).toEqual(restricted);
+      expect(on.system).toMatch(commandGuidance);
+      expect(await pi.command("taskcrew_output", { task }, "visible-output")).toMatchObject({
+        isError: false,
+        text: expect.stringContaining("Checking cart"),
+      });
+
+      const explicitlyRemoved = restricted.filter((name) => name !== "taskcrew_output");
+      pi.session.setActiveToolsByName(explicitlyRemoved);
+      await setManagedCommands(pi, "Off");
+      await setManagedCommands(pi, "On");
+      expect((await modelRequest(pi)).tools).toEqual(explicitlyRemoved);
+      expect(await pi.command("taskcrew_command", { command: "printf enabled" }, "enabled")).toMatchObject({
+        isError: false,
+        text: expect.stringContaining("enabled"),
+      });
+      expect(pi.selectionWrites).toEqual([]);
+    });
   },
 );
 
 it("keeps stale managed tools out of requests on Off restore and reload", suiteTimeout, async () => {
-  const home = await shellHome({ commands: { permission: "off" } });
+  const home = await shellHome({ commands: { enabled: false } });
   const sessionManager = SessionManager.inMemory(home.cwd);
   const original = await shellSession(home, { sessionManager });
   const { tools: native } = await modelRequest(original);
-  expect(native.some((name) => managed.includes(name))).toBe(false);
+  expect(native.some((name) => managedTools.includes(name))).toBe(false);
   await original.close();
   const branch = sessionManager.appendMessage({
     role: "system",
     content: "",
     timestamp: Date.now(),
-    toolsAdded: managed.map((name) => ({ name, description: name, parameters: { type: "object" } })),
+    toolsAdded: managedTools.map((name) => ({ name, description: name, parameters: { type: "object" } })),
   });
 
   const resumed = await shellSession(home, { sessionManager });
-  expect((await modelRequest(resumed)).tools).toEqual(native);
+  async function expectOff() {
+    const request = await modelRequest(resumed);
+    expect(request.tools).toEqual(native);
+    expectManagedHidden(request);
+  }
+  await expectOff();
   await resumed.session.navigateTree(branch);
-  expect((await modelRequest(resumed)).tools).toEqual(native);
-
-  resumed.session.setActiveToolsByName([...native, ...managed]);
+  await expectOff();
+  resumed.session.setActiveToolsByName([...native, ...managedTools]);
   await resumed.session.reload();
-  expect((await modelRequest(resumed)).tools).toEqual(native);
+  await expectOff();
+  expect(resumed.selectionWrites).toEqual([]);
 });
 
-it("does not re-enable a disabled managed tool on reload or when restoring its branch", suiteTimeout, async () => {
+it("follows Pi's command and output selections across reload and branch changes", suiteTimeout, async () => {
   const home = await shellHome();
   const sessionManager = SessionManager.inMemory(home.cwd);
   const pi = await shellSession(home, { sessionManager });
   const { tools: initial } = await modelRequest(pi);
-  expect(initial).toEqual(expect.arrayContaining(managed));
+  expect(initial).toEqual(expect.arrayContaining(managedTools));
   const original = sessionManager.getLeafId()!;
   const restricted = initial.filter((name) => !["taskcrew_command", "read"].includes(name));
   pi.session.setActiveToolsByName(restricted);
   await pi.session.reload();
-  expect((await modelRequest(pi)).tools).toEqual(restricted);
+  await expectSelectedTools(pi);
   const branch = sessionManager.getLeafId()!;
   await pi.session.navigateTree(original);
-  expect((await modelRequest(pi)).tools).toEqual(initial);
+  await expectSelectedTools(pi);
   await pi.session.navigateTree(branch);
-  expect((await modelRequest(pi)).tools).toEqual(restricted);
+  await expectSelectedTools(pi);
 });

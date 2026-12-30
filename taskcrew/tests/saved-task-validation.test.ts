@@ -56,7 +56,7 @@ it("a malformed task of four million characters does not hold up the group, whic
   const rows = render();
   const elapsed = performance.now() - start;
 
-  expect(rows[0]).toBe("TaskCrew: 1 completed");
+  expect(rows[0]).toBe("TASKCREW  Results · 1 completed");
   expect(rows.filter((row) => row.includes(REPLY))).toHaveLength(1);
   expect(rows.some((row) => row.includes("##"))).toBe(false);
   expect(elapsed).toBeLessThan(1000);
@@ -66,7 +66,7 @@ it("a result whose details cannot be read keeps its status only if the request c
   const changeMessage = (message: unknown) => withUnreadable(message, "details");
   const rows = savedGroup({ changeMessage })();
 
-  expect(rows[0]).toBe("TaskCrew: 1 completed");
+  expect(rows[0]).toBe("TASKCREW  Results · 1 completed");
   expect(rows).toEqual(savedGroup()());
   expect(savedGroup({ changeMessage, requested: otherRequest })()).toEqual(groupWithoutStatuses(REPLY));
 });
@@ -83,7 +83,7 @@ it("a recorded title that the call did not ask for is not shown unless the detai
 
   for (const changes of [{}, { changeMessage, requested: { ...request, title: "Token expiry" } }]) {
     const rows = savedGroup({ recorded, ...changes })();
-    expect(rows[0]).toBe("TaskCrew: 1 completed");
+    expect(rows[0]).toBe("TASKCREW  Results · 1 completed");
     expect(rows.join("\n")).toContain("Token expiry");
   }
   expect(savedGroup({ recorded, changeMessage })()).toEqual(groupWithoutStatuses(REPLY));
@@ -99,6 +99,6 @@ it("a model that cannot be read does not pass for the missing one of a task with
   expect(unchangedDetails({ ...result, details: withUnreadable(outcomes, "tasks.0.model") })).toBeUndefined();
 
   const changeMessage = (message: unknown) => withUnreadable(message, "details.tasks.0.model");
-  expect(savedGroup({ requested: otherRequest })()[0]).toBe("TaskCrew: 1 completed");
+  expect(savedGroup({ requested: otherRequest })()[0]).toBe("TASKCREW  Results · 1 completed");
   expect(savedGroup({ requested: otherRequest, changeMessage })()).toEqual(groupWithoutStatuses(REPLY));
 });

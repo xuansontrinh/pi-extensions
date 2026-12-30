@@ -57,7 +57,7 @@ it("retains opt-in history on the originating branch when a moved batch finishes
 
     expect(lifecycle.move(1)).toBe(true);
     await within(turn, "the parent turn to end before the batch");
-    expect(savedTasks(sessionManager)).toMatchObject([{ id: "1", status: "unknown" }]);
+    expect(savedTasks(sessionManager)).toMatchObject([{ id: "1", status: "unknown", mode: "background" }]);
     expect(lastTaskNumber(sessionManager)).toBe(2);
     const origin = sessionManager.getLeafId()!;
     await session.navigateTree(common);
@@ -76,8 +76,20 @@ it("retains opt-in history on the originating branch when a moved batch finishes
     await vi.waitFor(() => {
       const restored = SessionManager.open(sessionManager.getSessionFile()!);
       expect(savedTasks(restored)).toMatchObject([
-        { id: "1", status: "completed", output: "First final reply", history: { file: expect.any(String) } },
-        { id: "2", status: "completed", output: "Second final reply", history: { file: expect.any(String) } },
+        {
+          id: "1",
+          status: "completed",
+          mode: "background",
+          output: "First final reply",
+          history: { file: expect.any(String) },
+        },
+        {
+          id: "2",
+          status: "completed",
+          mode: "background",
+          output: "Second final reply",
+          history: { file: expect.any(String) },
+        },
       ]);
       const entries = restored.getEntries();
       expect(JSON.stringify(entries)).not.toContain("private child activity");

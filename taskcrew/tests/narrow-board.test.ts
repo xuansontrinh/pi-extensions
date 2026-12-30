@@ -42,11 +42,14 @@ describe.each(Object.entries(taskSurfaces))("the tasks on the %s", (surface, sho
   }
   const rowIn = (blocks: string[][], { title }: TaskView) => blocks.find(([row]) => row!.includes(title!))![0]!;
 
-  it("have aligned columns for the status, title, agent, activity, calls and time", () => {
+  it("align the number, status, crew identity, activity, calls and time", () => {
     const blocks = blocksOf([review, search], { width: 110 });
     const columns = [
-      [review, ["▶ Running", "Review controller logic", "reviewer", "▶ Read settings.ts", "6 calls", "1m 40s"]],
-      [search, ["▶ Running", "Find dead links", "scout", "▶ grep", "29 calls", "9s"]],
+      [
+        review,
+        ["#1", "▶ Running", "Crew reviewer — Review controller logic", "▶ Read settings.ts", "6 calls", "1m 40s"],
+      ],
+      [search, ["#3", "▶ Running", "Crew scout — Find dead links", "▶ grep", "29 calls", "9s"]],
     ] as const;
 
     const [first, second] = columns.map(([view, texts]) => {
@@ -61,26 +64,25 @@ describe.each(Object.entries(taskSurfaces))("the tasks on the %s", (surface, sho
     expect(first!.at(-1)).toBeGreaterThanOrEqual(109);
   });
 
-  it("give up the agent first, and then take a second row for the activity and calls", () => {
-    const layoutAt = (width: number) => {
-      const [row, second] = blocksOf([review], { width })[0]!;
-      return second ? "two rows" : row!.includes("reviewer") ? "with agent" : "without agent";
-    };
+  it("keep the crew identity as the activity and calls move onto a second row", () => {
+    const layouts = widths
+      .filter((width) => width >= 40)
+      .map((width) => {
+        const block = blocksOf([review], { width })[0]!;
+        expect(block[0]).toContain(width >= 60 ? "Crew reviewer — Review" : "Crew re");
+        expect(block.at(-1)).toMatch(/▶ Read settings.*6 calls/);
+        return block.length;
+      });
 
-    const layouts = widths.filter((width) => width >= 40).map(layoutAt);
-
-    expect(layouts.filter((layout, index) => layout !== layouts[index - 1])).toEqual([
-      "with agent",
-      "without agent",
-      "two rows",
-    ]);
-    expect(layoutAt(100)).toBe("with agent");
+    expect(layouts.filter((layout, index) => layout !== layouts[index - 1])).toEqual([1, 2]);
   });
 
   it.each([40, 60])("have the time above the calls in %i columns", (width) => {
     const [row, second, ...others] = blocksOf([review], { width })[0]!;
 
-    expect(row).toMatch(/▶ Running +Review c.* 1m 40s$/);
+    expect(row).toMatch(
+      width === 40 ? /#1 +▶ Running +Crew re\w*… — R… +1m 40s$/ : /#1 +▶ Running +Crew reviewer — Review c.* 1m 40s$/,
+    );
     expect(second).toMatch(/^ *▶ Read settings\.ts +6 calls$/);
     expect(visibleWidth(row!)).toBe(visibleWidth(second!));
     expect(others).toEqual([]);
@@ -94,19 +96,28 @@ describe.each(Object.entries(taskSurfaces))("the tasks on the %s", (surface, sho
     const tall = blocksOf(six, { width: 40, rows: heights.tall });
 
     expect(new Set(short.map((block) => block.length))).toEqual(new Set([1]));
-    for (const [row] of short) expect(row).toMatch(/▶.*\d checks.* 1m 40s/);
+    for (const [row] of short) expect(row).toMatch(/#\d +▶ Running +Crew re\w*… — \d… +1m 40s$/);
+    expect(short).toHaveLength(six.length);
     expect(tall.map((block) => block.length)).toEqual(Array(6).fill(2));
-    if (surface === "board") expect(short).toHaveLength(6);
   });
 
-  it.each([60, 62, 64, 70])("keep the calls in their only row next to short titles in %i columns", (width) => {
+  it.each([60, 62, 64, 70])("prioritize identity and time in a single narrow row at %i columns", (width) => {
     const tools = [{ name: "read", state: "running" as const, label: "Read a.ts" }];
     const views = ["Fix auth", "Docs"].map((title, index) => ({ ...review, id: `${index + 1}`, title, tools }));
 
     expect(blocksOf(views, { width, rows: surface === "board" ? 3 : 8 })).toEqual([
-      [expect.stringMatching(/▶(?: Running)? +Docs +▶ Read a\.ts +6 calls +1m 40s$/)],
-      [expect.stringMatching(/▶(?: Running)? +Fix auth +▶ Read a\.ts +6 calls +1m 40s$/)],
+      [expect.stringMatching(/#2 +▶ Running +Crew reviewer — Docs +1m 40s$/)],
+      [expect.stringMatching(/#1 +▶ Running +Crew reviewer — Fix auth +1m 40s$/)],
     ]);
+  });
+
+  it("keep background markers and elapsed time when even the kind label must be cut", () => {
+    const command = taskView({ id: "2", kind: "shell", agent: "", task: "npm test", startedAt: NOW - 100_000 });
+    const views = [review, command].map((view) => ({ ...view, mode: "background" as const }));
+    const blocks = blocksOf(views, { width: 20 });
+
+    expect(blocks).toHaveLength(2);
+    for (const [row] of blocks) expect(row).toMatch(/#[12] +▶ BG .* 1m 40s$/);
   });
 
   it("fit the width at every size", () => {
@@ -142,9 +153,9 @@ describe("the board in a narrow terminal", () => {
   it.each([20, 24, 30, 40, 64, 79, 80, 100])("shows the elapsed time and calls of each task in %i columns", (width) => {
     const [running, failed] = taskBlocks(boardRows([review, failure], { width })).map((rows) => rows.join("\n"));
 
-    expect(running).toMatch(/^▶.* 1m 40s/);
+    expect(running).toMatch(/^#1 ▶.* 1m 40s/);
     expect(running).toMatch(/\b6 calls/);
-    expect(failed).toMatch(/^✗.* 1m 5s/);
+    expect(failed).toMatch(/^#2 ✗.* 1m 5s/);
     expect(failed).toMatch(/\b6 calls/);
   });
 

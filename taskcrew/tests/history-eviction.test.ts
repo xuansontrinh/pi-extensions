@@ -1,7 +1,7 @@
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
-import { ENTER, progressOf, toolEnd, toolStart } from "./support/activity.js";
+import { dispatchRuns, ENTER, progressOf, toolEnd, toolStart } from "./support/activity.js";
 import { completed, type HeldRun } from "./support/delegation.js";
 import { answerTo, openSavedPi, rewriteResults, scout } from "./support/display.js";
 import { closeView, numbersIn, openList, openTask, press } from "./support/history-view.js";
@@ -51,6 +51,7 @@ describe("a task that 100 newer ones push off the board while /taskcrew is open"
     expect(before).not.toContain("line-15999");
 
     await pi.delegate([newerTasks], 101);
+    dispatchRuns(pi);
 
     const after = await press(pi);
     expect(after).toContain("Task 101 of 101 · #1");

@@ -12,7 +12,7 @@ import {
   type CommandSummary,
   type createCommandOutput,
 } from "./command-output.js";
-import { completionText } from "./renderer.js";
+import { completionText, crewMetrics } from "./renderer.js";
 import type { ToolResult } from "./tool.js";
 import {
   COMPLETION_ENTRY,
@@ -25,6 +25,7 @@ import {
   onTaskOrigin,
   type CallPlace,
   type CompletionRecord,
+  type CompletionRow,
   type CompletionStatus,
   type CrewCompletionEvidence,
   type TaskOrigin,
@@ -64,10 +65,12 @@ function completionMessage(completions: Completion[]) {
   const saved = [...content];
   const evidence: CrewCompletionEvidence[] = [];
   const statuses: CompletionStatus[] = [];
+  const rows: CompletionRow[] = [];
   for (const completion of completions) {
     if (completion.kind === "shell") {
       const text = `\n\n${reports.get(completion.number)!}`;
       content.push({ type: "text", text });
+      rows.push({ block: saved.length });
       saved.push({ type: "text", text: completionText(text) });
       statuses.push({ kind: "shell", number: completion.number, status: completion.summary.status });
       continue;
@@ -88,6 +91,15 @@ function completionMessage(completions: Completion[]) {
     const text = result.content[0]!.text;
     // Sanitize the batch's values before encoding so the restored reply is safe after JSON decoding too.
     const tasks = details.tasks.map((task) => ({ ...task, agent: completionText(task.agent) }));
+    rows.push(
+      ...tasks.map((task, index) => ({
+        name: task.agent,
+        ...(task.title && { title: completionText(task.title) }),
+        metrics: crewMetrics(task),
+        block,
+        ...(details.mode === "parallel" && { index }),
+      })),
+    );
     const safeText =
       details.mode === "parallel"
         ? JSON.stringify(
@@ -110,7 +122,7 @@ function completionMessage(completions: Completion[]) {
       evidence.push({ block, isError, record });
     }
   }
-  return { original: content, saved, evidence, statuses };
+  return { original: content, saved, evidence, statuses, rows };
 }
 
 type SavedCompletion = ReturnType<typeof completionEntries>[number];
@@ -141,6 +153,20 @@ interface PendingCompletion {
   completion: Completion;
 }
 
+export function sessionIdle(ctx: ExtensionContext): boolean | undefined {
+  try {
+    return ctx.isIdle();
+  } catch (error) {
+    // Direct SDK disposal invalidates contexts without emitting session_shutdown.
+    if (
+      error instanceof Error &&
+      error.message.startsWith("This extension ctx is stale after session replacement or reload.")
+    )
+      return undefined;
+    throw error;
+  }
+}
+
 export function createCompletionDelivery(
   pi: ExtensionAPI,
   signal: AbortSignal,
@@ -161,17 +187,9 @@ export function createCompletionDelivery(
 
   function idleState(ctx: ExtensionContext): boolean | undefined {
     if (closed) return;
-    try {
-      return ctx.isIdle();
-    } catch (error) {
-      // Direct SDK disposal invalidates contexts without emitting session_shutdown.
-      if (
-        !(error instanceof Error) ||
-        !error.message.startsWith("This extension ctx is stale after session replacement or reload.")
-      )
-        throw error;
-      close();
-    }
+    const idle = sessionIdle(ctx);
+    if (idle === undefined) close();
+    return idle;
   }
 
   async function flush(ctx: ExtensionCommandContext) {
@@ -194,8 +212,8 @@ export function createCompletionDelivery(
       return false;
     });
     if (ready.length) {
-      const { original, saved, evidence, statuses } = completionMessage(ready);
-      const record: CompletionRecord = { contentDigest: digestOf(saved), statuses, crew: evidence };
+      const { original, saved, evidence, statuses, rows } = completionMessage(ready);
+      const record: CompletionRecord = { contentDigest: digestOf(saved), statuses, crew: evidence, rows };
       pi.appendEntry(COMPLETION_ENTRY, { record, digest: digestOf(record) });
       const id = sessionManager.getLeafId()!;
       if (original.some(({ text }, index) => text !== saved[index]!.text)) {
@@ -280,9 +298,18 @@ export function createCompletionDelivery(
     }
   });
 
-  return (ctx: ExtensionContext, origin: TaskOrigin, completion: Completion) => {
-    if (closed) return;
-    pending.push({ origin, completion });
-    schedule(undefined, ctx);
+  return {
+    deliver(ctx: ExtensionContext, origin: TaskOrigin, completion: Completion) {
+      if (closed) return;
+      pending.push({ origin, completion });
+      schedule(undefined, ctx);
+    },
+    waiting(ctx: ExtensionContext) {
+      return (
+        pending.length > 0 &&
+        sessionIdle(ctx) === false &&
+        pending.some(({ origin }) => onTaskOrigin(origin, ctx.sessionManager))
+      );
+    },
   };
 }

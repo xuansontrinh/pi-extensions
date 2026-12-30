@@ -120,6 +120,51 @@ const isOptionalLevel = (level: any) => [undefined, ...THINKING_LEVELS].includes
 
 export const isTaskNumber = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) > 0;
 
+export interface Dispatch {
+  numbers: number[];
+  background?: boolean;
+  command?: string;
+}
+
+export function commandResultOf(
+  { content, details }: Pick<CallResult, "content"> & { details: unknown },
+  dispatch: Dispatch | undefined,
+) {
+  if (dispatch?.numbers.length !== 1) return;
+  const number = valueIn(details, "task");
+  const status = valueIn(details, "status") as TaskStatus;
+  if (!isTaskNumber(number) || dispatch.numbers[0] !== number || !FINAL_STATUSES.includes(status)) return;
+  return { number, name: dispatch.command, status, text: textOf(content) };
+}
+
+export interface BackgroundReceipt {
+  numbers: number[];
+  moved: boolean | undefined;
+}
+
+export function backgroundReceiptOf(
+  { content, details }: Pick<CallResult, "content"> & { details: unknown },
+  dispatch: Dispatch | undefined,
+): BackgroundReceipt | undefined {
+  const [block] = content;
+  if (valueIn(details, "background") !== true || content.length !== 1 || block?.type !== "text") return;
+  const text = block.text;
+  if (typeof text !== "string") return;
+  const receipt: unknown = tryRead(() => JSON.parse(text));
+  if (!isRecord(receipt) || receipt.background !== true || Object.keys(receipt).length !== 2) return;
+  const tasks = listIn(receipt, "tasks");
+  if (!tasks?.length) return;
+  const numbers: number[] = [];
+  for (const task of tasks) {
+    if (!isRecord(task) || Object.keys(task).length !== 2 || !isTaskNumber(task.number)) return;
+    if (task.status !== "running" && task.status !== "queued" && !FINAL_STATUSES.includes(task.status)) return;
+    numbers.push(task.number);
+  }
+  if (dispatch && (dispatch.numbers.length !== numbers.length || numbers.some((n, i) => n !== dispatch.numbers[i])))
+    return;
+  return { numbers, moved: dispatch?.background === undefined ? undefined : !dispatch.background };
+}
+
 const hasIdentity = ({ agent, task, title, model, thinkingLevel, number }: Record<string, unknown>) =>
   [agent, task].every((text) => typeof text === "string") &&
   [title, model].every(isOptionalString) &&

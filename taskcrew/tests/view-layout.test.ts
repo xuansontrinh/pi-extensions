@@ -39,7 +39,9 @@ describe.each(Object.entries(taskSurfaces))("the activity of a task on the %s", 
       const blocks = taskBlocks(show([view], { width }));
       expect(blocks).toHaveLength(1);
       const shown = blocks[0]!.join("\n");
-      for (const text of [status, "Token expiry"]) expect(shown).toContain(text);
+      expect(shown).toContain("#1");
+      expect(shown).toContain(status);
+      expect(shown).toMatch(width === 40 ? /Crew scout — Token e\w*…/ : /Crew scout — Token expiry/);
       const besidesStatus = shown.replace(status, "");
       expect(besidesStatus).toContain(activity);
       expect(besidesStatus.match(MARKED)).toEqual(activity.match(MARKED));
@@ -58,18 +60,23 @@ describe("the board with little room", () => {
     expect(headerOf(boardRows(views, { width: 23, rows: 1 }))).toBe("▶12 ✗12 ○12 ✓12 ⊘12 +36");
   });
 
-  it("gives the title the room in which the activity would say nothing", () => {
+  it("keeps the number and crew identity when only the status symbol fits", () => {
     const views = three.map((view) => ({ ...view, tools: [{ name: "grep", state: "running" as const }] }));
     const firstAt = (width: number) => taskBlocks(boardRows(views, { width, rows: 4 }))[0];
 
-    expect(firstAt(34)).toEqual([expect.stringMatching(/^▶ Running +Check part 3 +5s$/)]);
-    expect(firstAt(40)).toEqual([expect.stringMatching(/ grep +5s$/)]);
+    expect(firstAt(34)).toEqual([expect.stringMatching(/^#3 ▶ Crew scout — Check p… +5s$/)]);
+    expect(firstAt(40)).toEqual([expect.stringMatching(/^#3 ▶ Running +Crew scout — Ch… +5s$/)]);
   });
 
   it.each<[what: string, width: number, view: Partial<TaskView>, row: RegExp]>([
-    ["leaves out the calls next to a long title", 60, { title: "Review the session handling" }, /… ▶ Run tests +5s$/],
-    ["does not cut the number of an untitled task", 60, {}, /^▶ Running +scout #1 ▶ Run tests +6 calls +5s$/],
-    ["has the calls without the activity if only they fit", 36, { title: "Docs" }, /^▶ Running +Docs +6 calls +5s$/],
+    [
+      "cuts a long title before the time",
+      60,
+      { title: "Review the session handling" },
+      /^#1 ▶ Running +Crew scout — Review the session han… +5s$/,
+    ],
+    ["does not repeat the number of an untitled task", 60, {}, /^#1 ▶ Running +Crew scout +5s$/],
+    ["fits a short title beside the crew name", 41, { title: "Docs" }, /^#1 ▶ Running +Crew scout — Docs +5s$/],
   ])("%s", (_what, width, view, row) => {
     const tools = [{ name: "bash", state: "running" as const, label: "Run tests" }];
     const task = taskView({ id: "1", startedAt: NOW - 5000, tools, toolCount: 6, ...view });
@@ -86,26 +93,26 @@ describe("the calls in the only row of each task", () => {
     );
   const boardAt = (width: number, views: TaskView[]) => taskBlocks(boardRows(views, { width, rows: 3 })).flat();
 
-  it("stay on the board next to a short activity as long as everything fits", () => {
+  it("share the board row with activity until the layout narrows to identity and time", () => {
     const views = pair("Review", { tools: searching });
 
-    expect(boardAt(42, views)).toEqual([
-      "▶ Running    Docs   ▶ grep 6 calls     17s",
-      "▶ Running    Review ▶ grep 6 calls     17s",
+    expect(boardAt(80, views)).toEqual([
+      expect.stringMatching(/^#2 ▶ Running +Crew scout — Docs +▶ grep +6 calls +17s$/),
+      expect.stringMatching(/^#1 ▶ Running +Crew scout — Review +▶ grep +6 calls +17s$/),
     ]);
-    expect(boardAt(41, views)).toEqual([
-      "▶ Running    Docs   ▶ grep            17s",
-      "▶ Running    Review ▶ grep            17s",
+    expect(boardAt(79, views)).toEqual([
+      expect.stringMatching(/^#2 ▶ Running +Crew scout — Docs +17s$/),
+      expect.stringMatching(/^#1 ▶ Running +Crew scout — Review +17s$/),
     ]);
   });
 
   it("stay in the list next to a short activity", () => {
     const views = pair("Review settings", { tools: searching, toolCount: 12 });
-    const rows = inspectTasks(views, { width: 60, height: 8 }).press("l").split("\n");
+    const rows = inspectTasks(views, { width: 84, height: 8 }).press("l").split("\n");
 
     expect(taskBlocks(rows).flat()).toEqual([
-      expect.stringMatching(/#2 +▶ Running +Docs +▶ grep +12 calls +17s$/),
-      expect.stringMatching(/#1 +▶ Running +Review settings ▶ grep +12 calls +17s$/),
+      expect.stringMatching(/^  #2 +▶ Running +Crew scout — Docs +▶ grep +12 calls +17s$/),
+      expect.stringMatching(/^› #1 +▶ Running +Crew scout — Review settings +▶ grep +12 calls +17s$/),
     ]);
   });
 
@@ -113,12 +120,13 @@ describe("the calls in the only row of each task", () => {
     const running = pair("Review auth", progressOf(toolStart("a", "grep")));
     const ended = pair("Review auth", await progressWhileRunning(...grepped()));
 
-    for (let width = 37; width < 60; width++) {
+    for (let width = 37; width <= 110; width++) {
       const rows = boardAt(width, running);
-      const [review, activity] = width < 39 ? ["Rev.*", "▶ g\\S*"] : ["Review auth", "▶ grep"];
-      const calls = width < 46 ? "" : " +1 call";
-      const rowOf = (title: string) => new RegExp(`^▶ Running +${title} +${activity}${calls} +17s$`);
-      expect(rows).toEqual([expect.stringMatching(rowOf("Docs")), expect.stringMatching(rowOf(review))]);
+      expect(rows).toHaveLength(2);
+      if (width >= 79) {
+        expect(rows[0]).toMatch(/^#2 ▶ Running +Crew scout — Docs +▶ grep +1 call +17s$/);
+        expect(rows[1]).toMatch(/^#1 ▶ Running +Crew scout — Review auth +▶ grep +1 call +17s$/);
+      }
       for (const row of rows) expect(row).toHaveLength(width);
       expect(boardAt(width, ended)).toEqual(rows.map((row) => row.replace("▶ g", "✓ g")));
     }

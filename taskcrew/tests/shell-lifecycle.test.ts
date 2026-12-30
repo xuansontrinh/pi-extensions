@@ -4,10 +4,13 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { readConfig } from "../src/config.js";
+import { readConfig, saveConfig } from "../src/config.js";
+import * as processOwnership from "../src/process-ownership.js";
 import { delegationHome } from "./support/delegation.js";
 import { gate } from "./support/display.js";
+import { settingsOf } from "./support/history.js";
 import {
   CANCEL_LIMIT_MS,
   hangingAfter,
@@ -30,13 +33,16 @@ import {
 import { within } from "./support/task-lifecycle.js";
 import { withPendingWork } from "./support/temp-dir.js";
 
-it.each([{}, { commands: { managePiBash: true } }])(
+it.each([{}, { commands: { managePiBash: true, permission: "ask" } }, { commands: { permission: "allow" } }])(
   "defaults to Off and manual backgrounding with %j",
   suiteTimeout,
   async (settings) => {
     const home = Object.keys(settings).length ? await shellHome(settings) : await delegationHome();
+    const file = settingsOf(home.agentDir);
+    const before = Object.keys(settings).length ? await readFile(file, "utf8") : undefined;
     const config = await readConfig(home);
-    const { command, lifecycle } = await shellSession(home);
+    const confirm = vi.fn(async () => false);
+    const { command, lifecycle } = await shellSession(home, { after: [approvalDialog(confirm)] });
 
     expect(await command("bash", { command: "printf native" }, "native")).toMatchObject({
       isError: false,
@@ -46,42 +52,61 @@ it.each([{}, { commands: { managePiBash: true } }])(
       isError: true,
     });
     expect(lifecycle.inspect(1)).toBeUndefined();
+    expect(confirm).not.toHaveBeenCalled();
     await expect(readFile(join(home.cwd, "unauthorized"))).rejects.toMatchObject({ code: "ENOENT" });
-    expect(config).toMatchObject({ commands: { permission: "off", autoBackgroundSeconds: "off" } });
+    expect(config.commands).toEqual({ enabled: false, autoBackgroundSeconds: "off" });
+    if (before === undefined) await expect(readFile(file)).rejects.toMatchObject({ code: "ENOENT" });
+    else await expect(readFile(file, "utf8")).resolves.toBe(before);
   },
 );
 
-it.each([0, -1, 1.5, "3"])(
+it.each(["true", 1, null, {}, "on"])("does not coerce %j to managed command enablement", async (enabled) => {
+  const home = await shellHome({ commands: { enabled, autoBackgroundSeconds: 30 } });
+  await readConfig(home).then(
+    (config) => expect(config.commands).toMatchObject({ enabled: false, autoBackgroundSeconds: 30 }),
+    (error: unknown) => expect(error).toHaveProperty("message", expect.stringContaining("enabled")),
+  );
+});
+
+it("reads trusted On with no delay and can save the delay independently", async () => {
+  const home = await shellHome();
+  await expect(readConfig(home)).resolves.toMatchObject({ commands: { enabled: true, autoBackgroundSeconds: "off" } });
+  await saveConfig({ ...home, change: { commands: { autoBackgroundSeconds: 30 } } });
+  await expect(readConfig(home)).resolves.toMatchObject({ commands: { enabled: true, autoBackgroundSeconds: 30 } });
+  const off = await shellHome({ commands: { autoBackgroundSeconds: 30 } });
+  await expect(readConfig(off)).resolves.toMatchObject({ commands: { enabled: false, autoBackgroundSeconds: 30 } });
+});
+
+it.each([0, -1, 1.5, "3", true])(
   "does not enable automatic backgrounding for invalid delay %j",
   suiteTimeout,
   async (autoBackgroundSeconds) => {
-    const home = await shellHome({ commands: { permission: "allow", autoBackgroundSeconds } });
+    const home = await shellHome({ commands: { enabled: true, autoBackgroundSeconds } });
 
     await readConfig(home).then(
-      (config) => expect(config).toMatchObject({ commands: { autoBackgroundSeconds: "off" } }),
+      (config) => expect(config.commands).toMatchObject({ enabled: true, autoBackgroundSeconds: "off" }),
       (error: unknown) => expect(error).toHaveProperty("message", expect.stringContaining("autoBackgroundSeconds")),
     );
   },
 );
 
 it.each([1, 3])(
-  "starts the %i-second auto-background wait after approval, only moves the running foreground command, and keeps its execution timeout",
+  "counts the %i-second auto-background delay from execution, not a pending Pi hook, and keeps the original timeout",
   suiteTimeout,
   async (delay) => {
-    const home = await shellHome({ commands: { permission: "ask", autoBackgroundSeconds: delay } });
+    const home = await shellHome({ commands: { enabled: true, autoBackgroundSeconds: delay } });
     const timeout = delay + 2;
     const approved = gate();
     const requested = gate();
-    const confirm = vi.fn(async (_title: string, message: string) => {
-      if (message.includes("auto.started")) {
-        requested.open();
-        await approved.opened;
-      }
-      return true;
-    });
-    const { command, lifecycle, result, results, startCommand } = await shellSession(home, {
-      after: [approvalDialog(confirm)],
-    });
+    const hook: ExtensionFactory = (pi) => {
+      pi.on("tool_call", async ({ toolName, input }) => {
+        if (toolName === "taskcrew_command" && String(input.command).includes("auto.started")) {
+          requested.open();
+          await approved.opened;
+        }
+      });
+    };
+    const { command, lifecycle, result, results, startCommand } = await shellSession(home, { after: [hook] });
     const detached = heldCommand(home.cwd, "detached", "console.log('already detached');");
     const long = shellCommand(
       "-e",
@@ -107,7 +132,7 @@ setTimeout(() => {}, 12000);`,
       expectReceipt(await result("detached"), 2);
       await within(detachedTurn, "the parent reply with the command detached");
       const turn = startCommand(track, "taskcrew_command", { command: long, timeout }, "automatic", approved.open);
-      await within(Promise.race([requested.opened, turn]), "the pending command approval");
+      await within(Promise.race([requested.opened, turn]), "the pending Pi hook");
       expect(results.map(({ toolCallId }) => toolCallId)).toEqual(["quick", "detached"]);
 
       await sleep(delay * 1000 + 100);
@@ -128,7 +153,6 @@ setTimeout(() => {}, 12000);`,
       expect(lifecycle.move(1)).toBe(false);
       expect(lifecycle.move(2)).toBe(false);
       expect(results.map(({ toolCallId }) => toolCallId)).toEqual(["quick", "detached", "automatic"]);
-      expect(confirm.mock.calls.filter(([, message]) => message.includes("auto.started"))).toHaveLength(1);
       const final = track(within(lifecycle.wait(3), "the original execution deadline"), () => lifecycle.cancel(3));
       expect(await final).toMatchObject({
         status: expect.stringMatching(/^(failed|cancelled)$/),
@@ -144,6 +168,35 @@ setTimeout(() => {}, 12000);`,
     });
   },
 );
+
+it("does not spend the auto-background delay on pre-launch ownership setup", suiteTimeout, async () => {
+  const home = await shellHome({ commands: { enabled: true, autoBackgroundSeconds: 1 } });
+  const pi = await shellSession(home);
+  const work = heldCommand(home.cwd, "startup", "console.log('Execution started');");
+  const launch = processOwnership.ownedLaunch;
+  let setupFinished = 0;
+  const setup = vi.spyOn(processOwnership, "ownedLaunch").mockImplementationOnce((...args) => {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_100);
+    const owned = launch(...args);
+    setupFinished = performance.now();
+    return owned;
+  });
+  onTestFinished(() => void setup.mockRestore());
+
+  await withPendingWork(async (track) => {
+    const turn = pi.startCommand(track, "taskcrew_command", { command: work.command }, "startup", work.release);
+    const task = expectReceipt(await pi.result("startup"));
+    expect(setup).toHaveBeenCalled();
+    expect(performance.now() - setupFinished).toBeGreaterThanOrEqual(950);
+    expect(pi.lifecycle.inspect(task)).toMatchObject({ mode: "background", status: "running" });
+    await vi.waitFor(() => expect(pi.lifecycle.inspect(task)?.output).toContain("Execution started"), patient);
+    await within(turn, "the parent reply after auto-backgrounding");
+    await work.release();
+    await expect(within(pi.lifecycle.wait(task), "the command finishing")).resolves.toMatchObject({
+      status: "completed",
+    });
+  });
+});
 
 it("preserves the original execution deadline across a manual foreground move", suiteTimeout, async () => {
   const home = await shellHome();

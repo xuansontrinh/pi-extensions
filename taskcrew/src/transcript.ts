@@ -1,9 +1,11 @@
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { isRecord } from "./events.js";
-import { MAX_VIEW_CHARS, type TaskResult, type TaskView } from "./renderer.js";
+import { commandText, MAX_VIEW_CHARS, type TaskResult, type TaskView } from "./renderer.js";
 import { SUBAGENT_TOOL } from "./tool.js";
-import { emptyUsage } from "./types.js";
+import { COMMAND_TOOL, emptyUsage } from "./types.js";
 import {
+  backgroundReceiptOf,
+  commandResultOf,
   digestOf,
   FINAL_STATUSES,
   finalizedCall,
@@ -17,8 +19,10 @@ import {
   valueIn,
   verifiedCompletion,
   verifyCall,
+  type BackgroundReceipt,
   type CallDetails,
   type CallResult,
+  type Dispatch,
 } from "./verification.js";
 
 /**
@@ -56,10 +60,15 @@ export interface CallPlace {
 }
 
 /** Saved as the numbers entry. */
-export interface CallNumbers {
-  /** Missing for a call by another tool. */
-  place: CallPlace | undefined;
-  numbers: number[];
+// Pi saves the proposed input, not the hook-edited one. Verify it without saving another copy of a command.
+export function describeNumbers(
+  place: CallPlace | undefined,
+  numbers: number[],
+  background: boolean,
+  command?: string,
+) {
+  const commandDigest = command === undefined ? undefined : digestOf(command);
+  return { place, numbers, background, commandDigest, digest: digestOf([place, numbers, background, commandDigest]) };
 }
 
 /** A call by another tool has no place, because it has no result in the conversation. */
@@ -85,10 +94,19 @@ export interface CompletionStatus {
 export const completionStatusText = ({ kind, number, status }: CompletionStatus) =>
   `${kind === "shell" ? "Command" : "Crew task"} #${number} ${status}`;
 
+export interface CompletionRow {
+  name?: string;
+  title?: string;
+  metrics?: string;
+  block: number;
+  index?: number;
+}
+
 export interface CompletionRecord {
   contentDigest: string;
   statuses: CompletionStatus[];
   crew: CrewCompletionEvidence[];
+  rows?: CompletionRow[];
 }
 
 type Session = ExtensionContext["sessionManager"];
@@ -151,6 +169,24 @@ export const matchesCompletion = (
   details === evidence.id &&
   tryRead(() => digestOf(content)) === evidence.record.contentDigest;
 
+export function completionForDisplay(
+  branch: SessionEntry[],
+  message: Parameters<typeof matchesCompletion>[0],
+  commands: ReadonlyMap<number, string>,
+): CompletionRecord | undefined {
+  const completion = completionEntries(branch).find(({ evidence }) => evidence && evidence.id === message.details);
+  if (!completion?.verified || !matchesCompletion(message, completion.evidence)) return;
+  const record = completion.evidence?.record;
+  if (!Array.isArray(record?.rows)) return record;
+  // Only the display copy gets command labels. A hook's replacement is not part of Pi's saved call.
+  const rows = record.rows.map((row, index) => {
+    const task = record.statuses[index];
+    if (task?.kind !== "shell") return row;
+    return { ...row, name: commandText(commands.get(task.number) ?? `#${task.number}`) };
+  });
+  return { ...record, rows };
+}
+
 export interface TaskOrigin {
   sessionId: string;
   entryId: string;
@@ -189,14 +225,17 @@ function turnsOf(branch: SessionEntry[]): Turn[] {
   return turns;
 }
 
-/** The results of the subagent calls. The call tells which these are, because other extensions can rename a result. */
-const resultsIn = ({ calls, entries }: Turn) =>
+const toolResults = (entries: SessionEntry[]) =>
   entries
     .flatMap((entry) =>
       entry.type === "message" && entry.message.role === "toolResult" ? [{ id: entry.id, message: entry.message }] : [],
     )
-    .map((result, position) => ({ ...result, position }))
-    .filter(({ position }) => calls[position]?.name === SUBAGENT_TOOL.name);
+    .map((result, position) => ({ ...result, position }));
+
+/** The call tells which results are ours, because other extensions can rename a result. */
+const isTaskTool = (name: string | undefined) => name === SUBAGENT_TOOL.name || name === COMMAND_TOOL;
+const resultsIn = ({ calls, entries }: Turn) =>
+  toolResults(entries).filter(({ position }) => isTaskTool(calls[position]?.name));
 
 export const describeOutcomes = <Place extends CallPlace | undefined>(
   place: Place,
@@ -246,7 +285,47 @@ const givenNumbers = (entries: SessionEntry[]) =>
     if (entry.type !== "custom" || entry.customType !== NUMBERS_ENTRY) return [];
     const data = valueIn(entry, "data");
     const numbers = listIn(data, "numbers");
-    return numbers?.every(isTaskNumber) ? [{ place: valueIn(data, "place"), numbers }] : [];
+    return numbers?.every(isTaskNumber) ? [{ place: valueIn(data, "place"), numbers, data }] : [];
+  });
+
+function dispatchAt(given: ReturnType<typeof givenNumbers>, place: CallPlace, command?: unknown): Dispatch | undefined {
+  const [record, duplicate] = given.filter((other) => isPlace(other.place, place));
+  if (!record || duplicate) return;
+  const { numbers, data } = record;
+  const background = valueIn(data, "background");
+  const commandDigest = valueIn(data, "commandDigest");
+  if (
+    typeof background !== "boolean" ||
+    (commandDigest !== undefined && typeof commandDigest !== "string") ||
+    valueIn(data, "digest") !== digestOf([place, numbers, background, commandDigest])
+  )
+    return { numbers };
+  return {
+    numbers,
+    background,
+    ...(typeof command === "string" && digestOf(command) === commandDigest && { command }),
+  };
+}
+
+export const recordedCommands = (session: Session) =>
+  turnsOf(session.getBranch()).flatMap(({ replyId, calls, entries }) => {
+    const given = givenNumbers(entries);
+    const results = toolResults(entries);
+    return calls.flatMap((call, position) => {
+      const args = valueIn(call, "arguments");
+      if (call.name !== COMMAND_TOOL || !isRecord(args)) return [];
+      const dispatch = dispatchAt(given, { replyId, position }, valueIn(args, "command"));
+      if (dispatch?.numbers.length !== 1) return [];
+      const message = results[position]?.message;
+      const details = valueIn(message, "details");
+      const started =
+        !!message &&
+        ((valueIn(details, "task") === dispatch.numbers[0] &&
+          (valueIn(details, "status") === "completed" || typeof valueIn(details, "exitCode") === "number")) ||
+          (valueIn(message, "isError") === false &&
+            !!tryRead(() => backgroundReceiptOf({ content: message.content, details }, dispatch))));
+      return [{ args, dispatch, started }];
+    });
   });
 
 /** The task numbers of each call, with the arguments that tell which row Pi drew for it. */
@@ -299,20 +378,47 @@ export function shownTurns(session: Session, group: SessionEntry): Turn[] {
   return turns.slice(countShown(turns, entries.slice(0, position)), countShown(turns, [group])).filter(isInContext);
 }
 
+export interface GroupResult extends CallResult {
+  background?: BackgroundReceipt;
+  command?: ReturnType<typeof commandResultOf>;
+}
+
 /** All results of a turn, whichever of them its group entry lists. */
-export const savedResults = (turn: Turn): CallResult[] =>
-  resultsIn(turn).map(({ message, position }) => {
-    const place: CallPlace = { replyId: turn.replyId, position };
-    return verifyCall(message, {
-      records: recordsOf(turn.entries, place),
-      hasOwnDetails: isPlace(valueIn(valueIn(message, "details"), "place"), place),
-      request: valueIn(turn.calls[position], "arguments"),
-    });
+export function savedResults(turn: Turn): GroupResult[] {
+  const given = givenNumbers(turn.entries);
+  return resultsIn(turn).map(({ message, position }) => {
+    const place = { replyId: turn.replyId, position };
+    const details = valueIn(message, "details");
+    const call = turn.calls[position]!;
+    const request = valueIn(call, "arguments");
+    const assigned = dispatchAt(given, place, valueIn(request, "command"));
+    const result =
+      call.name === COMMAND_TOOL
+        ? {
+            content: message.content,
+            isError: valueIn(message, "isError") === true,
+            details: undefined,
+            command: commandResultOf({ content: message.content, details }, assigned),
+          }
+        : verifyCall(message, {
+            records: recordsOf(turn.entries, place),
+            hasOwnDetails: isPlace(valueIn(details, "place"), place),
+            request,
+          });
+    const background =
+      assigned &&
+      valueIn(message, "isError") === false &&
+      backgroundReceiptOf({ content: result.content, details }, assigned);
+    return background ? { ...result, background } : result;
   });
+}
+
+// The board finalizes crew calls by position among crew calls only, including those with no verifiable outcome.
+const crewResults = (turn: Turn) => savedResults(turn).filter((result) => !("command" in result));
 
 /** The results of the subagent calls of the parent's latest reply, in the order of the calls. */
 export const latestResults = (session: Session): CallResult[] =>
-  turnsOf(session.getBranch()).slice(-1).flatMap(savedResults);
+  turnsOf(session.getBranch()).slice(-1).flatMap(crewResults);
 
 export function completionCrew(branch: SessionEntry[], { entry, evidence, verified }: SavedCompletion) {
   const legacy = evidence === undefined && Array.isArray(entry.details);
@@ -352,9 +458,9 @@ export function completionCrew(branch: SessionEntry[], { entry, evidence, verifi
 export function savedTasks(session: Session): TaskView[] {
   const branch = session.getBranch();
   const recorded = recordedTasks(branch);
-  const replied = turnsOf(branch)
-    .flatMap(savedResults)
-    .flatMap((result) => finalizedCall(result).tasks);
+  const results = turnsOf(branch).flatMap(crewResults);
+  const acknowledged = new Set(results.flatMap(({ background }) => background?.numbers ?? []));
+  const replied = results.flatMap((result) => finalizedCall(result).tasks);
   const completions = completionEntries(branch).flatMap((completion) => completionCrew(branch, completion));
   const background = new Map(
     completions.flatMap(({ tasks, text }) =>
@@ -363,15 +469,21 @@ export function savedTasks(session: Session): TaskView[] {
   );
   const outcomes = [...replied, ...recorded];
   return startedTasks(branch).map(({ number, ...started }): TaskView => {
+    const completion = background.get(number);
+    const mode: TaskView["mode"] =
+      completion || acknowledged.has(number)
+        ? "background"
+        : replied.some((task) => task.number === number)
+          ? "foreground"
+          : undefined;
     const view = {
       ...started,
       id: String(number),
       kind: "agent" as const,
-      mode: "foreground" as const,
+      ...(mode && { mode }),
       tools: [],
       isRestored: true as const,
     };
-    const completion = background.get(number);
     if (completion) return { ...completion, ...view, output: completion.output.slice(-MAX_VIEW_CHARS) };
     const outcome = outcomes.find((task) => task.number === number);
     if (!outcome) return { ...view, status: "unknown", usage: emptyUsage, output: NOT_RECORDED };
@@ -382,8 +494,8 @@ export function savedTasks(session: Session): TaskView[] {
 }
 
 export function sharesIdWithOtherTool({ calls }: Turn): boolean {
-  const otherIds = calls.flatMap(({ id, name }) => (name === SUBAGENT_TOOL.name ? [] : [id]));
-  return calls.some(({ id, name }) => name === SUBAGENT_TOOL.name && otherIds.includes(id));
+  const otherIds = calls.flatMap(({ id, name }) => (isTaskTool(name) ? [] : [id]));
+  return calls.some(({ id, name }) => isTaskTool(name) && otherIds.includes(id));
 }
 
 /** Whether Pi drew a row from a saved call that ran. Its arguments tell which call that is, because Pi passes them on. */

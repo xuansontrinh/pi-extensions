@@ -32,7 +32,9 @@ export interface RunOptions {
   pi?: PiInvocation;
   /** Where the child saves its session. Without one, or if it gives no session, the child saves nothing. */
   history?: HistoryStore;
-  /** Called once the run is admitted, before resolving extensions or spawning Pi. */
+  /** Extension resolution counts toward elapsed time, but waiting for Pi's package cache does not. */
+  onResolvingExtensions?: () => void;
+  /** Only a successful spawn is a dispatch. */
   onStart?: () => void;
   /** Called after each chunk of the child's output and once it has ended, for display only. */
   onProgress?: (progress: Progress) => void;
@@ -156,11 +158,11 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
   const { agent, cwd, signal, pi = currentPi() } = options;
   const state = createExecutionState();
   if (signal?.aborted) return { status: "cancelled", usage: state.usage() };
-  options.onStart?.();
   let extensionPaths: string[] = [];
   if (agent.extensions?.length) {
     resources.resolvingExtensions = true;
     try {
+      options.onResolvingExtensions?.();
       extensionPaths = await resolveAgentExtensions({
         agent,
         cwd,
@@ -225,6 +227,9 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
         if (parser) state.apply(parser.end(), Date.now());
       },
       setup(child, marker, { cancel, isStopping }) {
+        child.once("spawn", () => {
+          if (!isStopping()) options.onStart?.();
+        });
         // On Windows this is the pid of the launcher.
         if (child.pid !== undefined && process.platform !== "win32") session?.usedBy(child.pid);
         const stdin = (input = child.stdin);

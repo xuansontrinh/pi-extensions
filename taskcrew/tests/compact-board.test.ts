@@ -3,6 +3,7 @@ import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { createLiveArea, renderLive, type TaskStatus, type TaskView } from "../src/renderer.js";
 import type { Progress } from "../src/types.js";
 import {
+  dispatchRuns,
   ENTER,
   inspectFirstTask,
   inspectTasks,
@@ -14,7 +15,15 @@ import {
 import { failed } from "./support/delegation.js";
 import { LARGE, openPiRunning, rowsOf, scout, SMALL, type Pi } from "./support/display.js";
 import { KEYS, NOW, plain, plainTheme, taskView } from "./support/inspection.js";
-import { boardRows as board, headerOf, isRule, namingTheme, styleOf, taskBlocks } from "./support/layout.js";
+import {
+  boardRows as board,
+  headerOf,
+  isRule,
+  namingTheme,
+  styleOf,
+  taskBlocks,
+  terminalLayouts,
+} from "./support/layout.js";
 
 vi.mock("../src/runner.js");
 
@@ -57,10 +66,18 @@ const titlesIn = (rows: string[], tasks = views) =>
   rows.flatMap((row) => titlesOf(tasks).filter((title) => row.includes(title)));
 
 /** The live area as it is without any choices, in a terminal where other components take some of the lines. */
-function liveArea(tasks: TaskView[], { lines = 40, columns = 100, otherLines = 0, theme = plainTheme } = {}) {
+function liveArea(
+  tasks: TaskView[],
+  { lines = 40, columns = 100, otherLines = 0, theme = plainTheme, waiting = false } = {},
+) {
   const children: Component[] = [new Text("", 0, 0)];
   const tui = { children, terminal: { columns, rows: lines }, requestRender: () => undefined };
-  const area = createLiveArea(tui as unknown as TUI, theme, () => tasks);
+  const area = createLiveArea(
+    tui as unknown as TUI,
+    theme,
+    () => tasks,
+    () => ({ waiting }),
+  );
   onTestFinished(() => area.dispose());
   children.push(area, new Text(Array<string>(otherLines).fill("other").join("\n"), 0, 0));
   return area.render(columns);
@@ -74,6 +91,30 @@ describe("the compact board", () => {
     expect(visibleWidth(header)).toBe(100);
   });
 
+  it.each(terminalLayouts)("shows the available chat shortcuts at $width columns in $palette", ({ width, theme }) => {
+    for (const [backgroundShortcut, hint] of [
+      ["alt+down", "Alt+↓ Background all  "],
+      ["ctrl+alt+b", "Ctrl+Alt+B Background all  "],
+      ["off", ""],
+    ] as const) {
+      const rows = board(active, { backgroundShortcut, width, theme });
+      expect(rows.at(-1)).toBe(`${hint}/taskcrew Tasks`);
+      expect(rows.join("\n")).not.toContain("S Settings");
+      expect(taskBlocks(rows).map((block) => block.length)).toEqual(Array(3).fill(width === 60 ? 2 : 1));
+    }
+  });
+
+  it.each(terminalLayouts)("fits the waiting line at $width columns in $palette", ({ width, theme }) => {
+    const notice = "↳ Background results · waiting for Pi to finish this turn";
+    const options = { theme, columns: width, waiting: true };
+    expect(plain(liveArea([], options))).toBe(notice);
+    const rows = liveArea(active, { ...options, otherLines: 33 });
+    expect(rows.length).toBeLessThanOrEqual(7);
+    expect(plain(rows).split("\n")[0]).toBe(notice);
+    expect(plain(rows)).toContain("1 running");
+    if (theme === namingTheme) expect(styleOf(notice, rows[0]!)?.color).toBe("warning");
+  });
+
   it("lists only the active and failed tasks", () => {
     const blocks = taskBlocks(board(views));
 
@@ -82,7 +123,7 @@ describe("the compact board", () => {
   });
 
   it("is set apart by a line above it, and by another one above the count of the other tasks", () => {
-    const shown = board([...views, ...parts]);
+    const shown = board([...views, ...parts], { maxRows: 5 });
 
     const more = shown.findIndex((row) => /\d more\b/.test(row));
     expect(shown.flatMap((row, index) => (isRule(row) ? [index] : []))).toEqual([0, more - 1]);
@@ -94,12 +135,13 @@ describe("the compact board", () => {
     expect(titlesIn(board(parts, { rows: 7, maxRows: 5 }), parts)).toHaveLength(5);
   });
 
-  it("has its name and the titles in bold, the rest muted, and a color for each status", () => {
+  it("accents the names, bolds the titles, mutes counts and task kinds, and colors each status", () => {
     const written = liveArea(views, { theme: namingTheme }).join("\n");
 
     expect(styleOf("TASKCREW", written)).toMatchObject({ bold: true, color: "accent" });
     for (const { title } of active) expect(styleOf(title!, written)?.bold).toBe(true);
-    for (const text of ["1 running", "2 completed", running.agent]) {
+    expect(styleOf(running.agent, written)).toMatchObject({ bold: true, color: "accent" });
+    for (const text of ["1 running", "2 completed", "Crew "]) {
       expect(styleOf(text, written)).toMatchObject({ bold: false, color: expect.stringMatching(/^(?:muted|dim)$/) });
     }
     expect(styleOf("───", written)?.color).toMatch(/^(?:muted|dim|border|borderMuted)$/);
@@ -107,13 +149,13 @@ describe("the compact board", () => {
     expect(new Set([...colors, undefined]).size).toBe(4);
   });
 
-  it("numbers only the tasks that have no title or share it with another one", () => {
+  it("numbers every task, including those with missing, unique or shared titles", () => {
     const untitled = taskView({ id: "7" });
     const same = ["8", "9"].map((id) => ({ ...running, id, title: "Stale tokens" }));
 
     const shown = board([running, untitled, ...same]).join("\n");
 
-    expect(shown.match(/#\d+/g)?.toSorted()).toEqual(["#7", "#8", "#9"]);
+    expect(shown.match(/#\d+/g)?.toSorted()).toEqual(["#2", "#7", "#8", "#9"]);
   });
 
   it("shows the tool calls and the elapsed time of each task, which stands still once the task has failed", () => {
@@ -199,7 +241,8 @@ describe("the choices for the board", () => {
 
     const shown = board([...waiting, ...parts.slice(6)], { maxRows: 3 });
 
-    expect(shown.at(-1)).toMatch(/\b9 more · 3 running · 6 queued\b/);
+    expect(shown.at(-2)).toMatch(/\b9 more · 3 running · 6 queued\b/);
+    expect(shown.at(-1)).toBe("/taskcrew Tasks");
   });
 
   it("never make the board higher than the room there is", () => {
@@ -295,6 +338,7 @@ describe("status cues in Pi", { timeout: 20_000 }, () => {
   async function openWithFailure() {
     const pi = await openPiRunning(calls);
     pi.theme("dark");
+    dispatchRuns(pi);
     await pi.finish("Review auth", failed("Model overloaded"));
     await report(pi, 1, { ...progressOf(), output: "Notes" });
     return pi;
@@ -316,11 +360,15 @@ describe("status cues in Pi", { timeout: 20_000 }, () => {
   it("come with a background for what is selected in the list and in the inspector", async () => {
     const pi = await openPiRunning(calls);
     pi.theme("dark");
+    dispatchRuns(pi);
     await report(pi, 0, progressOf(toolStart("a", "grep"), toolStart("b", "find")));
 
     const list = await writtenBy(pi, () => pi.command("/taskcrew"));
-    expect(styleOf("#2", list)?.background).toBeDefined();
-    expect(styleOf("#1", list)?.background).toBeUndefined();
+    const rows = list.split(/[\r\n]|\x1b\[[\d;]*[ABGH]/).filter((row) => /^[› ] #\d+/.test(plain([row])));
+    expect(rows).toHaveLength(2);
+    expect(styleOf("#2", rows[0]!)?.background).toBeDefined();
+    expect(styleOf("#1", rows[1]!)).toMatchObject({ bold: false });
+    expect(styleOf("#1", rows[1]!)?.background).toBeUndefined();
     const inspected = await writtenBy(pi, () => [ENTER, KEYS.right].forEach((key) => pi.press(key)));
     expect(styleOf("find", inspected)?.background).toBeDefined();
     expect(styleOf("grep", inspected)?.background).toBeUndefined();
@@ -369,6 +417,7 @@ describe("status cues in Pi", { timeout: 20_000 }, () => {
   it.each([LARGE, SMALL])("keep the scrollback as activity comes and goes at $columns×$rows", async (size) => {
     const pi = await openPiRunning(calls, { size });
     pi.hideSpinner();
+    dispatchRuns(pi);
     await pi.note(...Array.from({ length: 40 }, (_, index) => `Earlier line ${index}`));
     const records = sixReads();
 

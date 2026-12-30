@@ -150,7 +150,9 @@ const commandsWithoutAction = Object.entries(WITHOUT_ACTION).flatMap(([tool, com
 it.each(commandsWithoutAction)("shows only the name of a %s call on both surfaces for %j", (tool, command) => {
   const view = taskView({ title: "Token expiry", ...progressOf(toolStart("a", tool, { command })) });
 
-  expect(taskBlocks(boardRows([view]))).toEqual([[expect.stringMatching(new RegExp(` scout +▶ ${tool} +1 call$`))]]);
+  expect(taskBlocks(boardRows([view]))).toEqual([
+    [expect.stringMatching(new RegExp(` Crew scout — Token expiry +▶ ${tool} +1 call$`))],
+  ]);
   expect(inspectTasks([view]).screen()).toMatch(new RegExp(`^› 1\\. ▸ ▶ ${tool} *$`, "m"));
 });
 

@@ -30,7 +30,7 @@ import { patient } from "./support/readiness.js";
 import { saveChild } from "./support/saved-child.js";
 import { expectReceipt, heldCommand, shellHome, shellSession } from "./support/shell-session.js";
 import { within } from "./support/task-lifecycle.js";
-import { withPendingWork } from "./support/temp-dir.js";
+import { withPendingWork, writeFileIn } from "./support/temp-dir.js";
 
 vi.mock("../src/runner.js");
 
@@ -295,11 +295,13 @@ it.each(["missing", "mismatched", "modified", "intact"] as const)(
     };
     const observed = observeConversation();
     const pi = await shellSession(home, { after: [modify, observed.extension] });
+    // The inspector shows the command itself, so only its output should contain the markers.
+    await writeFileIn(home.cwd, "diagnostic.json", JSON.stringify({ progress, output }));
     const work = heldCommand(
       home.cwd,
       "diagnostic",
-      `console.log(${JSON.stringify(progress)});`,
-      `console.log(${JSON.stringify(output)}); process.exitCode = 7;`,
+      'const { progress, output } = require("./diagnostic.json"); console.log(progress);',
+      "console.log(output); process.exitCode = 7;",
     );
     await withPendingWork(async (track) => {
       const turn = pi.startCommand(
@@ -317,6 +319,7 @@ it.each(["missing", "mismatched", "modified", "intact"] as const)(
         expect(inspector).toContain(`Task 1 of 1 · #${task}`);
         expect(inspector).toContain("Running");
         expect(inspector).toContain(progress);
+        expect(inspector).not.toContain(output);
       }, patient);
 
       await work.release();

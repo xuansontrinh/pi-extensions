@@ -1,11 +1,12 @@
 import { accessSync, constants, realpathSync } from "node:fs";
-import { basename, isAbsolute, relative, resolve } from "node:path";
+import { basename, isAbsolute, resolve } from "node:path";
 import {
   getAgentDir,
   getShellConfig,
   type ExtensionAPI,
   type ExtensionContext,
   type ShellConfig,
+  type ToolDefinition,
   type ToolLoadout,
 } from "@earendil-works/pi-coding-agent";
 import { createCommandLogStore } from "./command-logs.js";
@@ -17,20 +18,24 @@ import {
 } from "./command-output.js";
 import { DEFAULT_TIMEOUT_SECONDS, runCommand } from "./command-runner.js";
 import type { createCompletionDelivery } from "./completion.js";
-import { readConfig } from "./config.js";
+import { readConfig, settingsFile } from "./config.js";
 import { isRecord } from "./events.js";
 import type { TaskLifecycle } from "./lifecycle.js";
-import { RUN_MARKER_VARIABLE, until } from "./process-ownership.js";
-import { NUMBERS_ENTRY, onTaskOrigin, taskOrigin, type CallNumbers, type TaskOrigin } from "./transcript.js";
+import { RUN_MARKER_VARIABLE } from "./process-ownership.js";
+import { commandTitle, printable } from "./renderer.js";
+import {
+  describeNumbers,
+  NUMBERS_ENTRY,
+  onTaskOrigin,
+  taskOrigin,
+  type CallPlace,
+  type TaskOrigin,
+} from "./transcript.js";
 import { warnUser } from "./tool.js";
-import type { SubagentConfig } from "./types.js";
+import { COMMAND_TOOL, type SubagentConfig } from "./types.js";
 
-const COMMAND_TOOL = "taskcrew_command";
 const OUTPUT_TOOL = "taskcrew_output";
 const MANAGED_TOOLS = [COMMAND_TOOL, OUTPUT_TOOL] as const;
-const MANAGED_TOOLS_ENTRY = "taskcrew:managed-tools";
-type ManagedTool = (typeof MANAGED_TOOLS)[number];
-type ManagedToolState = "seen" | "suspended";
 const GUIDANCE =
   "Use native bash for quick, routine work. Prefer taskcrew_command for local commands that may take a long time, " +
   "produce substantial output, or need inspection, cancellation or moving to the background. Start in the foreground " +
@@ -80,30 +85,22 @@ function parseCommand(value: unknown): CommandInput {
   return { command, ...(timeout !== undefined && { timeout }), ...(background !== undefined && { background }) };
 }
 
-const APPROVAL_CONTROLS = /[\p{C}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u;
-
-function escapedApproval(value: string) {
-  // Removing controls would approve a different string from the one Bash receives.
-  if (!APPROVAL_CONTROLS.test(value)) return;
-  return JSON.stringify(value).replace(new RegExp(APPROVAL_CONTROLS, "gu"), (character) =>
-    character
-      .split("")
-      .map((unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`)
-      .join(""),
-  );
-}
-
 function localShell(pi: ExtensionAPI, ctx: ExtensionContext, bashActive: boolean): ShellConfig {
   if (ctx.mode !== "tui" || !ctx.hasUI || !["linux", "darwin", "win32"].includes(process.platform)) {
     throw new Error("Managed commands require a compatible local Pi terminal session.");
   }
-  if (process.env[RUN_MARKER_VARIABLE] !== undefined || !ctx.isProjectTrusted?.()) {
-    throw new Error("Managed commands are unavailable in restricted helpers or untrusted projects.");
+  if (process.env[RUN_MARKER_VARIABLE] !== undefined) {
+    throw new Error("Managed commands are unavailable in restricted helpers.");
   }
+  if (!ctx.isProjectTrusted?.()) throw new Error("TaskCrew could not verify project trust.");
   const bash = pi.getAllTools?.().find(({ name }) => name === "bash");
+  if (!bashActive) throw new Error("Pi's Bash tool is not active.");
+  if (bash?.sourceInfo && bash.sourceInfo.path !== "builtin:bash") {
+    throw new Error("Another tool replaces Bash. Managed commands require Pi's native Bash tool.");
+  }
   // Pi gives SDK base tool overrides a built-in source path but drops their prompt guidelines.
-  if (!bashActive || bash?.sourceInfo?.path !== "builtin:bash" || !bash.promptGuidelines?.length) {
-    throw new Error("Managed commands require Pi's native Bash tool to be active and not replaced.");
+  if (bash?.sourceInfo?.path !== "builtin:bash" || !bash.promptGuidelines?.length) {
+    throw new Error("TaskCrew could not verify that Pi's native Bash tool is unmodified.");
   }
   const settings = pi.getSettings?.();
   if (!settings || settings.shellPath || settings.shellCommandPrefix || process.env.BASH_ENV || process.env.ENV) {
@@ -131,7 +128,12 @@ export function registerManagedCommand(
   pi: ExtensionAPI,
   sessionSignal: AbortSignal,
   lifecycle: TaskLifecycle,
-  deliverCompletion: ReturnType<typeof createCompletionDelivery>,
+  deliverCompletion: ReturnType<typeof createCompletionDelivery>["deliver"],
+  display: {
+    recordStart(input: object, number: number): CallPlace | undefined;
+    renderCall: NonNullable<ToolDefinition<typeof COMMAND_PARAMETERS, unknown>["renderCall"]>;
+    renderResult: NonNullable<ToolDefinition<typeof COMMAND_PARAMETERS, unknown>["renderResult"]>;
+  },
 ) {
   const logs = createCommandLogStore(COMMAND_OUTPUT_LIMITS);
   const origins = new Map<
@@ -152,33 +154,52 @@ export function registerManagedCommand(
   let config: SubagentConfig | undefined;
   let loadingConfig: Promise<SubagentConfig> | undefined;
   let sessionContext: ExtensionContext | undefined;
-  const settings = async () =>
-    config ?? (loadingConfig ??= readConfig({ agentDir: getAgentDir() }).then((value) => (config ??= value)));
+  // Closing permissions later cannot establish who wrote the original opt-in.
+  let trustProblem: string | undefined;
+  function settingsSource(ctx: ExtensionContext) {
+    const agentDir = getAgentDir();
+    return {
+      agentDir,
+      onUntrusted(problem: string) {
+        if (trustProblem || sessionSignal.aborted) return;
+        trustProblem = printable(problem);
+        const file = printable(settingsFile(agentDir));
+        const cause = trustProblem.includes(file) ? trustProblem : `${file}: ${trustProblem}`;
+        warnUser(
+          ctx,
+          `TaskCrew: managed commands are unavailable for this session because ${cause}. ` +
+            "Review the settings, verify ownership, remove other users’ write access and check any links. " +
+            "Then run /reload or restart Pi.",
+        );
+      },
+    };
+  }
+  const settings = async (ctx: ExtensionContext) =>
+    config ?? (loadingConfig ??= readConfig(settingsSource(ctx)).then((value) => (config ??= value)));
   function authorize(
     ctx: ExtensionContext,
     { commands, history }: SubagentConfig,
     bashActive = pi.getActiveTools?.().includes("bash") ?? false,
   ) {
     sessionSignal.throwIfAborted();
-    if (history.problem) throw new Error(`Managed commands cannot trust TaskCrew settings: ${history.problem}`);
-    if (commands.permission === "off") throw new Error("Managed commands are Off in TaskCrew settings.");
+    const problem = trustProblem ?? history.problem;
+    if (problem) throw new Error(`Managed commands cannot trust TaskCrew settings: ${problem}`);
+    if (!commands.enabled) throw new Error("Managed commands are Off in TaskCrew settings.");
     return { commands, shell: localShell(pi, ctx, bashActive) };
   }
-  async function check(ctx: ExtensionContext) {
-    sessionSignal.throwIfAborted();
-    return authorize(ctx, await settings());
-  }
-  function available(bashActive?: boolean) {
-    if (!sessionContext || !config) return false;
+  function unavailableReason(ctx: ExtensionContext, value: SubagentConfig, bashActive?: boolean) {
     try {
-      authorize(sessionContext, config, bashActive);
-      return true;
-    } catch {
-      return false;
+      authorize(ctx, value, bashActive);
+    } catch (error) {
+      return (error as Error).message;
     }
   }
   function prepareLoadout({ declared }: ToolLoadout) {
-    if (!available(declared.some(({ name }) => name === "bash"))) return { hiddenDeclarations: MANAGED_TOOLS };
+    // Pi is still applying the turn's selection, so getActiveTools() can describe the previous one.
+    const bashActive = declared.some(({ name }) => name === "bash");
+    if (!sessionContext || !config || unavailableReason(sessionContext, config, bashActive) !== undefined) {
+      return { hiddenDeclarations: MANAGED_TOOLS };
+    }
   }
 
   pi.registerTool<typeof COMMAND_PARAMETERS, unknown>({
@@ -188,49 +209,36 @@ export function registerManagedCommand(
       "Run one authorized non-interactive local command with TaskCrew. Returns a final result or a background acknowledgement.",
     parameters: COMMAND_PARAMETERS,
     promptGuidelines: [GUIDANCE],
-    defaultActive: false,
     prepareLoadout,
+    renderShell: "self",
+    renderCall: display.renderCall,
+    renderResult: display.renderResult,
     async execute(_id, args, caller, _update, ctx) {
       const input = parseCommand(args);
-      if (!pi.getActiveTools().includes(COMMAND_TOOL)) throw new Error("Managed commands are not active.");
       const signal = caller ? AbortSignal.any([caller, sessionSignal]) : sessionSignal;
-      const { commands } = await check(ctx);
       signal.throwIfAborted();
+      await settings(ctx);
+      signal.throwIfAborted();
+      if (!pi.getActiveTools().includes(COMMAND_TOOL)) throw new Error("Managed commands are not active.");
+      const {
+        commands: { autoBackgroundSeconds },
+        shell,
+      } = authorize(ctx, config!);
       const cwd = resolve(ctx.cwd);
-      if (commands.permission === "ask") {
-        const directory = escapedApproval(cwd);
-        const command = escapedApproval(input.command);
-        const message = [
-          directory === undefined ? `Working directory: ${cwd}` : `Working directory (escaped): ${directory}`,
-          command === undefined ? input.command : `Command (escaped):\n${command}`,
-        ].join("\n\n");
-        const approved = await until(ctx.ui.confirm("Run managed command?", message, { signal }), signal);
-        if (approved !== true) throw new Error("Managed command approval was not granted.");
-      }
-      signal.throwIfAborted();
-      const current = await check(ctx);
-      signal.throwIfAborted();
-      if (
-        commands.permission !== current.commands.permission ||
-        !pi.getActiveTools().includes(COMMAND_TOOL) ||
-        relative(cwd, ctx.cwd) !== ""
-      ) {
-        throw new Error("Managed command authorization changed before launch.");
-      }
-      const { autoBackgroundSeconds } = current.commands;
       const capture = createCommandOutput(logs);
       const { number, response, final } = lifecycle.start({
         kind: "shell",
-        identity: { agent: "Command", task: input.command },
+        identity: { agent: "", task: input.command, title: commandTitle, cwd },
         signal,
         background: input.background ?? false,
         acknowledgeOnStart: true,
         timeoutMs: (input.timeout ?? DEFAULT_TIMEOUT_SECONDS) * 1000,
         ...(autoBackgroundSeconds !== "off" && { moveAfterMs: autoBackgroundSeconds * 1000 }),
         commandOutput: capture.info,
-        run: (execution) => runCommand({ command: input.command, cwd, shell: current.shell, capture }, execution),
+        run: (execution) => runCommand({ command: input.command, cwd, shell, capture }, execution),
       });
-      pi.appendEntry<CallNumbers>(NUMBERS_ENTRY, { place: undefined, numbers: [number] });
+      const place = display.recordStart(args, number);
+      pi.appendEntry(NUMBERS_ENTRY, describeNumbers(place, [number], input.background ?? false, input.command));
       const origin = taskOrigin(ctx.sessionManager);
       const direct = directCalls.has(args);
       if (origin) origins.set(number, { origin, capture, direct });
@@ -268,13 +276,13 @@ export function registerManagedCommand(
     description:
       "Read retained output of a managed command from this session and branch by task number. Does not execute commands.",
     parameters: OUTPUT_PARAMETERS,
-    defaultActive: false,
     prepareLoadout,
     async execute(_id, args, caller, _update, ctx) {
       caller?.throwIfAborted();
-      await check(ctx);
       sessionSignal.throwIfAborted();
+      await settings(ctx);
       caller?.throwIfAborted();
+      authorize(ctx, config!);
       if (!pi.getActiveTools().includes(OUTPUT_TOOL)) throw new Error("Managed command output is not active.");
       if (!isRecord(args) || Object.keys(args).some((key) => !Object.hasOwn(OUTPUT_PARAMETERS.properties, key))) {
         throw new Error("Expected a task number, optional line offset and optional line limit.");
@@ -316,43 +324,22 @@ export function registerManagedCommand(
     },
   });
 
-  async function reconcile(_event: unknown, ctx: ExtensionContext) {
+  pi.on("session_start", async (_event, ctx) => {
     sessionContext = ctx;
-    await settings().catch(() => undefined);
-    const allowed = available();
-    const active = pi.getActiveTools?.() ?? [];
-    const next = new Set(active);
-    const registered = allowed ? pi.getAllTools().map(({ name }) => name) : [];
-    const branch = ctx.sessionManager.getBranch();
-    const changes: Partial<Record<ManagedTool, ManagedToolState>> = {};
-    for (const name of MANAGED_TOOLS) {
-      let state: ManagedToolState | undefined;
-      for (const entry of branch) {
-        if (entry.type === "custom" && entry.customType === MANAGED_TOOLS_ENTRY && isRecord(entry.data)) {
-          const recorded = entry.data[name];
-          if (recorded === "seen" || recorded === "suspended") state = recorded;
-        } else if (entry.type === "message" && entry.message.role === "system") {
-          if (entry.message.toolsAdded?.some((tool) => tool.name === name)) state = "seen";
-          // Pi also records removals caused by our own suspension without identifying the source.
-          if (state === undefined && entry.message.toolsRemoved?.some((tool) => tool.name === name)) state = "seen";
-        }
-      }
-      if (allowed) {
-        if (state !== "seen" && registered.includes(name)) next.add(name);
-        if (next.has(name) && state !== "seen") changes[name] = "seen";
-      } else if (next.delete(name)) {
-        changes[name] = "suspended";
-      }
-    }
-    if (next.size !== active.length) pi.setActiveTools([...next]);
-    // A tool can be removed before its first request, without a corresponding Pi transcript entry.
-    if (Object.keys(changes).length) pi.appendEntry(MANAGED_TOOLS_ENTRY, changes);
-  }
-  pi.on("session_start", reconcile);
-  pi.on("session_tree", reconcile);
+    // Load before Pi's synchronous prepareLoadout. A failed read keeps both tools hidden and rejects calls.
+    await settings(ctx).catch(() => undefined);
+  });
   return {
+    get config() {
+      return config;
+    },
     onOrigin,
     isDirect: (task: number) => origins.get(task)?.direct === true,
+    unavailableReason,
+    get trustProblem() {
+      return trustProblem;
+    },
+    settingsSource,
     configure(value: SubagentConfig) {
       config = value;
     },

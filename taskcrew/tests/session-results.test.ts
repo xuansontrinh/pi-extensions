@@ -52,7 +52,7 @@ describe("a resumed parent session", { timeout: 20_000 }, () => {
     expect(resumed.runs).toEqual([]);
     resumed.command("/taskcrew");
     await resumed.settle();
-    expect(resumed.screen()).toContain("No crew tasks to show in this session.");
+    expect(resumed.screen()).toContain("No tasks to list here.");
   });
 
   it("shows the same group as before, collapsed and expanded", async () => {

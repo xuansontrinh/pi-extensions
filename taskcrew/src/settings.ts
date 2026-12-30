@@ -1,5 +1,4 @@
-import { homedir } from "node:os";
-import { sep } from "node:path";
+import { basename } from "node:path";
 import {
   CURSOR_MARKER,
   Input,
@@ -8,9 +7,27 @@ import {
   wrapTextWithAnsi,
   type KeybindingsManager,
 } from "@earendil-works/pi-tui";
-import { readConfig, saveConfig, settingsFile, UntrustedSettings, type SettingsChange } from "./config.js";
-import { brand, capitalize, cutText, nameKey, padText, printable, rule, spread, type Colors } from "./renderer.js";
-import { BOARD_LIMITS, BOARD_MODES, BOARD_ORDERS, type SubagentConfig } from "./types.js";
+import {
+  readConfig,
+  saveConfig,
+  settingsFile,
+  UntrustedSettings,
+  type SettingsChange,
+  type SettingsSource,
+} from "./config.js";
+import {
+  brand,
+  capitalize,
+  cutText,
+  nameKey,
+  padText,
+  printable,
+  rule,
+  shortPath,
+  spread,
+  type Colors,
+} from "./renderer.js";
+import { BACKGROUND_SHORTCUTS, BOARD_LIMITS, BOARD_MODES, BOARD_ORDERS, type SubagentConfig } from "./types.js";
 
 interface Setting {
   label: string;
@@ -18,6 +35,7 @@ interface Setting {
   shown(config: SubagentConfig): string;
   /** Goes on to the next choice. A setting without choices is a number. */
   next?(config: SubagentConfig): SettingsChange;
+  choices?(config: SubagentConfig): { label: string; selected: boolean; change?: SettingsChange }[];
   set?(value: number): SettingsChange;
 }
 
@@ -32,6 +50,55 @@ function choice<Value>(
   const next = (config: SubagentConfig) => choices[(choices.indexOf(read(config)) + 1) % choices.length]!;
   return { label, help, shown: (config) => nameOf(read(config)), next: (config) => change(next(config)) };
 }
+
+const delayLabels = new Map<number | "off", string>([
+  ["off", "Off"],
+  [30, "30 seconds"],
+  [60, "1 minute"],
+  [120, "2 minutes"],
+  [300, "5 minutes"],
+]);
+const delayName = (seconds: number | "off") =>
+  delayLabels.get(seconds) ?? `${seconds} ${seconds === 1 ? "second" : "seconds"}`;
+
+const managed: Setting = {
+  label: "Managed commands",
+  help: "Off by default. Enable once to run local commands without a TaskCrew prompt each time. Switching Off does not stop running tasks.",
+  shown: ({ commands }) => (commands.enabled ? "On" : "Off"),
+  choices: ({ commands }) =>
+    [false, true].map((enabled) => ({
+      label: enabled ? "On" : "Off",
+      selected: enabled === commands.enabled,
+      change: { commands: { enabled } },
+    })),
+};
+
+const delay: Setting = {
+  label: "Auto-background commands",
+  help: "Move new commands after this much execution time. The original timeout still applies.",
+  shown: ({ commands }) => delayName(commands.autoBackgroundSeconds),
+  choices: ({ commands: { autoBackgroundSeconds: current } }) => [
+    ...[...delayLabels].map(([autoBackgroundSeconds, label]) => ({
+      label,
+      selected: autoBackgroundSeconds === current,
+      change: { commands: { autoBackgroundSeconds } },
+    })),
+    { label: "Custom…", selected: !delayLabels.has(current) },
+  ],
+  set: (autoBackgroundSeconds) => ({ commands: { autoBackgroundSeconds } }),
+};
+
+const shortcut: Setting = {
+  label: "Background shortcut",
+  help: "Move eligible foreground tasks without restarting them. The task list also works without a shortcut.",
+  shown: ({ backgroundShortcut }) => nameKey(backgroundShortcut),
+  choices: (config) =>
+    BACKGROUND_SHORTCUTS.map((backgroundShortcut) => ({
+      label: nameKey(backgroundShortcut),
+      selected: config.backgroundShortcut === backgroundShortcut,
+      change: { backgroundShortcut },
+    })),
+};
 
 const SECTIONS: { name: string; settings: Setting[] }[] = [
   {
@@ -67,17 +134,20 @@ const SECTIONS: { name: string; settings: Setting[] }[] = [
     name: "EXECUTION",
     settings: [
       {
-        label: "Max concurrency",
-        help: "Maximum tasks running at once. Raising it fills open slots. Lowering it never stops running tasks.",
+        label: "Max concurrent crew members",
+        help: "Only crew members use these slots. Raising this limit starts queued work. Lowering it never stops running tasks.",
         shown: ({ maxConcurrency }) => `${maxConcurrency}`,
         set: (maxConcurrency) => ({ maxConcurrency }),
       },
       {
         label: "Max batch size",
-        help: "Maximum tasks in one delegation. This does not change how many can run at once.",
+        help: "Maximum crew members in a single request. Larger batches are rejected before any task starts.",
         shown: ({ maxBatchSize }) => `${maxBatchSize}`,
         set: (maxBatchSize) => ({ maxBatchSize }),
       },
+      managed,
+      delay,
+      shortcut,
     ],
   },
   {
@@ -105,9 +175,9 @@ const SETTINGS = SECTIONS.flatMap(({ settings }) => settings);
 const EDIT_HELP = "Enter a positive whole number.";
 const INVALID_NUMBER = `${EDIT_HELP} Nothing was saved.`;
 /** The widths of the marker and the label. The narrow ones leave more room for the values. */
-const WIDE_COLUMNS = [3, 26] as const;
-const NARROW_COLUMNS = [2, 20] as const;
-const WIDEST_VALUE = 23;
+const WIDE_COLUMNS = [3, 33] as const;
+const NARROW_COLUMNS = [2, 31] as const;
+const WIDEST_VALUE = 25;
 const FIELD_WIDTH = 12;
 
 type SelectAction = "tui.select.up" | "tui.select.down" | "tui.select.confirm" | "tui.select.cancel";
@@ -119,13 +189,16 @@ interface Layout {
   footer: string[];
 }
 
-export interface SettingsOptions {
-  agentDir: string;
+export interface SettingsOptions extends SettingsSource {
   height(): number;
+  width(): number;
+  onConsent?(open: boolean): void;
   theme: Colors;
   keybindings: KeybindingsManager;
   /** Called with all settings after each change. */
   onSaved(config: SubagentConfig): Promise<void>;
+  unavailableReason?(config: SubagentConfig, checkingConsent?: boolean): string | undefined;
+  shortcutConflict?(config: SubagentConfig): boolean;
   /** Called when there is more to draw, because the file has been read or written. */
   onChange(): void;
   onClose(): void;
@@ -133,17 +206,17 @@ export interface SettingsOptions {
   onLateRefusal(reason: string): void;
 }
 
-function shortPath(path: string): string {
-  const home = homedir() + sep;
-  return path.startsWith(home) ? `~${sep}${path.slice(home.length)}` : path;
-}
-
 export function openSettings({
   agentDir,
   height,
+  width: terminalWidth,
+  onConsent,
   theme,
   keybindings,
   onSaved,
+  onUntrusted,
+  unavailableReason,
+  shortcutConflict,
   onChange,
   onClose,
   onLateRefusal,
@@ -151,6 +224,12 @@ export function openSettings({
   let config: SubagentConfig | undefined;
   let selected = 0;
   let field: Input | undefined;
+  let option: number | undefined;
+  let consent: number | undefined;
+  let consentRows = 0;
+  let consentWidth = 0;
+  let reason: string | undefined;
+  const delayInactive = () => !config?.commands.enabled || reason !== undefined;
   /** The numbers that the user has confirmed, until they are saved or refused. */
   const unsavedNumbers = new Map<Setting, number>();
   let error = "";
@@ -169,8 +248,11 @@ export function openSettings({
     error = printable((reason as Error).message);
   };
   /** One change after the other, so that none is lost and each choice follows the one before it. */
-  let pending = readConfig({ agentDir })
-    .then((loaded) => void (config = loaded), fail)
+  let pending = readConfig({ agentDir, onUntrusted })
+    .then((loaded) => {
+      config = loaded;
+      reason = unavailableReason?.(config);
+    }, fail)
     .then(onChange);
 
   function save(changeOf: (config: SubagentConfig) => SettingsChange) {
@@ -179,13 +261,16 @@ export function openSettings({
         const { problem } = config!.history;
         config = await saveConfig({ agentDir, change: changeOf(config!), problem });
         await onSaved(config);
+        reason = unavailableReason?.(config);
         isSaved = true;
       })
-      .catch((reason: unknown) => {
-        if (reason instanceof UntrustedSettings) {
-          config = { ...config!, history: { problem: reason.message, ...config!.history } };
+      .catch((failure: unknown) => {
+        if (failure instanceof UntrustedSettings) {
+          config = { ...config!, history: { problem: failure.message, ...config!.history } };
+          onUntrusted?.(failure.message);
+          reason = unavailableReason?.(config);
         }
-        fail(reason);
+        fail(failure);
         if (isClosed) onLateRefusal(error);
       })
       .then(onChange);
@@ -225,8 +310,9 @@ export function openSettings({
 
   function drawHeader(width: number): string {
     const name = `${brand(theme)}  ${strong("Settings")}`;
-    const file = muted(printable(shortPath(settingsFile(agentDir))));
-    if (!isSaved) return spread(name, file, width) ?? name;
+    const path = settingsFile(agentDir);
+    const file = muted(printable(shortPath(path)));
+    if (!isSaved) return spread(name, file, width) ?? spread(name, muted(basename(path)), width) ?? name;
     const notice = theme.fg("success", "✓ Saved");
     const [nameWidth, noticeWidth, fileWidth] = [name, notice, file].map(visibleWidth) as [number, number, number];
     const middle = spread(name, notice, Math.ceil((width + nameWidth + noticeWidth - fileWidth) / 2));
@@ -237,12 +323,22 @@ export function openSettings({
     const isSelected = setting === SETTINGS[selected];
     const isWide = width >= WIDE_COLUMNS[0] + WIDE_COLUMNS[1] + WIDEST_VALUE;
     const [markerWidth, labelWidth] = isWide ? WIDE_COLUMNS : NARROW_COLUMNS;
-    const label = padText(setting.label, labelWidth);
+    const label = padText(cutText(setting.label, labelWidth - 1), labelWidth);
     const room = Math.max(0, width - markerWidth - labelWidth);
+    const inactive = setting === delay && delayInactive();
+    const unavailable = setting === managed && shown.commands.enabled && !!reason;
+    const suffix = inactive
+      ? muted(" · Inactive")
+      : unavailable
+        ? theme.fg("warning", " · Unavailable")
+        : setting.choices
+          ? muted(" ▾")
+          : "";
+    const shownValue = cutText(setting.shown(shown), room - visibleWidth(suffix));
     const value =
       field && isSelected
-        ? `${accent("[")}${strong(field.render(Math.max(1, Math.min(FIELD_WIDTH, room) - 2)).join(""))}${accent("]")}`
-        : theme.bold(accent(cutText(setting.shown(shown), room)));
+        ? `${setting === delay ? "Seconds " : ""}${accent("[")}${strong(field.render(Math.max(1, Math.min(FIELD_WIDTH, room) - 2)).join(""))}${accent("]")}`
+        : (inactive ? muted(shownValue) : theme.bold(accent(shownValue))) + suffix;
     const marker = padText(isSelected ? accent("❯") : "", markerWidth);
     const row = padText(marker + (isSelected ? strong(label) : theme.fg("text", label)) + value, width);
     return isSelected ? theme.bg("selectedBg", row) : row;
@@ -252,16 +348,95 @@ export function openSettings({
   function drawHelp(width: number): string[] {
     const wrap = (text: string) => wrapTextWithAnsi(text, width);
     const reserved = Math.max(...helpTexts.map((text) => wrap(text).length));
+    const setting = SETTINGS[selected]!;
+    const unavailable = (setting === delay || setting === managed) && reason;
+    const text = field
+      ? editHelp
+      : unavailable ||
+        (setting === delay && delayInactive()
+          ? "Enable Managed commands to change this delay. Your saved value is preserved."
+          : setting === shortcut && config && shortcutConflict?.(config)
+            ? "Pi already uses this shortcut. Pi keeps its binding. Choose another or use /taskcrew."
+            : setting.help);
     const lines = error
       ? wrap(`✗ ${error}`).map((line) => theme.fg("error", line))
-      : wrap(field ? editHelp : SETTINGS[selected]!.help).map(muted);
+      : wrap(text).map(unavailable ? (line) => theme.fg("warning", line) : muted);
     return [...lines, ...Array<string>(Math.max(0, reserved - lines.length)).fill("")];
+  }
+
+  function choiceRow(label: string, current: boolean, width: number, prefix = ""): string {
+    const row = padText(prefix + (current ? accent("› ") : "  ") + label, width);
+    return current ? theme.bg("selectedBg", row) : row;
+  }
+
+  function layoutConsent(shown: SubagentConfig, width: number, rows: number): Layout {
+    const warnings = [
+      ...wrapTextWithAnsi("Enable managed commands?", width).map(strong),
+      "",
+      ...wrapTextWithAnsi(
+        "In compatible sessions, TaskCrew can run local commands without asking you to approve each one.",
+        width,
+      ),
+      "",
+      ...wrapTextWithAnsi("Rules that protect only Pi’s Bash tool may not apply.", width).map((line) =>
+        theme.fg("warning", line),
+      ),
+    ];
+    const note = unavailableReason?.({ ...shown, commands: { ...shown.commands, enabled: true } }, true)
+      ? wrapTextWithAnsi("Unavailable here. This setting will apply in compatible sessions.", width).map(muted)
+      : [];
+    const choices = [choiceRow("Cancel", consent === 0, width), choiceRow("Enable", consent === 1, width)];
+    const footer = [
+      rule(width, theme),
+      drawHints(
+        [
+          ["Up", "tui.select.up"],
+          ["Down", "tui.select.down"],
+          ["Choose", "tui.select.confirm"],
+          ["Cancel", "tui.select.cancel"],
+        ],
+        width,
+      ),
+    ];
+    const body = [
+      drawHeader(width),
+      rule(width, theme),
+      "",
+      ...warnings,
+      "",
+      ...note,
+      ...(note.length ? [""] : []),
+      ...choices,
+    ];
+    const compact = warnings.filter(Boolean);
+    const required = compact.length + choices.length;
+    if (required > rows || choices.some((line) => visibleWidth(line) > width)) {
+      consentRows = 0;
+      consent = 0;
+      return { body: [muted("Resize to enable managed commands.")], footer: [] };
+    }
+    consentRows = rows;
+    consentWidth = width;
+    if (body.length + footer.length <= rows) return { body, footer };
+    if (required + note.length <= rows) compact.push(...note);
+    compact.push(...choices);
+    return { body: compact, footer: footer.slice(Math.max(0, compact.length + footer.length - rows)) };
   }
 
   function layoutSettings(shown: SubagentConfig, width: number, rows: number): Layout {
     const header = drawHeader(width);
     const help = drawHelp(width);
-    const edits = !SETTINGS[selected]!.next;
+    const setting = SETTINGS[selected]!;
+    const active = setting !== delay || !delayInactive();
+    const edits = !setting.next && !setting.choices;
+    const draw = (entry: Setting) => [
+      drawSetting(entry, shown, width),
+      ...(option !== undefined && entry === setting
+        ? (entry.choices?.(shown) ?? []).map(({ label, selected }, index) =>
+            choiceRow(label + (selected ? theme.fg("success", " ✓") : ""), option === index, width, "    "),
+          )
+        : []),
+    ];
     const hints: Hint[] = field
       ? [
           ["Save", "tui.select.confirm"],
@@ -270,8 +445,10 @@ export function openSettings({
       : [
           ["Up", "tui.select.up"],
           ["Down", "tui.select.down"],
-          [edits ? "Edit" : "Change", "tui.select.confirm"],
-          ["Back", "tui.select.cancel"],
+          ...(active
+            ? [[option !== undefined ? "Choose" : edits ? "Edit" : "Change", "tui.select.confirm"] as Hint]
+            : []),
+          [option !== undefined ? "Cancel" : "Back", "tui.select.cancel"],
         ];
     const footer = [rule(width, theme), drawHints(hints, width)];
 
@@ -281,7 +458,7 @@ export function openSettings({
       ...SECTIONS.flatMap(({ name, settings }) => [
         ...gap,
         `${theme.bold(accent(name))} ${rule(Math.max(0, width - name.length - 1), theme)}`,
-        ...settings.map((setting) => drawSetting(setting, shown, width)),
+        ...settings.flatMap(draw),
       ]),
       ...gap,
       ...help,
@@ -290,6 +467,12 @@ export function openSettings({
     if (body) return { body, footer };
 
     // The selected setting and the keys stay in sight, however low the terminal is.
+    if (option !== undefined) {
+      const entries = draw(setting);
+      const room = Math.max(1, rows - 3);
+      const first = Math.max(0, option + 2 - room);
+      return { body: [header, ...entries.slice(first, first + room)], footer };
+    }
     const visible = Math.min(SETTINGS.length, Math.max(1, rows - 2 - help.length));
     const top = Math.max(0, selected - visible + 1);
     return {
@@ -317,9 +500,14 @@ export function openSettings({
   }
 
   return {
+    ready: pending,
     render(width: number): string[] {
       const rows = height();
-      const { body, footer } = config ? layoutSettings(config, width, rows) : layoutNotice(width, rows);
+      const { body, footer } = config
+        ? consent === undefined
+          ? layoutSettings(config, width, rows)
+          : layoutConsent(config, width, rows)
+        : layoutNotice(width, rows);
       const padding = Array<string>(Math.max(0, rows - body.length - footer.length)).fill("");
       const lines = [...body, ...padding, ...footer].slice(-rows);
       // Fullscreen clips around the marker if other components leave less room, so it keeps the keys in sight.
@@ -330,6 +518,11 @@ export function openSettings({
     handleInput(data: string): void {
       const matches = (action: SelectAction) => keybindings.matches(data, action);
       if (matches("tui.select.cancel")) {
+        if (consent !== undefined || option !== undefined) {
+          if (consent !== undefined) onConsent?.(false);
+          consent = option = undefined;
+          return;
+        }
         if (!field) {
           isClosed = true;
           return onClose();
@@ -348,14 +541,53 @@ export function openSettings({
       const step = matches("tui.select.up") ? -1 : matches("tui.select.down") ? 1 : 0;
       const isConfirmed = matches("tui.select.confirm");
       if (step === 0 && !isConfirmed) return;
-      isSaved = false;
-      error = "";
-      selected = Math.min(SETTINGS.length - 1, Math.max(0, selected + step));
-      if (!isConfirmed) return;
-      if (setting.next) return save(setting.next);
+      if (consent !== undefined) {
+        if (!consentRows || height() < consentRows || terminalWidth() < consentWidth) return;
+        if (!isConfirmed) consent = Math.min(1, Math.max(0, consent + step));
+        else {
+          const enable = consent === 1;
+          consent = undefined;
+          onConsent?.(false);
+          if (enable) save(() => ({ commands: { enabled: true } }));
+        }
+        return;
+      }
+      if (option !== undefined) {
+        const choices = setting.choices!(config);
+        if (!isConfirmed) {
+          option = Math.min(choices.length - 1, Math.max(0, option + step));
+          return;
+        }
+        const { change, selected } = choices[option]!;
+        option = undefined;
+        if (change) {
+          if (!selected) {
+            if (change.commands?.enabled === true) {
+              consent = 0;
+              consentRows = 0;
+              onConsent?.(true);
+            } else save(() => change);
+          }
+          return;
+        }
+      } else {
+        isSaved = false;
+        error = "";
+        selected = Math.min(SETTINGS.length - 1, Math.max(0, selected + step));
+        if (!isConfirmed || (setting === delay && delayInactive())) return;
+        if (setting.next) return save(setting.next);
+        if (setting.choices) {
+          option = Math.max(
+            0,
+            setting.choices(config).findIndex(({ selected }) => selected),
+          );
+          return;
+        }
+      }
       field = new Input({ prompt: "" });
       field.focused = true;
-      field.setValue(`${unsavedNumbers.get(setting) ?? setting.shown(config)}`);
+      const existing = setting === delay ? config.commands.autoBackgroundSeconds : setting.shown(config);
+      field.setValue(String(unsavedNumbers.get(setting) ?? (existing === "off" ? "" : existing)));
     },
   };
 }

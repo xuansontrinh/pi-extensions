@@ -5,18 +5,10 @@ import { runAgent } from "../src/runner.js";
 import { delayOperation, waitPastShortDeadline } from "./fixtures/short-wait.js";
 import { ENTER } from "./support/activity.js";
 import { startedTasks, waitForStartedTasks } from "./support/delegation.js";
-import {
-  LARGE,
-  openPi,
-  scout,
-  tasks,
-  waitForSettingsFeedback,
-  waitForSettingsSelection,
-  type Pi,
-} from "./support/display.js";
+import { LARGE, openPi, scout, tasks, waitForSettingsFeedback, type Pi } from "./support/display.js";
 import { press } from "./support/history-view.js";
 import { KEYS, patient, scoutHome } from "./support/inspection.js";
-import { writeSettings } from "./support/settings.js";
+import { waitForSettingsSelection, writeSettings } from "./support/settings.js";
 
 vi.mock("../src/runner.js");
 afterEach(() => vi.restoreAllMocks());
@@ -42,7 +34,7 @@ function waitForDelayedSelection(pi: Pi, release: () => void) {
   );
 }
 
-it("waits for the initial selection before editing Max concurrency", { timeout: 30_000 }, async () => {
+it("waits for the initial selection before editing Max concurrent crew members", { timeout: 30_000 }, async () => {
   const home = await scoutHome();
   const file = await writeSettings(home.agentDir, { maxConcurrency: 6 });
   const pi = await openPi(home);
@@ -54,7 +46,7 @@ it("waits for the initial selection before editing Max concurrency", { timeout: 
   await waitForDelayedSelection(pi, loading.release);
   expect(selected(pi.screen())).toEqual([expect.stringMatching(/Board mode +Compact$/)]);
   await press(pi, KEYS.down, KEYS.down, KEYS.down, ENTER, backspace, "1", "2", KEYS.escape);
-  expect(selected(pi.screen())).toEqual([expect.stringMatching(/Max concurrency +6$/)]);
+  expect(selected(pi.screen())).toEqual([expect.stringMatching(/Max concurrent crew members +6$/)]);
   expect(await readFile(file, "utf8")).toBe(before);
   expect(await press(pi, ...numberKeys("0"))).toContain("✗ Enter a positive whole number");
   expect(await readFile(file, "utf8")).toBe(before);
@@ -65,7 +57,7 @@ it("waits for the initial selection before editing Max concurrency", { timeout: 
 });
 
 it("rejects if the settings never have exactly one selected row", { timeout: 30_000 }, async () => {
-  const screen = () => "TASKCREW   Settings\n❯  Board mode  Compact\n❯  Max concurrency  4";
+  const screen = () => "TASKCREW   Settings\n❯  Board mode  Compact\n❯  Max concurrent crew members  4";
   await expect(waitForSettingsSelection({ screen })).rejects.toThrow();
 });
 
@@ -100,7 +92,7 @@ it.each([
   },
   {
     name: "history opt-in in a narrow terminal",
-    down: 5,
+    down: 8,
     shown: /Save child sessions +On$/,
     change: { history: { enabled: true } },
     size: { columns: 60, rows: 30 },

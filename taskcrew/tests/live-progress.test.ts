@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { inspectFirstTask, progressWhileRunning, toolEnd, toolStart } from "./support/activity.js";
+import { dispatchRuns, inspectFirstTask, progressWhileRunning, toolEnd, toolStart } from "./support/activity.js";
 import { failed, globalAgentsDir, writeAgent } from "./support/delegation.js";
 import {
   answerTo,
@@ -24,12 +24,13 @@ const TOOLS = ["grep", "find", "bash", "fetch"];
 describe("live progress", { timeout: 20_000 }, () => {
   it("is drawn near the editor while the labels in the conversation stay as they are", async () => {
     const pi = await openPiRunning([scout("Review auth"), scout("Review billing")]);
+    dispatchRuns(pi);
     await pi.report("Review auth", "fetch");
     const before = await pi.panes();
     await pi.report("Review auth", "find");
     const after = await pi.panes();
 
-    expect(before.conversation).toMatch(/Crew member/);
+    expect(before.conversation).toMatch(/Dispatched crew member scout #1/);
     expect(before.conversation).not.toMatch(/running|fetch/);
     expect(after.conversation.startsWith(before.conversation)).toBe(true);
     expect(rowsOf("Review auth", before.live)).toMatch(/(running|▶)[^]*fetch/);
@@ -44,6 +45,7 @@ describe("live progress", { timeout: 20_000 }, () => {
     const pi = await openPiRunning([scout("Review auth"), scout("Review billing")], {
       size: { columns: 120, rows: 30 },
     });
+    dispatchRuns(pi);
     const [auth, billing] = pi.runs.map(({ options }) => options.onProgress!);
     const failedTests = [toolStart("a", "bash", { command: "npm test" }), toolEnd("a", "bash", "1 failed", true)];
 
@@ -93,8 +95,10 @@ describe("live progress", { timeout: 20_000 }, () => {
     await writeFileIn(home.agentDir, "taskcrew/settings.json", JSON.stringify({ maxConcurrency: 1 }));
     const pi = await openPi(home);
     await pi.delegate([scout("Review auth"), scout("Review billing")], 1);
+    dispatchRuns(pi);
     const first = await pi.panes();
     await pi.finish("Review auth");
+    dispatchRuns(pi);
     const second = await pi.panes();
 
     await pi.finish("Review billing");
@@ -112,6 +116,7 @@ describe("live progress", { timeout: 20_000 }, () => {
   it("keeps each tool with its own task as a batch of four loses activity rows", async () => {
     const active = new Map(tasks.map((task, index) => [task, TOOLS[index]!]));
     const pi = await openPiRunning([{ tasks: tasks.map(scout) }], { started: 4 });
+    dispatchRuns(pi);
     for (const [task, tool] of active) await pi.report(task, tool);
 
     for (const idle of ["Review billing", "Review auth", "Review docs", "Review cache"]) {
@@ -132,6 +137,7 @@ describe("live progress", { timeout: 20_000 }, () => {
     await writeAgent(globalAgentsDir(home), agent);
     const pi = await openPi(home, { size: { ...SMALL, rows: 30 } });
     await pi.delegate([{ tasks: tasks.map((task) => ({ agent, task })) }], 4);
+    dispatchRuns(pi);
     for (const [index, task] of tasks.entries()) await pi.report(task, TOOLS[index]);
 
     const { live } = await pi.panes();

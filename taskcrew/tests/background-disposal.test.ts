@@ -1,4 +1,5 @@
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
+import * as renderer from "../src/renderer.js";
 import { backgroundScout } from "./support/background-conversation.js";
 import { completed, holdRuns, waitForStartedTasks } from "./support/delegation.js";
 import { scoutHome } from "./support/inspection.js";
@@ -48,6 +49,26 @@ it.each([false, true])(
     });
   },
 );
+
+it("clears the live board after direct SDK disposal with a task still running", suiteTimeout, async () => {
+  const live = vi.spyOn(renderer, "createLiveArea");
+  onTestFinished(() => void live.mockRestore());
+  const pi = await shellSession(await scoutHome());
+  const runs = holdRuns();
+  await withPendingWork(async (track) => {
+    await track(pi.prompt(backgroundScout("Check independently.")), pi.close);
+    await waitForStartedTasks(runs, 1);
+    const board = live.mock.results[0]!.value;
+    try {
+      expect(board.render(110).join("\n")).toContain("scout");
+      pi.session.dispose();
+      expect(board.render(110)).toEqual([]);
+    } finally {
+      runs[0]!.finish(completed("Late crew reply"));
+      await within(pi.lifecycle.wait(1), "finishing the disposed session's task");
+    }
+  });
+});
 
 it("discards a command completion that settles after direct SDK disposal", suiteTimeout, async () => {
   const home = await shellHome();

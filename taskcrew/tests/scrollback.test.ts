@@ -1,5 +1,5 @@
 import { describe, expect, it, onTestFinished, vi } from "vitest";
-import { inspectFirstTask } from "./support/activity.js";
+import { dispatchRuns, inspectFirstTask } from "./support/activity.js";
 import {
   answerTo,
   EXPAND,
@@ -30,6 +30,7 @@ async function delegateMidConversation(size: typeof LARGE) {
   const pi = await openPi(await scoutHome(), { size });
   await pi.note(...lines.slice(0, 40));
   await pi.delegate([{ tasks: tasks.slice(0, 2).map(scout) }, ...tasks.slice(2).map(scout)], 4);
+  dispatchRuns(pi);
   // Pushes the labels of the calls off-screen, where Pi can only redraw them by clearing the scrollback.
   await pi.note(...lines.slice(40));
   return pi;
@@ -49,6 +50,27 @@ async function expectGroupedAnswers(pi: Pi) {
 }
 
 describe("terminal scrollback in regular mode", { timeout: 20_000 }, () => {
+  it("keeps a late dispatch out of scrollback until a taller viewport redraws the original row", async () => {
+    const pi = await openPi(await scoutHome(), { size: SMALL });
+    pi.hideSpinner();
+    await pi.delegate([scout("Review auth")]);
+    await pi.note(...lines.slice(0, 10));
+    expect(pi.history()).toContain("Preparing crew member scout #1");
+    expect(pi.screen()).not.toContain("Preparing crew member");
+
+    dispatchRuns(pi);
+    await pi.report("Review auth", "grep");
+    await vi.waitFor(() => expect(pi.screen()).toMatch(/#1 ▶ Running +Crew scout/));
+    expect(pi.scrollbackClears()).toBe(0);
+    pi.resize({ ...SMALL, rows: 40 });
+    await vi.waitFor(() => expect(pi.screen()).toContain("Dispatched crew member scout #1"));
+    expect(pi.screen()).toContain("▶ grep");
+    expect(pi.screen()).not.toContain("Preparing crew member");
+    await pi.finish("Review auth");
+    await pi.parentReplied();
+    await expectOneGroup(pi, [answerTo("Review auth")]);
+  });
+
   it.each(SIZES)("survives overlapping calls that are never inspected at $columns×$rows", async (size) => {
     const pi = await delegateMidConversation(size);
     await finishOutOfOrder(pi);

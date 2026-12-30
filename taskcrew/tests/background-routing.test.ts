@@ -19,6 +19,46 @@ import { withPendingWork } from "./support/temp-dir.js";
 
 vi.mock("../src/runner.js");
 
+it.each([false, true])("keeps the waiting line out of history (busy: %s)", suiteTimeout, async (busy) => {
+  const observed = observeConversation();
+  const pi = await shellSession(await scoutHome(), { after: [observed.extension] });
+  const runs = holdRuns();
+  const notice = "↳ Background results · waiting for Pi to finish this turn";
+  const marker = "Independent findings";
+  const release = gate();
+  await withPendingWork(async (track) => {
+    await track(pi.prompt(backgroundScout("Check independently.")), pi.close);
+    await waitForStartedTasks(runs, 1);
+    if (busy) {
+      pi.model.setResponses([
+        async () => {
+          await release.opened;
+          return fauxAssistantMessage("Unrelated reply.");
+        },
+      ]);
+      track(pi.session.prompt("Answer a question."), release.open);
+      await vi.waitFor(() => expect(pi.model.state.callCount).toBe(3), patient);
+    }
+    pi.model.appendResponses([fauxAssistantMessage("Received.")]);
+    runs[0]!.finish(completed(marker));
+    if (busy) {
+      await vi.waitFor(() => expect(pi.screen()).toContain(notice), patient);
+      expect(pi.session.isStreaming).toBe(true);
+      expect(pi.model.state.callCount).toBe(3);
+      expect(completionMessages(pi.session.messages, marker)).toEqual([]);
+      release.open();
+    }
+    await waitForCompletion(observed, marker);
+    await within(pi.session.waitForIdle(), "settling the notification turn");
+    await vi.waitFor(() => expect(pi.screen()).toContain("Received."), patient);
+    expect(pi.history()).not.toContain(notice);
+    if (!busy) expect(pi.written()).not.toContain(notice);
+    expect(JSON.stringify(pi.session.sessionManager.getEntries())).not.toContain(notice);
+    expect(completionMessages(pi.session.messages, marker)).toHaveLength(1);
+    expect(pi.model.state.callCount).toBe(busy ? 4 : 3);
+  });
+});
+
 it.each([
   { order: "before", attempts: 2 },
   { order: "after", attempts: 1 },
