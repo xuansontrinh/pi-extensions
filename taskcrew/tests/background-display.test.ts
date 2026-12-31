@@ -22,7 +22,7 @@ import { memoryTerminal } from "./support/display.js";
 import { scoutHome } from "./support/inspection.js";
 import { createOfflineSession } from "./support/offline-pi.js";
 import { suiteTimeout } from "./support/ownership.js";
-import { expectReceipt, heldCommand, shellHome, shellSession } from "./support/shell-session.js";
+import { shellHome, shellSession } from "./support/shell-session.js";
 import { within } from "./support/task-lifecycle.js";
 import { withPendingWork, writeFileIn } from "./support/temp-dir.js";
 
@@ -40,22 +40,13 @@ async function displayCompletion(kind: "crew reply" | "crew error" | "command ex
   await withPendingWork(async (track) => {
     if (kind === "command excerpt") {
       const file = await writeFileIn(home.cwd, "command-output.txt", output);
-      const work = heldCommand(
-        home.cwd,
+      const { task, release } = await pi.startHeldCommand(
+        track,
         "display",
         "",
         `process.stdout.write(fs.readFileSync(${JSON.stringify(file)}));`,
       );
-      const turn = pi.startCommand(
-        track,
-        "taskcrew_command",
-        { command: work.command, background: true },
-        "display",
-        work.release,
-      );
-      const task = expectReceipt(await pi.result("display"));
-      await turn;
-      await work.release();
+      await release();
       await within(pi.lifecycle.wait(task), "the command finishing");
     } else {
       const runs = holdRuns();

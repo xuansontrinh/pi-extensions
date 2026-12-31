@@ -1,4 +1,4 @@
-import { fauxProvider, fauxToolCall, type TranscriptContext } from "@earendil-works/pi-ai";
+import { contentText, fauxProvider, fauxToolCall, type TranscriptContext } from "@earendil-works/pi-ai";
 import {
   createAgentSessionRuntime,
   SessionManager,
@@ -18,10 +18,7 @@ export const outputControls = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/;
 
 export const backgroundScout = (task: string) => fauxToolCall("subagent", { ...scout(task), background: true });
 
-export const messageText = (content: string | readonly { type: string; text?: string }[]) =>
-  typeof content === "string"
-    ? content
-    : content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("");
+export const messageText = (content: Parameters<typeof contentText>[0]) => contentText(content, "");
 
 export const requestText = ({ messages }: TranscriptContext) =>
   messages.map(({ content }) => messageText(content)).join("\n");

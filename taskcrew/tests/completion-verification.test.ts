@@ -1,8 +1,9 @@
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall, type TranscriptContext } from "@earendil-works/pi-ai";
 import { SessionManager, type ExtensionFactory } from "@earendil-works/pi-coding-agent";
-import { expect, it, vi } from "vitest";
-import { COMPLETION_MESSAGE, savedTasks } from "../src/transcript.js";
+import { expect, it, onTestFinished, vi } from "vitest";
+import * as processOwnership from "../src/process-ownership.js";
+import { COMPLETION_MESSAGE, describeNumbers, NUMBERS_ENTRY, savedTasks } from "../src/transcript.js";
 import { REPLY_WITHHELD } from "../src/verification.js";
 import { ENTER } from "./support/activity.js";
 import {
@@ -35,7 +36,7 @@ import { withPendingWork, writeFileIn } from "./support/temp-dir.js";
 vi.mock("../src/runner.js");
 
 it(
-  "decodes safe saved batch replies and does not restore originals over a context filter or edit",
+  "decodes safe saved batch replies but withholds them after filtering, edits or task number conflicts",
   suiteTimeout,
   async () => {
     const home = await delegationHome({ history: { enabled: true, retentionDays: 1 } });
@@ -109,17 +110,34 @@ it(
       const entry = manager
         .getEntries()
         .find((entry) => entry.type === "custom_message" && entry.customType === COMPLETION_MESSAGE)!;
+      const launch = manager
+        .getEntries()
+        .find((entry) => entry.type === "custom" && entry.customType === NUMBERS_ENTRY);
+      if (launch?.type !== "custom") throw new Error("Missing task numbers");
+      const { numbers } = launch.data as { numbers: number[] };
+      const checkDispute = async () => {
+        await assertWithheld();
+        expect(savedTasks(manager)).toMatchObject([
+          { status: "completed", output: REPLY_WITHHELD },
+          { status: "failed", output: REPLY_WITHHELD },
+        ]);
+      };
+      numbers.reverse();
+      await checkDispute();
+      numbers.reverse();
+      const beforeCollision = manager.getLeafId()!;
+      for (const number of numbers) {
+        manager.appendCustomEntry(NUMBERS_ENTRY, describeNumbers(undefined, [number], true));
+        await checkDispute();
+        manager.branch(beforeCollision);
+      }
       manager.appendContextEdit(entry.id, { content: replacement });
-      await assertWithheld();
-      expect(savedTasks(manager)).toMatchObject([
-        { status: "completed", output: REPLY_WITHHELD },
-        { status: "failed", output: REPLY_WITHHELD },
-      ]);
+      await checkDispute();
     });
   },
 );
 
-it.each(["branch summary", "compaction", "split-turn compaction"] as const)(
+it.each(["branch summary", "edited preparation", "compaction", "split-turn compaction"] as const)(
   "withholds disputed output from Pi's native %s without changing saved completions",
   suiteTimeout,
   async (summary) => {
@@ -129,6 +147,14 @@ it.each(["branch summary", "compaction", "split-turn compaction"] as const)(
     const disputed = "Disputed diagnostic";
     const replacement = "Unverified replacement";
     const modify: ExtensionFactory = (pi) => {
+      pi.on("session_before_tree", ({ preparation: { entriesToSummarize } }) => {
+        if (summary !== "edited preparation") return;
+        for (const [index, entry] of entriesToSummarize.entries()) {
+          if (entry.type === "custom_message" && JSON.stringify(entry.content).includes(disputed)) {
+            entriesToSummarize[index] = { ...entry, content: replacement };
+          }
+        }
+      });
       pi.on("message_end", ({ message }) => {
         if (
           message.role !== "custom" ||
@@ -140,11 +166,11 @@ it.each(["branch summary", "compaction", "split-turn compaction"] as const)(
         if (summary === "split-turn compaction") return { message: { ...message, details: undefined } };
       });
     };
-    const {
-      runtime: { session },
-      model,
-      close,
-    } = await crewConversation(home, manager, [modify]);
+    const { session, model, close } = await shellSession(home, {
+      sessionManager: manager,
+      mode: "rpc",
+      before: [modify],
+    });
     const runs = holdRuns();
     const automatic = vi.fn((_request: TranscriptContext) =>
       fauxAssistantMessage("I received the task update. ".repeat(12)),
@@ -178,7 +204,7 @@ it.each(["branch summary", "compaction", "split-turn compaction"] as const)(
       }
       const entries = structuredClone(manager.getEntries());
       model.setResponses([summarize, summarize]);
-      if (summary === "branch summary") {
+      if (summary === "branch summary" || summary === "edited preparation") {
         expect(await track(session.navigateTree(common, { summarize: true }), close)).toMatchObject({
           cancelled: false,
           summaryEntry: { type: "branch_summary", fromHook: false },
@@ -272,6 +298,47 @@ it("opens /taskcrew newest first with a verified background task selected", suit
       expect(inspector).toContain(reply);
     }, patient);
     pi.press(KEYS.escape);
+    pi.press(KEYS.escape);
+    await opening;
+  });
+});
+
+it("does not launch a background command if Pi cannot save its task number", suiteTimeout, async () => {
+  const home = await shellHome();
+  const sessionManager = SessionManager.inMemory(home.cwd);
+  const pi = await shellSession(home, { sessionManager });
+  const save = sessionManager.appendCustomEntry.bind(sessionManager);
+  const append = vi.spyOn(sessionManager, "appendCustomEntry").mockImplementation((type, data) => {
+    if (type === NUMBERS_ENTRY) throw new Error("cannot save command number");
+    return save(type, data);
+  });
+  onTestFinished(() => void append.mockRestore());
+  const launch = vi.spyOn(processOwnership, "ownedLaunch");
+  onTestFinished(() => void launch.mockRestore());
+
+  const result = await pi.command("taskcrew_command", { command: ":", background: true }, "unsaved");
+  expect(result).toMatchObject({ isError: true, text: expect.stringContaining("cannot save command number") });
+  await expect(within(pi.lifecycle.wait(1), "the unsaved command")).resolves.toMatchObject({ status: "cancelled" });
+  expect(launch).not.toHaveBeenCalled();
+});
+
+it("shows the launch diagnostic when a background command never reached its receipt", suiteTimeout, async () => {
+  const pi = await shellSession(await shellHome());
+  const launch = vi.spyOn(processOwnership, "ownedLaunch").mockImplementation(() => {
+    throw new Error("Process ownership setup unavailable");
+  });
+  onTestFinished(() => void launch.mockRestore());
+  const result = await pi.command("taskcrew_command", { command: ":", background: true }, "launch");
+  expect(result.isError).toBe(true);
+  expect(launch).toHaveBeenCalledOnce();
+  await withPendingWork(async (track) => {
+    const opening = track(pi.session.prompt("/taskcrew"), pi.close);
+    await vi.waitFor(
+      () =>
+        expect(inspectorScreen(pi)).toMatch(/Error: Could not safely launch[^]*Process ownership setup\s+unavailable/),
+      patient,
+    );
+    expect(inspectorScreen(pi)).not.toContain("completion could not be verified");
     pi.press(KEYS.escape);
     await opening;
   });

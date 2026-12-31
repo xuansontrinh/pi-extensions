@@ -31,7 +31,7 @@ import { scoutHome } from "./support/inspection.js";
 import { suiteTimeout } from "./support/ownership.js";
 import { patient } from "./support/readiness.js";
 import { resultFor, saveChild } from "./support/saved-child.js";
-import { expectReceipt, heldCommand, shellHome, shellSession } from "./support/shell-session.js";
+import { heldCommand, shellHome, shellSession } from "./support/shell-session.js";
 import { cancelled, within } from "./support/task-lifecycle.js";
 import { withPendingWork, writeFileIn } from "./support/temp-dir.js";
 
@@ -57,26 +57,17 @@ it(
     vi.spyOn(pi.session.settingsManager, "getCompactionKeepRecentTokens").mockReturnValue(32);
     const progress = "owner-branch-progress";
     const final = "owner-branch-completion";
-    const work = heldCommand(
-      home.cwd,
-      "owner",
-      `fs.appendFileSync('starts', 'launch\\n'); console.log('${progress}');`,
-      `console.log('${final}');`,
-    );
     const foreground = heldCommand(home.cwd, "foreground", "console.log('interruptible foreground');");
 
     await withPendingWork(async (track) => {
       await track(pi.prompt(), () => pi.session.abort());
       const common = manager.getLeafId()!;
-      const turn = pi.startCommand(
+      const { task, release } = await pi.startHeldCommand(
         track,
-        "taskcrew_command",
-        { command: work.command, background: true },
         "owner",
-        work.release,
+        `fs.appendFileSync('starts', 'launch\\n'); console.log('${progress}');`,
+        `console.log('${final}');`,
       );
-      const task = expectReceipt(await pi.result("owner"));
-      await turn;
       await vi.waitFor(() => expect(pi.lifecycle.inspect(task)?.output).toContain(progress), patient);
       const readOutput = (id: string) => pi.command("taskcrew_output", { task }, id);
       expect(await readOutput("before-interruption")).toMatchObject({
@@ -107,7 +98,7 @@ it(
       const sibling = await readOutput("sibling-before-completion");
       expect(sibling.isError).toBe(true);
       expect(sibling.text).not.toContain(progress);
-      await work.release();
+      await release();
       await expect(
         within(pi.lifecycle.wait(task), "the command finishing while another branch is selected"),
       ).resolves.toMatchObject({ status: "completed" });

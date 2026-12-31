@@ -228,7 +228,7 @@ unavailable in RPC, print or JSON mode, restricted helpers, and when TaskCrew de
 protections. TaskCrew never wraps Pi's `bash`, `!` or `!!`, and cannot move their executions. Applicable Pi tool hooks
 still apply to calls and results from `taskcrew_command` and `taskcrew_output`, including the acknowledgement when a
 command moves. TaskCrew validates the final command after hook edits and refuses to launch if ownership cannot be
-established. Never retry a refusal through another tool.
+established. Never retry a refusal through another tool, whether Bash or `taskcrew_command` denied the command.
 
 Pi alone decides which tools are active, including on startup, resume, `/tree` and `/reload`. Saving **On** takes
 immediate effect in a compatible session, but does not activate tools Pi omitted. A saved **On · Unavailable** preference
@@ -275,6 +275,13 @@ With TaskCrew loaded, missing or changed completion evidence means the model and
 status and an unavailable-reply notice. Reopening does not restart tasks or resend notices. Existing session files are
 not rewritten: older notices may lack enough evidence to verify their output or still contain raw terminal controls
 in Pi's native views. TaskCrew's chat renderer still protects those rows.
+
+**Reloading while a notice is pending.** Pi can queue an internal `/taskcrew` command with a random identifier,
+never the task result. TaskCrew ignores stale commands it receives after reload. If Pi renames `/taskcrew`, TaskCrew's
+input hook can catch the old name only if no extension claims it. Pi runs matching slash commands before input hooks,
+so another extension can receive the queued command instead. If the reload removes TaskCrew entirely, Pi may send the
+command and identifier to the model as a prompt. We observed this last case only in a controlled simulation, not in
+normal use.
 
 ## History and privacy
 
@@ -489,8 +496,10 @@ reply. If none follows, it is `failed` and keeps the earlier text as partial out
 summary of the run holds does not count. A malformed event from the child also fails the task, even if a complete reply
 follows it.
 
-**Size limit.** Pi limits tool output to 50 KB and 2,000 lines. A reply, or a serialized batch, over either limit is not
-truncated: the parent gets an error naming the limit and the complete results stay in the tool details.
+**Size limit.** Foreground tool results are limited to 50 KB and 2,000 lines. A reply or serialized batch over either
+limit is not truncated: the parent gets an error naming the limit and the complete results stay in the tool details.
+Automatic [background completions](#background-completions) deliver verified crew replies without these tool-result
+limits or the command excerpt limits.
 
 **Cancellation.** Cancelling a call, quitting, reloading, or replacing the session stops the children and their ordinary
 descendant commands. Queued tasks never start. Cleanup shares an eight-second deadline. If the extension cannot confirm

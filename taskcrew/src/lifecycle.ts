@@ -1,5 +1,5 @@
 import { addAbortListener } from "node:events";
-import { BUDGET_MS } from "./process-ownership.js";
+import { BUDGET_MS, errorCode } from "./process-ownership.js";
 import { formatTimeout, MAX_VIEW_CHARS, type TaskView } from "./renderer.js";
 import type { RunResult } from "./runner.js";
 import type { createTaskBoard } from "./tool.js";
@@ -22,6 +22,7 @@ export interface TaskExecution {
 interface Work {
   kind: ManagedView["kind"];
   identity?: Pick<TaskView, "agent" | "task" | "title" | "model" | "thinkingLevel" | "cwd">;
+  onQueued?(number: number): void;
   run: ((execution: TaskExecution) => Promise<RunResult>) | RunResult;
   deadline?: number;
   timeoutMs?: number;
@@ -112,7 +113,7 @@ export function createTaskLifecycle({
     const report = () => {
       if (ready) onUpdate?.(tasks.map(({ view }) => view));
     };
-    const tasks = work.map(({ kind, identity, run, deadline, timeoutMs, moveAfterMs, commandOutput }) => {
+    const tasks = work.map(({ kind, identity, onQueued, run, deadline, timeoutMs, moveAfterMs, commandOutput }) => {
       const number = board.nextNumber();
       let view: ManagedView = {
         id: String(number),
@@ -203,6 +204,10 @@ export function createTaskLifecycle({
         },
         publish,
         cancel,
+        rollback() {
+          controller.abort();
+          settle({ status: "cancelled", usage: view.usage });
+        },
         begin() {
           if (typeof run !== "function") {
             settle(run);
@@ -210,6 +215,7 @@ export function createTaskLifecycle({
           }
           if (!signal.aborted && deadline !== undefined) clearDeadline = atDeadline(deadline, cancel);
           publish();
+          onQueued?.(number);
           void Promise.resolve()
             .then(() => {
               signal.throwIfAborted();
@@ -255,7 +261,12 @@ export function createTaskLifecycle({
             })
             .then(settle, (error: unknown) => {
               settle(
-                signal.aborted && error === signal.reason
+                signal.aborted &&
+                  (error === signal.reason ||
+                    (error instanceof Error &&
+                      error.name === "AbortError" &&
+                      error.cause === signal.reason &&
+                      errorCode(error) === "ABORT_ERR"))
                   ? { status: "cancelled", usage: view.usage }
                   : {
                       status: "failed",
@@ -270,10 +281,28 @@ export function createTaskLifecycle({
     const cancelAll = () => tasks.forEach(({ cancel }) => cancel(caller?.reason));
     if (caller?.aborted) cancelAll();
     else if ((!background || pendingReceipt) && caller) listener = addAbortListener(caller, cancelAll);
-    for (const task of tasks) task.begin();
-    ready = true;
-    report();
-    if (background && !pendingReceipt) acknowledge();
+    // No queued runner can start until this synchronous handoff succeeds.
+    try {
+      for (const task of tasks) task.begin();
+      ready = true;
+      report();
+    } catch (error) {
+      ready = false;
+      detachCaller();
+      // A subscriber may throw again when notified of cancellation. Still settle every member.
+      const errors = [error];
+      for (const task of tasks) {
+        try {
+          task.rollback();
+        } catch (failure) {
+          errors.push(failure);
+        }
+      }
+      if (errors.length > 1) throw new AggregateError(errors, error instanceof Error ? error.message : String(error));
+      throw error;
+    }
+    // Each runner gets its synchronous admission step before the receipt snapshots the queue.
+    if (background && !pendingReceipt) queueMicrotask(acknowledge);
     const final = Promise.all(tasks.map(({ final }) => final)).finally(detachCaller);
     return { numbers: tasks.map(({ number }) => number), response: Promise.race([receipt, final]), final };
   }

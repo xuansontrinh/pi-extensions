@@ -1,5 +1,5 @@
-import { fauxAssistantMessage } from "@earendil-works/pi-ai";
-import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import { contentText, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import type { AgentSession, ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { expect, it, vi } from "vitest";
 import {
   backgroundScout,
@@ -8,16 +8,69 @@ import {
   observeConversation,
   waitForCompletion,
 } from "./support/background-conversation.js";
-import { completed, holdRuns, waitForStartedTasks } from "./support/delegation.js";
-import { gate, PARENT_REPLY } from "./support/display.js";
+import { completed, globalAgentsDir, holdRuns, waitForStartedTasks, writeAgent } from "./support/delegation.js";
+import { gate, PARENT_REPLY, scout } from "./support/display.js";
 import { scoutHome } from "./support/inspection.js";
 import { suiteTimeout } from "./support/ownership.js";
 import { patient } from "./support/readiness.js";
-import { shellSession } from "./support/shell-session.js";
+import { expectReceipt, shellHome, shellSession } from "./support/shell-session.js";
 import { within } from "./support/task-lifecycle.js";
 import { withPendingWork } from "./support/temp-dir.js";
 
 vi.mock("../src/runner.js");
+
+it("leaves successful nested background crew and command results to the calling tool", suiteTimeout, async () => {
+  const home = await shellHome();
+  await writeAgent(globalAgentsDir(home), "scout");
+  const receipts: { text: string; isError: boolean }[] = [];
+  const wrapper: ExtensionFactory = (api) =>
+    api.registerTool({
+      name: "private_checks",
+      label: "Checks",
+      description: "Run private checks",
+      parameters: { type: "object" },
+      async execute(_id, _input, _signal, _update, ctx) {
+        for (const [name, args] of [
+          ["subagent", scout("Check privately.")],
+          ["taskcrew_command", { command: "printf 'private-%s' command" }],
+        ] as const) {
+          const { result, isError } = await ctx.executeTool(name, { ...args, background: true });
+          receipts.push({ text: contentText(result.content), isError });
+        }
+        return { content: [{ type: "text", text: "Checks accepted." }], details: {} };
+      },
+    });
+  const observed = observeConversation();
+  const pi = await shellSession(home, { after: [wrapper, observed.extension] });
+  const runs = holdRuns();
+  await withPendingWork(async (track) => {
+    await track(pi.prompt(fauxToolCall("private_checks", {})), pi.close);
+    expect(receipts).toHaveLength(2);
+    const [crew, command] = receipts.map((receipt) => expectReceipt(receipt));
+    await waitForStartedTasks(runs, 1);
+    runs[0]!.finish(completed("private-crew"));
+    for (const [number, output] of [
+      [crew!, "private-crew"],
+      [command!, "private-command"],
+    ] as const) {
+      await expect(within(pi.lifecycle.wait(number), "the nested task's result")).resolves.toMatchObject({
+        status: "completed",
+        output,
+      });
+    }
+    await track(pi.prompt(backgroundScout("Report publicly.")), pi.close);
+    await waitForStartedTasks(runs, 2);
+    pi.model.appendResponses([fauxAssistantMessage("Received.")]);
+    runs[1]!.finish(completed("public result"));
+    await waitForCompletion(observed, "public result");
+    await within(pi.session.waitForIdle(), "settling the direct notification");
+    expect(pi.model.state.callCount).toBe(5);
+    expect(pi.session.messages.filter(({ role }) => role === "custom")).toHaveLength(1);
+    expect(JSON.stringify(observed.requests)).not.toMatch(
+      /private-crew|private-command|Command #2 completed|Crew task #1 completed/,
+    );
+  });
+});
 
 it.each([false, true])("keeps the waiting line out of history (busy: %s)", suiteTimeout, async (busy) => {
   const observed = observeConversation();
@@ -113,20 +166,39 @@ it.each([
   },
 );
 
+function settlementGate() {
+  const settling = gate();
+  const releaseSettlement = gate();
+  const pause = {
+    armed: false,
+    async handler() {
+      if (!pause.armed) return;
+      pause.armed = false;
+      settling.open();
+      await releaseSettlement.opened;
+    },
+  };
+  return { pause, settling, releaseSettlement };
+}
+
+function observeDispatch(session: AgentSession) {
+  const wake = vi.spyOn(session, "sendUserMessage");
+  const sent = vi.spyOn(session, "sendCustomMessage");
+  const waitForDispatches = (count: number) =>
+    vi.waitFor(() => expect(wake.mock.calls.length + sent.mock.calls.length).toBe(count), patient);
+  return { sent, waitForDispatches };
+}
+
 it.each([false, true])(
   "keeps a completion deferred by settlement off the sibling branch (reload: %s)",
   suiteTimeout,
   async (reload) => {
-    const settling = gate();
-    const release = gate();
-    let hold = false;
+    const { pause, settling, releaseSettlement: release } = settlementGate();
+    let loaded = false;
     const delayed: ExtensionFactory = (pi) => {
-      pi.on("agent_settled", async () => {
-        if (!hold) return;
-        hold = false;
-        settling.open();
-        await release.opened;
-      });
+      if (loaded) pi.registerCommand("taskcrew", { handler: async () => {} });
+      loaded = true;
+      pi.on("agent_settled", pause.handler);
     };
     const {
       runtime: { session },
@@ -136,8 +208,7 @@ it.each([false, true])(
     } = await crewConversation(await scoutHome(), undefined, [delayed]);
     const marker = "Only on the originating branch";
     const runs = holdRuns();
-    const wake = vi.spyOn(session, "sendUserMessage");
-    const sent = vi.spyOn(session, "sendCustomMessage");
+    const { waitForDispatches } = observeDispatch(session);
     model.setResponses([
       fauxAssistantMessage("Ready."),
       fauxAssistantMessage(backgroundScout("Start the check."), { stopReason: "toolUse" }),
@@ -147,19 +218,20 @@ it.each([false, true])(
     await withPendingWork(async (track) => {
       await track(session.prompt("Start here."), close);
       const common = session.sessionManager.getLeafId()!;
-      hold = true;
+      pause.armed = true;
       const turn = track(session.prompt("Run the check in the background."), release.open);
       await within(settling.opened, "the paused settlement hook");
       await waitForStartedTasks(runs, 1);
       const origin = session.sessionManager.getLeafId()!;
       runs[0]!.finish(completed(marker));
-      await vi.waitFor(() => expect(wake.mock.calls.length + sent.mock.calls.length).toBe(1));
+      await waitForDispatches(1);
 
       await session.navigateTree(common);
       if (reload) await session.reload();
       release.open();
       await turn;
       expect(model.state.callCount).toBe(3);
+      expect(JSON.stringify(session.messages)).not.toContain("--internal-completion-wake");
       expect(completionMessages(session.messages, marker)).toEqual([]);
       expect(session.sessionManager.getBranch()).not.toContainEqual(
         expect.objectContaining({ type: "custom_message" }),
@@ -179,21 +251,14 @@ it.each([false, true])(
 );
 
 it("waits for in-progress navigation before handing an automated result to Pi", suiteTimeout, async () => {
-  const settling = gate();
-  const releaseSettlement = gate();
+  const { pause, settling, releaseSettlement } = settlementGate();
   const navigating = gate();
   const releaseNavigation = gate();
   const starting = vi.fn();
   const releaseStart = gate();
-  let holdSettlement = false;
   let holdNavigation = true;
   const delayed: ExtensionFactory = (pi) => {
-    pi.on("agent_settled", async () => {
-      if (!holdSettlement) return;
-      holdSettlement = false;
-      settling.open();
-      await releaseSettlement.opened;
-    });
+    pi.on("agent_settled", pause.handler);
     pi.on("session_before_tree", async () => {
       if (!holdNavigation) return;
       holdNavigation = false;
@@ -210,13 +275,12 @@ it("waits for in-progress navigation before handing an automated result to Pi", 
   const { session, prompt, close } = await shellSession(await scoutHome(), { after: [delayed, observed.extension] });
   const runs = holdRuns();
   const marker = "Completion withheld during navigation";
-  const wake = vi.spyOn(session, "sendUserMessage");
-  const sent = vi.spyOn(session, "sendCustomMessage");
+  const { waitForDispatches } = observeDispatch(session);
   const idle = vi.spyOn(session, "waitForIdle");
   await withPendingWork(async (track) => {
     await track(prompt(), close);
     const common = session.sessionManager.getLeafId()!;
-    holdSettlement = true;
+    pause.armed = true;
     const turn = track(prompt(backgroundScout("Check independently.")), () => {
       releaseSettlement.open();
       releaseStart.open();
@@ -225,7 +289,7 @@ it("waits for in-progress navigation before handing an automated result to Pi", 
     const origin = session.sessionManager.getLeafId()!;
     await waitForStartedTasks(runs, 1);
     runs[0]!.finish(completed(marker));
-    await vi.waitFor(() => expect(wake.mock.calls.length + sent.mock.calls.length).toBe(1));
+    await waitForDispatches(1);
 
     const navigation = track(session.navigateTree(common), releaseNavigation.open);
     await within(navigating.opened, "the paused tree guard");
@@ -249,22 +313,15 @@ it("waits for in-progress navigation before handing an automated result to Pi", 
 it("does not queue a payload when navigation resolves the idle wait during settlement", suiteTimeout, async () => {
   const replying = gate();
   const releaseReply = gate();
-  const settling = gate();
-  const releaseSettlement = gate();
-  let hold = false;
+  const { pause, settling, releaseSettlement } = settlementGate();
   let cancel = true;
   const delayed: ExtensionFactory = (pi) => {
     pi.on("before_agent_start", async ({ messageType }) => {
-      if (messageType !== "user" || !hold) return;
+      if (messageType !== "user" || !pause.armed) return;
       replying.open();
       await releaseReply.opened;
     });
-    pi.on("agent_settled", async () => {
-      if (!hold) return;
-      hold = false;
-      settling.open();
-      await releaseSettlement.opened;
-    });
+    pi.on("agent_settled", pause.handler);
     pi.on("session_before_tree", () => {
       if (!cancel) return;
       cancel = false;
@@ -275,15 +332,14 @@ it("does not queue a payload when navigation resolves the idle wait during settl
   const { session, prompt, close } = await shellSession(await scoutHome(), { after: [delayed, observed.extension] });
   const runs = holdRuns();
   const marker = "Completion held until settlement ends";
-  const wake = vi.spyOn(session, "sendUserMessage");
-  const sent = vi.spyOn(session, "sendCustomMessage");
+  const { sent, waitForDispatches } = observeDispatch(session);
   const idle = vi.spyOn(session, "waitForIdle");
   await withPendingWork(async (track) => {
     await track(prompt(), close);
     const common = session.sessionManager.getLeafId()!;
     await track(prompt(backgroundScout("Check independently.")), close);
     await waitForStartedTasks(runs, 1);
-    hold = true;
+    pause.armed = true;
     const turn = track(prompt(), () => {
       releaseReply.open();
       releaseSettlement.open();
@@ -296,7 +352,7 @@ it("does not queue a payload when navigation resolves the idle wait during settl
     const origin = session.sessionManager.getLeafId()!;
 
     expect(await session.navigateTree(common)).toMatchObject({ cancelled: true });
-    await vi.waitFor(() => expect(wake.mock.calls.length + sent.mock.calls.length).toBe(2));
+    await waitForDispatches(2);
     expect(await session.navigateTree(common)).toMatchObject({ cancelled: false });
     releaseSettlement.open();
     await turn;

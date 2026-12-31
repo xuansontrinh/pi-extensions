@@ -86,8 +86,9 @@ import {
   type CompletionStatus,
   type TaskOrigin,
 } from "./src/transcript.js";
-import { COMMAND_TOOL, type SubagentConfig } from "./src/types.js";
+import { COMMAND_TOOL, isLive, type SubagentConfig } from "./src/types.js";
 import { FINAL_STATUSES, listIn, REPLY_WITHHELD, valueIn, withholdReply, type Dispatch } from "./src/verification.js";
+import { isRandomUUID } from "./src/windows-scratch-lease.js";
 import { reclaimCompilerScratch } from "./src/windows-scratch.js";
 
 type SubagentTool = ReturnType<typeof createSubagentTool>;
@@ -99,6 +100,7 @@ const SETTINGS_ARGUMENT = { value: "settings", label: "settings", description: "
 const suggestsSettings = (prefix: string) =>
   prefix !== SETTINGS_ARGUMENT.value && SETTINGS_ARGUMENT.value.startsWith(prefix);
 const COMPLETION_WAKE = "--internal-completion-wake";
+const wakePattern = new RegExp(`^/${TASKCREW_COMMAND}(?::\\d+)? ${COMPLETION_WAKE}=(.+)$`);
 
 const SHARED_ID_WARNING =
   "Warning: another tool's call has the same ID, so Pi's own rows above may show wrong, missing or duplicate results.";
@@ -185,10 +187,8 @@ export default function subagentExtension(
   const sessionController = new AbortController();
   const wakeArgs = `${COMPLETION_WAKE}=${randomUUID()}`;
   let completionWake: ((ctx: ExtensionCommandContext) => Promise<void>) | undefined;
-  const completions = createCompletionDelivery(pi, sessionController.signal, (wake) => {
-    if (completionWake) return;
-    // Pi emits no event when a tree guard cancels navigation, and waitForIdle is only available to commands.
-    const command = pi
+  const taskcrewCommand = () =>
+    pi
       .getCommands()
       .find(
         ({ name, source, description }) =>
@@ -196,9 +196,17 @@ export default function subagentExtension(
           description === TASKCREW_COMMAND_DESCRIPTION &&
           (name === TASKCREW_COMMAND || name.startsWith(`${TASKCREW_COMMAND}:`)),
       );
+  const completions = createCompletionDelivery(pi, sessionController.signal, (wake) => {
+    if (completionWake) return;
+    // Pi emits no event when a tree guard cancels navigation, and waitForIdle is only available to commands.
+    const command = taskcrewCommand();
     if (!command) return;
     completionWake = wake;
     pi.sendUserMessage(`/${command.name} ${wakeArgs}`, { expandPromptTemplates: true });
+  });
+  // Reload can change a colliding command's invocation name while Pi defers the wake during settlement.
+  pi.on("input", ({ source, text }) => {
+    if (source === "extension" && isRandomUUID(wakePattern.exec(text)?.[1] ?? "")) return { action: "handled" };
   });
   let session: { tool: Promise<SubagentTool>; calls: Set<Promise<unknown>> } | undefined;
   let closeView: (() => void) | undefined;
@@ -282,7 +290,8 @@ export default function subagentExtension(
       const call = callsByInput.get(input);
       if (!call) return;
       preflight = undefined;
-      const task = board.get(String(number))!;
+      // The output getters retain the capture even after the board evicts the command.
+      const { commandOutput: _capture, ...task } = board.get(String(number))!;
       call.tasks = [task];
       commandLabels.set(number, task.task);
       const args = repliedCalls[call.place.position]?.args;
@@ -333,7 +342,6 @@ export default function subagentExtension(
     },
   });
 
-  const isLive = ({ status }: TaskView) => status === "running" || status === "queued";
   const currentIds = () => currentRun.flatMap(({ tasks }) => tasks.map(({ id }) => id));
   const backgroundIsLive = (task: TaskView) => task.mode === "background" && isLive(task);
 
@@ -448,9 +456,9 @@ export default function subagentExtension(
     }
   }
 
-  function showApproval(call: StartedCall, pending: boolean) {
+  function showApproval(call: StartedCall, phase: DispatchPhase) {
     if (call.ended) return;
-    call.phase = pending ? "Awaiting approval" : "Preparing";
+    call.phase = phase;
     if (call.isSubagent) labelCalls();
   }
 
@@ -602,7 +610,7 @@ export default function subagentExtension(
                 .finally(() => calls.delete(recording));
               calls.add(recording);
             },
-            (pending) => started && showApproval(started, pending),
+            (phase) => started && showApproval(started, phase),
           ),
         )
         .then((result) => {
@@ -758,10 +766,10 @@ export default function subagentExtension(
     }
   });
   pi.on("ui_prompt_start", ({ kind }) => {
-    if (preflight && (kind === "confirm" || kind === "select")) showApproval(preflight, true);
+    if (preflight && (kind === "confirm" || kind === "select")) showApproval(preflight, "Awaiting approval");
   });
   pi.on("ui_prompt_end", () => {
-    if (preflight?.phase === "Awaiting approval") showApproval(preflight, false);
+    if (preflight?.phase === "Awaiting approval") showApproval(preflight, "Preparing");
   });
   // Pi ends a call that it does not run, which has no duration, before it starts the next. The results of all calls
   // follow only once the others have run.
@@ -774,10 +782,15 @@ export default function subagentExtension(
       call.ended = true;
       if (preflight === call) preflight = undefined;
       if (isError && call.tasks.length === 0) {
-        call.phase = durationMs === undefined || (call.isSubagent && call.phase) ? "Denied" : "Not started";
+        call.phase = durationMs === undefined || call.phase === "Denied" ? "Denied" : "Not started";
         labelCalls();
       }
-      if (call.toolName === COMMAND_TOOL && call.tasks[0]) call.tasks = [board.get(call.tasks[0].id) ?? call.tasks[0]];
+      if (call.toolName === COMMAND_TOOL && call.tasks[0]) {
+        const task = call.tasks[0];
+        const startedAt = board.get(task.id)?.startedAt;
+        if (startedAt !== undefined) task.startedAt = startedAt;
+        else call.phase = "Not started";
+      }
     }
     if (durationMs === undefined) settleNumbers(startedCalls.length - 1);
   });
@@ -868,14 +881,7 @@ export default function subagentExtension(
           },
         };
       });
-      const command = pi
-        .getCommands()
-        .find(
-          ({ name, source, description }) =>
-            source === "extension" &&
-            description === TASKCREW_COMMAND_DESCRIPTION &&
-            (name === TASKCREW_COMMAND || name.startsWith(`${TASKCREW_COMMAND}:`)),
-        );
+      const command = taskcrewCommand();
       if (command) {
         const start = `/${command.name} `;
         const isSettingsPrefix = (lines: string[], line: number, col: number) => {
@@ -1071,9 +1077,11 @@ export default function subagentExtension(
         });
         let verified = new Map<string, CompletionStatus>();
         let leaf: string | null | undefined;
-        const inspectsCompletion = ({ id, kind, mode, status }: TaskView) =>
+        const inspectsCompletion = ({ id, kind, mode, status, startedAt }: TaskView) =>
           FINAL_STATUSES.includes(status) &&
-          (kind === "shell" ? mode === "background" && commands.isDirect(Number(id)) : directBackgroundCrew.has(id));
+          (kind === "shell"
+            ? startedAt !== undefined && mode === "background" && commands.isDirect(Number(id))
+            : directBackgroundCrew.has(id));
         const hasVerifiedCompletion = ({ id, kind, status }: TaskView, completions = verified) => {
           const recorded = completions.get(id);
           return recorded?.kind === kind && recorded?.status === status;
@@ -1151,7 +1159,7 @@ export default function subagentExtension(
   });
 
   // Pi can exit as soon as the handlers return, so child processes must be gone by then.
-  pi.on("session_shutdown", async () => {
+  pi.on("session_shutdown", async (_event, ctx) => {
     sessionController.abort();
     detachShortcut?.();
     completionWake = undefined;
@@ -1161,6 +1169,8 @@ export default function subagentExtension(
     session = undefined;
     await Promise.all([lifecycle.shutdown(), injected !== lifecycle && injected?.shutdown()]);
     await Promise.allSettled(closing?.calls ?? []);
-    await commands.dispose();
+    await commands
+      .dispose()
+      .catch(() => warnUser(ctx, "TaskCrew: could not safely remove this session's temporary command logs."));
   });
 }

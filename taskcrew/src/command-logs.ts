@@ -112,6 +112,7 @@ async function removeDirectory(dir: Directory, signal?: AbortSignal) {
   mayStart();
   checkDirectory(dir);
   await rmdir(dir.path);
+  return true;
 }
 
 async function prepareDirectory(): Promise<Directory> {
@@ -288,7 +289,7 @@ export function createCommandLogStore({ perCommand, perSession }: { perCommand: 
       for (const log of active) close(log);
       active.clear();
       completed.clear();
-      if (dir) await removeDirectory(dir).catch(() => undefined);
+      if (dir && !(await removeDirectory(dir))) throw new Error("Could not verify temporary command storage.");
     },
   };
 }

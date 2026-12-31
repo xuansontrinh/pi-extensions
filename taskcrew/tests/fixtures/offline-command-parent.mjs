@@ -13,7 +13,7 @@ export async function withCommandParent(cwd, agentDir, use) {
   const { default: taskcrew } = await jiti.import("../../index.ts");
   const { createTaskLifecycle } = await jiti.import("../../src/lifecycle.ts");
   const { createTaskBoard } = await jiti.import("../../src/tool.ts");
-  const { createOfflineSession } = await jiti.import("../support/offline-pi.ts");
+  const { createOfflineSession, terminalDefaults } = await jiti.import("../support/offline-pi.ts");
   const lifecycle = createTaskLifecycle({ board: createTaskBoard() });
   const model = fauxProvider();
   const runtime = await createAgentSessionRuntime(
@@ -25,27 +25,7 @@ export async function withCommandParent(cwd, agentDir, use) {
       }),
     { cwd, agentDir, sessionManager: SessionManager.inMemory(cwd) },
   );
-  const noop = () => {};
-  const mode = new InteractiveMode(runtime, {
-    terminal: {
-      start: noop,
-      stop: noop,
-      write: noop,
-      async drainInput() {},
-      columns: 100,
-      rows: 30,
-      kittyProtocolActive: false,
-      moveBy: noop,
-      hideCursor: noop,
-      showCursor: noop,
-      clearLine: noop,
-      clearFromCursor: noop,
-      clearScreen: noop,
-      setTitle: noop,
-      setProgress: noop,
-      setProgramStatus: noop,
-    },
-  });
+  const mode = new InteractiveMode(runtime, { terminal: { ...terminalDefaults } });
   const { session } = runtime;
   try {
     await mode.init();

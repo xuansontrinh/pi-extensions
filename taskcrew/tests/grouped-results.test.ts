@@ -2,8 +2,11 @@ import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
+import { renderCommandResult, renderGroup } from "../src/renderer.js";
+import { plain } from "./support/inspection.js";
+import { namingTheme } from "./support/layout.js";
 import type { RunResult } from "../src/runner.js";
-import { describeNumbers, NUMBERS_ENTRY } from "../src/transcript.js";
+import { describeNumbers, NUMBERS_ENTRY, savedResults } from "../src/transcript.js";
 import { requestText } from "./support/background-conversation.js";
 import { answerRuns, completed, failed, globalAgentsDir, writeAgent } from "./support/delegation.js";
 import {
@@ -28,6 +31,28 @@ import { shellHome, shellSession } from "./support/shell-session.js";
 vi.mock("../src/runner.js");
 
 const command = (command: string) => fauxToolCall("taskcrew_command", { command });
+
+it.each(["Command #1 failed (100 ms, exit code 1).", "Command #2 completed.", "Command #1 completed (exit code 1)."])(
+  "does not confirm success against %s",
+  (heading) => {
+    const call = command("npm test");
+    const session = SessionManager.inMemory("/project");
+    const replyId = session.appendMessage(fauxAssistantMessage(call, { stopReason: "toolUse" }));
+    const dispatch = describeNumbers({ replyId, position: 0 }, [1], false, "npm test");
+    session.appendCustomEntry(NUMBERS_ENTRY, dispatch);
+    const result = {
+      details: { task: 1, status: "completed" },
+      content: [{ type: "text" as const, text: `${heading}\nHook replacement` }],
+    };
+    session.appendMessage(resultFor(call.id, call.name, result));
+    const group = savedResults({ replyId, calls: [call], entries: session.getBranch() });
+    const inline = renderCommandResult(result, dispatch, true, namingTheme);
+    for (const text of [plain(inline.render(110)), plain(renderGroup(group, { expanded: true }))]) {
+      expect(text).toContain("Hook replacement");
+      expect(text).not.toMatch(/Results.*1 completed|✓ Completed/);
+    }
+  },
+);
 
 it("groups commands around a crew reply in call order without restoring filtered output", suiteTimeout, async () => {
   const home = await shellHome();

@@ -4,8 +4,8 @@ import type { TaskView } from "../../src/renderer.js";
 import type { RunResult } from "../../src/runner.js";
 import type { createTaskBoard } from "../../src/tool.js";
 import type { Progress } from "../../src/types.js";
-import { completed } from "./delegation.js";
 import { gate } from "./display.js";
+import { cancelled } from "./run-results.js";
 import type { withPendingWork } from "./temp-dir.js";
 
 interface Execution {
@@ -32,7 +32,7 @@ type Acknowledgement = {
 export interface TaskLifecycle {
   start(options: StartTask): { number: number; response: Promise<RunResult | Acknowledgement> };
   inspect(number: number): TaskViewWithMode | undefined;
-  move(number: number): unknown;
+  move(number: number): boolean;
   cancel(number: number): unknown;
   wait(number: number): Promise<RunResult>;
   shutdown(): Promise<void>;
@@ -43,9 +43,14 @@ export type CreateLifecycle = (options: {
   cleanupTimeoutMs?: number;
 }) => TaskLifecycle;
 
-type Track = Parameters<Parameters<typeof withPendingWork>[0]>[0];
+export type Track = Parameters<Parameters<typeof withPendingWork>[0]>[0];
 
-export const cancelled: RunResult = { status: "cancelled", usage: completed("").usage };
+export { cancelled };
+
+export function trackWithin<T>(track: Track, work: Promise<T>, description: string, release: () => void) {
+  // A timed-out assertion must not let cleanup finish ahead of the operation it was waiting for.
+  return track(within(track(work, release), description), () => {});
+}
 
 export async function within<T>(work: Promise<T>, description: string): Promise<T> {
   const timer = new AbortController();
@@ -63,7 +68,7 @@ export async function within<T>(work: Promise<T>, description: string): Promise<
 
 export function holdTask(track: Track, lifecycle: TaskLifecycle, options: Omit<StartTask, "run">) {
   const released = gate();
-  let result = cancelled;
+  let result: RunResult = cancelled;
   const run = vi.fn((_execution: Execution) =>
     track(
       released.opened.then(() => result),
@@ -74,8 +79,8 @@ export function holdTask(track: Track, lifecycle: TaskLifecycle, options: Omit<S
   return {
     number,
     run,
-    response: track(within(response, `task ${number} caller response`), released.open),
-    final: track(within(lifecycle.wait(number), `task ${number} final result`), released.open),
+    response: trackWithin(track, response, `task ${number} caller response`, released.open),
+    final: trackWithin(track, lifecycle.wait(number), `task ${number} final result`, released.open),
     async execution() {
       await vi.waitFor(() => expect(run).toHaveBeenCalledOnce(), { timeout: 1_000 });
       return run.mock.calls[0]![0];

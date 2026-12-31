@@ -20,7 +20,7 @@ import {
   startUnrelatedProcess,
   suiteTimeout,
 } from "./support/ownership.js";
-import { expectGone, isAlive, readPid, stopOnFinish } from "./support/processes.js";
+import { blockFor, expectGone, isAlive, readPid, stopOnFinish } from "./support/processes.js";
 import { patient } from "./support/readiness.js";
 import {
   approvalDialog,
@@ -140,10 +140,14 @@ setTimeout(() => {}, 12000);`,
       expect(results.map(({ toolCallId }) => toolCallId)).toEqual(["quick", "detached"]);
       await expect(readFile(join(home.cwd, "auto.started"))).rejects.toMatchObject({ code: "ENOENT" });
       expect(lifecycle.move(3)).toBe(false);
-      const approvedAt = performance.now();
       approved.open();
+      const startedAt = await vi.waitFor(() => {
+        const task = lifecycle.inspect(3);
+        expect(task).toMatchObject({ status: "running", mode: "foreground", startedAt: expect.any(Number) });
+        return task!.startedAt!;
+      }, patient);
       expectReceipt(await result("automatic"), 3);
-      const waited = performance.now() - approvedAt;
+      const waited = Date.now() - startedAt;
       expect(waited).toBeGreaterThanOrEqual(delay * 1000 - 50);
       expect(waited).toBeLessThan((delay + 1.5) * 1000);
       expect(lifecycle.inspect(3)).toMatchObject({ mode: "background", status: "running" });
@@ -155,7 +159,8 @@ setTimeout(() => {}, 12000);`,
       expect(results.map(({ toolCallId }) => toolCallId)).toEqual(["quick", "detached", "automatic"]);
       const final = track(within(lifecycle.wait(3), "the original execution deadline"), () => lifecycle.cancel(3));
       expect(await final).toMatchObject({
-        status: expect.stringMatching(/^(failed|cancelled)$/),
+        status: "failed",
+        error: expect.stringMatching(/timed?\s*out/i),
         partialOutput: expect.stringContaining("before deadline"),
       });
       await expect(readFile(join(home.cwd, "past-original-deadline"))).rejects.toMatchObject({ code: "ENOENT" });
@@ -176,7 +181,7 @@ it("does not spend the auto-background delay on pre-launch ownership setup", sui
   const launch = processOwnership.ownedLaunch;
   let setupFinished = 0;
   const setup = vi.spyOn(processOwnership, "ownedLaunch").mockImplementationOnce((...args) => {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_100);
+    blockFor(1_100);
     const owned = launch(...args);
     setupFinished = performance.now();
     return owned;
@@ -221,7 +226,8 @@ it("preserves the original execution deadline across a manual foreground move", 
     await within(turn, "the parent reply before the timeout");
     const final = track(within(lifecycle.wait(1), "the original execution timeout"), () => lifecycle.shutdown());
     expect(await final).toMatchObject({
-      status: expect.stringMatching(/^(failed|cancelled)$/),
+      status: "failed",
+      error: expect.stringMatching(/timed?\s*out/i),
       partialOutput: expect.stringContaining("ready for move"),
     });
     await expect(readFile(join(home.cwd, "late-effect"))).rejects.toMatchObject({ code: "ENOENT" });

@@ -86,7 +86,7 @@ it.each([
   [{}, "Background"],
 ] as const)("labels the command acknowledgement for %j", (options, action) => {
   const details = { background: true, tasks: [{ number: 7, status: "running" }] };
-  const content = [{ type: "text", text: JSON.stringify(details) }];
+  const content = [{ type: "text" as const, text: JSON.stringify(details) }];
   const result = renderCommandResult(
     { details, content },
     { numbers: [7], command: "npm test", ...options },

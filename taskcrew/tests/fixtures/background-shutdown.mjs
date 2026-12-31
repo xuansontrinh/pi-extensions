@@ -6,6 +6,7 @@ import { createJiti } from "jiti";
 const jiti = createJiti(import.meta.url);
 const { createTaskLifecycle } = await jiti.import("../../src/lifecycle.ts");
 const { createTaskBoard } = await jiti.import("../../src/tool.ts");
+const { cancelled } = await jiti.import("../support/run-results.ts");
 const lifecycle = createTaskLifecycle({ board: createTaskBoard(), cleanupTimeoutMs: 2_000 });
 const started = Promise.withResolvers();
 let cleaned = false;
@@ -20,7 +21,7 @@ const task = lifecycle.start({
       started.resolve();
       if (!signal.aborted) await once(signal, "abort");
       await nextTurn();
-      return { status: "cancelled", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 } };
+      return cancelled;
     } finally {
       clearInterval(resource);
       cleaned = true;

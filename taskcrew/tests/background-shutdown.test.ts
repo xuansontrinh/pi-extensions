@@ -8,25 +8,32 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import subagentExtension from "../index.js";
 import { createTaskLifecycle } from "../src/lifecycle.js";
 import { createTaskBoard } from "../src/tool.js";
+import { emptyUsage } from "../src/types.js";
 import { completed, delegationHome } from "./support/delegation.js";
 import { createOfflineSession } from "./support/display.js";
 import { stopOnFinish } from "./support/processes.js";
-import { cancelled, holdTask, within, type CreateLifecycle } from "./support/task-lifecycle.js";
+import { cancelled, holdTask, trackWithin, type CreateLifecycle } from "./support/task-lifecycle.js";
 import { withPendingWork } from "./support/temp-dir.js";
 
 const createLifecycle: CreateLifecycle = createTaskLifecycle;
 
-it("interrupts the work a foreground caller still owns without stopping its moved work", async () => {
+it.each(["agent", "shell"] as const)("interrupts foreground work without stopping a moved %s", async (kind) => {
   const lifecycle = createLifecycle({ board: createTaskBoard() });
   const caller = new AbortController();
   await withPendingWork(async (track) => {
-    const foreground = holdTask(track, lifecycle, { kind: "agent", signal: caller.signal });
-    const moved = holdTask(track, lifecycle, { kind: "shell", signal: caller.signal });
+    const foreground = holdTask(track, lifecycle, {
+      kind: kind === "shell" ? "agent" : "shell",
+      signal: caller.signal,
+    });
+    const moved = holdTask(track, lifecycle, { kind, signal: caller.signal });
     const [foregroundRun, movedRun] = await Promise.all([foreground.execution(), moved.execution()]);
     foregroundRun.onStart();
     movedRun.onStart();
-    track(within(Promise.resolve(lifecycle.move(moved.number)), "move"), moved.release);
-    expect(await moved.response).toMatchObject({ background: true });
+    expect(lifecycle.move(moved.number)).toBe(true);
+    expect(await moved.response).toMatchObject({
+      background: true,
+      tasks: [{ number: moved.number, status: "running" }],
+    });
 
     caller.abort();
     await vi.waitFor(() => expect(foregroundRun.signal.aborted).toBe(true));
@@ -82,15 +89,14 @@ it.each(sessionEnds)(
       expect(await background.response).toMatchObject({ background: true });
 
       const ended = vi.fn();
-      const ending = track(
-        within(
-          end(runtime).then((result) => {
-            disposed = reason === "exit";
-            ended();
-            return result;
-          }),
-          "Pi session shutdown",
-        ),
+      const ending = trackWithin(
+        track,
+        end(runtime).then((result) => {
+          disposed = reason === "exit";
+          ended();
+          return result;
+        }),
+        "Pi session shutdown",
         () => {
           foreground.release();
           background.release();
@@ -123,9 +129,9 @@ it("bounds shutdown when cancellation cannot confirm cleanup and retains the fai
     const task = holdTask(track, lifecycle, { kind: "shell", background: true });
     const { signal, onStart, onProgress } = await task.execution();
     onStart();
-    onProgress({ output: "unconfirmed cleanup output", tools: [], usage: completed("").usage });
+    onProgress({ output: "unconfirmed cleanup output", tools: [], usage: emptyUsage });
     const stopped = vi.fn();
-    const shutdown = track(within(lifecycle.shutdown().then(stopped), "bounded shutdown"), task.release);
+    const shutdown = trackWithin(track, lifecycle.shutdown().then(stopped), "bounded shutdown", task.release);
 
     await vi.advanceTimersByTimeAsync(0);
     expect(signal.aborted).toBe(true);
@@ -138,7 +144,9 @@ it("bounds shutdown when cancellation cannot confirm cleanup and retains the fai
 
     task.finish(cancelled);
     await nextTurn();
-    expect(await within(lifecycle.wait(task.number), "a second wait for the final result")).toEqual(result);
+    expect(
+      await trackWithin(track, lifecycle.wait(task.number), "a second wait for the final result", task.release),
+    ).toEqual(result);
   });
 });
 

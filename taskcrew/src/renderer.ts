@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
 import { sep } from "node:path";
+import { contentText, type ImageContent, type TextContent } from "@earendil-works/pi-ai";
 import { getMarkdownTheme, type MessageRenderer, type Theme, type ThemeColor } from "@earendil-works/pi-coding-agent";
 import {
   Box,
@@ -18,6 +19,7 @@ import type { CompletionRecord, GroupResult } from "./transcript.js";
 import type { BackgroundShortcut, BoardSettings, LastTool, ThinkingLevel, ToolActivity, Usage } from "./types.js";
 import {
   backgroundReceiptOf,
+  commandHeading,
   commandResultOf,
   FINAL_STATUSES,
   finalizedCall,
@@ -190,10 +192,7 @@ export function renderCompletion(
       outputPad,
     );
   }
-  const text =
-    typeof content === "string"
-      ? content
-      : content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n");
+  const text = contentText(content, "\n");
   const box = new Box(outputPad, 1, (line) => theme.bg("customMessageBg", line));
   box.addChild(new Text(theme.fg("customMessageLabel", theme.bold(`[${customType}]`)), 0, 0));
   box.addChild(new Spacer(1));
@@ -587,11 +586,10 @@ function commandOutcome(
   expanded: boolean,
   theme: Colors,
 ): Outcome {
-  const [heading, ...lines] = text.split("\n");
+  const [, ...lines] = text.split("\n");
   // A result hook can replace the whole excerpt, including the heading.
-  const match = heading?.match(new RegExp(`^Command #${number} ${status}(?: \\(([^()]*)\\))?\\.$`));
-  const meta = match?.[1] ?? "";
-  const code = meta.match(/\bexit code (\d+)$/)?.[1];
+  const match = commandHeading(text);
+  const { meta = "", exitCode: code } = match ?? {};
   if (!expanded && status === "failed" && code && lines[0] === `Command exited with code ${code}.`) lines.shift();
   const body = match ? lines.join("\n") : text;
   return {
@@ -602,7 +600,7 @@ function commandOutcome(
 }
 
 export function renderCommandResult(
-  result: Pick<CallResult, "content"> & { details: unknown },
+  result: { content: (TextContent | ImageContent)[]; details: unknown },
   dispatch: Dispatch | undefined,
   expanded: boolean,
   theme: Colors,
@@ -613,7 +611,7 @@ export function renderCommandResult(
     const call = { command, content: result.content, details: undefined, isError: command.status !== "completed" };
     return resultText((width) => renderGroup([call], { expanded, theme, width, shortcut }));
   }
-  const text = result.content.flatMap((block) => (block.type === "text" ? [block.text ?? ""] : [])).join("\n");
+  const text = contentText(result.content, "\n");
   const receipt = backgroundReceiptOf(result, dispatch);
   return new Text(receipt ? renderBackgroundReceipt(receipt, theme) : renderText(text, expanded).join("\n"), 0, 0);
 }

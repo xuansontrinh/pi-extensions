@@ -8,14 +8,14 @@ import { dispatchLine, renderCall } from "../src/renderer.js";
 import { completionEntries, describeNumbers, NUMBERS_ENTRY, recordedCommands } from "../src/transcript.js";
 import { ENTER } from "./support/activity.js";
 import { observeConversation, waitForCompletion } from "./support/background-conversation.js";
-import { completed, holdRuns, waitForStartedTasks } from "./support/delegation.js";
+import { completed, holdRuns, waitForStartedTasks, writeAgent } from "./support/delegation.js";
 import { gate, openPiRunning, openSavedPi, scout, type Pi } from "./support/display.js";
-import { KEYS, plain, scoutHome } from "./support/inspection.js";
+import { KEYS, plain, scoutHome, taskView } from "./support/inspection.js";
 import { namingTheme, styleOf } from "./support/layout.js";
 import { withUnreadable } from "./support/outcomes.js";
 import { suiteTimeout } from "./support/ownership.js";
 import { patient } from "./support/readiness.js";
-import { expectReceipt, shellHome, shellSession } from "./support/shell-session.js";
+import { approvalDialog, expectReceipt, shellHome, shellSession } from "./support/shell-session.js";
 import { within } from "./support/task-lifecycle.js";
 import { withPendingWork } from "./support/temp-dir.js";
 
@@ -104,6 +104,29 @@ it.each([
   },
 );
 
+it.each([true, false])(
+  "distinguishes validation failure from crew refusal through the next turn (approved: %s)",
+  suiteTimeout,
+  async (approved) => {
+    const home = await scoutHome();
+    await writeAgent(join(home.cwd, ".pi", "agents"), "checker", ["tools: unsupported"]);
+    const confirm = vi.fn(async () => approved);
+    const pi = await shellSession(home, { after: [approvalDialog(confirm)] });
+    const result = await pi.command("subagent", { ...request, agent: "checker" }, "invalid");
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(result.text).toContain(approved ? "unsupported tool" : "requires user approval");
+    const label = approved ? "Not started" : "Denied";
+    const check = () =>
+      expect(pi.screen().match(/(?:Not started|Denied|Dispatched) crew member checker/g)).toEqual([
+        `${label} crew member checker`,
+      ]);
+    await vi.waitFor(check, patient);
+    await pi.prompt();
+    await vi.waitFor(() => expect(pi.screen()).toContain("Continue the conversation."), patient);
+    check();
+  },
+);
+
 it("keeps a refused execution labeled not started through the next turn", suiteTimeout, async () => {
   const pi = await shellSession(await shellHome({}));
   const result = await pi.command(commandTool, { command: "printf proposed" }, "off");
@@ -118,6 +141,18 @@ it("keeps a refused execution labeled not started through the next turn", suiteT
   await pi.prompt();
   await vi.waitFor(() => expect(pi.screen()).toContain("Continue the conversation."), patient);
   check();
+});
+
+it("keeps the original command label after its output leaves the board", suiteTimeout, async () => {
+  const pi = await shellSession(await shellHome());
+  const result = await pi.command(commandTool, { command: "printf first" }, "original");
+  expect(result.isError).toBe(false);
+  const { board } = pi.lifecycle;
+  for (let i = 0; i < 100; i++) board.set(taskView({ id: String(board.nextNumber()), status: "completed" }));
+  expect(board.get("1")).toBeUndefined();
+  await pi.prompt();
+  await vi.waitFor(() => expect(pi.screen()).toContain("Continue the conversation."), patient);
+  expect(pi.screen().match(/Started command printf first/g)).toHaveLength(1);
 });
 
 it("uses the command chosen by Pi hooks for the dispatch and result", suiteTimeout, async () => {

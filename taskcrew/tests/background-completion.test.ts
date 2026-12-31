@@ -337,23 +337,20 @@ it.each([
     const invalid = await writeFileIn(temp, "not-a-directory", "not a log");
     for (const variable of ["TMPDIR", "TEMP", "TMP"]) vi.stubEnv(variable, invalid);
     const observed = observeConversation();
-    const { lifecycle, result, startCommand, prompt, requests, session } = await shellSession(home, {
+    const { lifecycle, startHeldCommand, prompt, requests, session } = await shellSession(home, {
       after: [observed.extension],
     });
     const lastLine = `output-line-2119 ${completionControls.join("")} still retained`;
-    const { command, release } = heldCommand(
-      home.cwd,
-      "overflow",
-      "",
-      `
+    await withPendingWork(async (track) => {
+      const { task, release } = await startHeldCommand(
+        track,
+        "overflow",
+        "",
+        `
     for (let i = 0; i < 2119; i++) console.log('output-line-' + String(i).padStart(4, '0') + 'x'.repeat(${width}));
     console.log(${JSON.stringify(lastLine)});
     process.exitCode = ${exit};`,
-    );
-    await withPendingWork(async (track) => {
-      const turn = startCommand(track, "taskcrew_command", { command, background: true }, "overflow", release);
-      const task = expectReceipt(await result("overflow"));
-      await turn;
+      );
       await release();
       await within(lifecycle.wait(task), "the overflow command finishing");
 

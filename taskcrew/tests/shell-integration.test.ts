@@ -5,6 +5,7 @@ import { getCurrentSystemPrompt } from "@earendil-works/pi-ai";
 import {
   createBashToolDefinition,
   createCodemodeExtension,
+  getShellConfig,
   type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
 import { expect, it, onTestFinished, vi } from "vitest";
@@ -256,6 +257,37 @@ it.each(["before", "after"] as const)(
   },
 );
 
+function observeToolCalls(calls: (name: string) => void): ExtensionFactory {
+  return (pi) => {
+    pi.on("tool_call", ({ toolName }) => {
+      calls(toolName);
+    });
+  };
+}
+
+it.each(["shellPath", "shellCommandPrefix"] as const)(
+  "refuses managed commands without retrying when Pi has a configured %s and native Bash",
+  suiteTimeout,
+  async (setting) => {
+    const home = await shellHome();
+    const calls = vi.fn();
+    const shellSettings =
+      setting === "shellPath"
+        ? { shellPath: getShellConfig().shell }
+        : { shellCommandPrefix: "printf prefix > prefix;" };
+    const pi = await shellSession(home, { shellSettings, after: [observeToolCalls(calls), nestedCalls] });
+    const { settingsManager } = pi.session;
+    expect(settingsManager.getShellPath()).toBe(shellSettings.shellPath);
+    expect(settingsManager.getShellCommandPrefix()).toBe(shellSettings.shellCommandPrefix);
+    expect(pi.session.getActiveToolNames()).toContain("bash");
+    expectManagedHidden(await modelRequest(pi));
+    await expectManagedRefusals(pi, home.cwd, 1);
+    expect(calls).not.toHaveBeenCalledWith("bash");
+    expect(pi.lifecycle.inspect(1)).toBeUndefined();
+    await expect(readFile(join(home.cwd, "prefix"))).rejects.toMatchObject({ code: "ENOENT" });
+  },
+);
+
 it.each(["rpc", "json", "print"] as const)(
   "does not execute managed commands in %s mode even with trusted opt-in",
   suiteTimeout,
@@ -291,12 +323,7 @@ it.skipIf(process.platform === "win32")(
 it("refuses before launch when owned process setup fails without retrying through Bash", suiteTimeout, async () => {
   const home = await shellHome();
   const calls = vi.fn();
-  const observe: ExtensionFactory = (pi) => {
-    pi.on("tool_call", ({ toolName }) => {
-      calls(toolName);
-    });
-  };
-  const { command, lifecycle } = await shellSession(home, { after: [observe] });
+  const { command, lifecycle } = await shellSession(home, { after: [observeToolCalls(calls)] });
   const prepare = vi.spyOn(processOwnership, "ownedLaunch").mockImplementation(() => {
     throw Object.assign(new Error("Process ownership setup unavailable"), { code: "EPERM" });
   });
@@ -401,11 +428,24 @@ it.each(["before", "after"] as const)(
       /background[^.!?\n]*(?:request|ask)|(?:request|ask)[^.!?\n]*background/i,
       /independent|(?:other|unrelated) work/i,
       /wait[^.!?\n]*(?:depend|prerequis)|(?:depend|prerequis)[^.!?\n]*(?:wait|until|after)/i,
-      /den(?:ied|ial|y)|refus/i,
-      /(?:never|do not|don.t|must not)[^.!?\n]*(?:retry|reroute|bypass|try again|fall back)/i,
     ]) {
       expect(guidance).toMatch(behavior);
     }
+    const refusalRules = guidance
+      .split(/[.!?\n]/)
+      .filter(
+        (rule) =>
+          /den(?:ied|ial|y|ies)|refus/i.test(rule) &&
+          /(?:never|do not|don.t|must not).*(?:retry|reroute|bypass|try again|fall back|switch)/i.test(rule) &&
+          /(?:another|different|any) tool|the other\b|between (?:the )?tools|vice versa|switch tools/i.test(rule),
+      );
+    const coversBoth = refusalRules.some((rule) => {
+      if (/either tool|(?:both|either) directions?|vice versa/i.test(rule)) return true;
+      const bash = /\bbash\b/i.test(rule);
+      const managed = /taskcrew_command|managed command/i.test(rule);
+      return (!bash && !managed) || (bash && managed && /\b(?:or|and)\b/i.test(rule));
+    });
+    expect(coversBoth, `No switching tools after either tool refuses: ${guidance}`).toBe(true);
   },
 );
 

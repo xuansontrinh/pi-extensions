@@ -126,6 +126,14 @@ export interface Dispatch {
   command?: string;
 }
 
+export function commandHeading(text: string) {
+  const match = /^Command #(\d+) (completed|failed|cancelled)(?: \(([^()\n]*)\))?\.(?=\n|$)/.exec(text);
+  if (!match) return;
+  const [, number, status, meta = ""] = match;
+  const code = meta.match(/\bexit code (\d+)$/)?.[1];
+  return { number: Number(number), status, meta, exitCode: code === undefined ? undefined : Number(code) };
+}
+
 export function commandResultOf(
   { content, details }: Pick<CallResult, "content"> & { details: unknown },
   dispatch: Dispatch | undefined,
@@ -134,7 +142,13 @@ export function commandResultOf(
   const number = valueIn(details, "task");
   const status = valueIn(details, "status") as TaskStatus;
   if (!isTaskNumber(number) || dispatch.numbers[0] !== number || !FINAL_STATUSES.includes(status)) return;
-  return { number, name: dispatch.command, status, text: textOf(content) };
+  const text = textOf(content);
+  const heading = commandHeading(text);
+  const exitCode = valueIn(details, "exitCode");
+  if (heading && (heading.number !== number || heading.status !== status)) return;
+  if (heading?.exitCode !== undefined && exitCode !== undefined && heading.exitCode !== exitCode) return;
+  if (status === "completed" && (exitCode ?? heading?.exitCode ?? 0) !== 0) return;
+  return { number, name: dispatch.command, status, text };
 }
 
 export interface BackgroundReceipt {
@@ -146,8 +160,15 @@ export function backgroundReceiptOf(
   { content, details }: Pick<CallResult, "content"> & { details: unknown },
   dispatch: Dispatch | undefined,
 ): BackgroundReceipt | undefined {
+  if (valueIn(details, "background") !== true) return;
+  const numbers = receiptNumbers(content, dispatch);
+  if (!numbers) return;
+  return { numbers, moved: dispatch?.background === undefined ? undefined : !dispatch.background };
+}
+
+export function receiptNumbers(content: CallResult["content"], dispatch: Dispatch | undefined): number[] | undefined {
   const [block] = content;
-  if (valueIn(details, "background") !== true || content.length !== 1 || block?.type !== "text") return;
+  if (content.length !== 1 || block?.type !== "text") return;
   const text = block.text;
   if (typeof text !== "string") return;
   const receipt: unknown = tryRead(() => JSON.parse(text));
@@ -162,7 +183,7 @@ export function backgroundReceiptOf(
   }
   if (dispatch && (dispatch.numbers.length !== numbers.length || numbers.some((n, i) => n !== dispatch.numbers[i])))
     return;
-  return { numbers, moved: dispatch?.background === undefined ? undefined : !dispatch.background };
+  return numbers;
 }
 
 const hasIdentity = ({ agent, task, title, model, thinkingLevel, number }: Record<string, unknown>) =>

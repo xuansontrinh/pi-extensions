@@ -10,7 +10,7 @@ import { createJiti } from "jiti";
 
 const jiti = createJiti(import.meta.url);
 const { default: taskcrew } = await jiti.import("../../index.ts");
-const { createOfflineSession } = await jiti.import("../support/offline-pi.ts");
+const { createOfflineSession, terminalDefaults } = await jiti.import("../support/offline-pi.ts");
 const { cwd, agentDir } = workerData;
 let editor;
 let onInput;
@@ -37,29 +37,17 @@ const runtime = await createAgentSessionRuntime(
   { cwd, agentDir, sessionManager: SessionManager.inMemory(cwd) },
 );
 
-const noop = () => {};
 const mode = new InteractiveMode(runtime, {
   terminal: {
+    ...terminalDefaults,
+    columns: 110,
+    rows: 35,
     start(input) {
       onInput = input;
     },
-    stop: noop,
     write(text) {
       parentPort.postMessage({ text, editor: editor?.getEditorText() });
     },
-    async drainInput() {},
-    columns: 110,
-    rows: 35,
-    kittyProtocolActive: false,
-    moveBy: noop,
-    hideCursor: noop,
-    showCursor: noop,
-    clearLine: noop,
-    clearFromCursor: noop,
-    clearScreen: noop,
-    setTitle: noop,
-    setProgress: noop,
-    setProgramStatus: noop,
   },
 });
 parentPort.on("message", (keys) => {

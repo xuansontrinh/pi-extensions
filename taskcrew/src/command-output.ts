@@ -203,6 +203,8 @@ export function createCommandOutput(logs: LogStore) {
       (range.longLineTruncated ||
         (bytes === recent && clippedFirst && from === recentFrom) ||
         (bytes !== recent && gap && to === last && bytes.at(-1) !== LF));
+    // A long last line can be read from either end but has no further line offset.
+    const otherEnd = to === total && (range?.longLineTruncated || (gap && longLineTruncated));
     return {
       text: range?.text ?? "",
       from,
@@ -212,9 +214,11 @@ export function createCommandOutput(logs: LogStore) {
       longLineTruncated,
       gap,
       missing,
-      truncated: info.truncated || longLineTruncated,
+      truncated: missing || longLineTruncated,
       moreAvailable:
-        nextOffset !== undefined || (from !== undefined && (from > first || (bytes === recent && saved > 0))),
+        otherEnd ||
+        nextOffset !== undefined ||
+        (from !== undefined && (from > first || (bytes === recent && saved > 0))),
     };
   }
 
@@ -230,7 +234,12 @@ export function createCommandOutput(logs: LogStore) {
       const window = recent.toString("utf8", start, end);
       let cut = Math.max(0, window.length - Math.min(chars, remaining));
       if (cut > 0 && /[\uDC00-\uDFFF]/.test(window[cut]!)) cut++;
-      return { text: window.slice(cut), truncated: start > 0 || cut > 0 || info.truncated };
+      const clipped = start > 0 || cut > 0;
+      return {
+        text: window.slice(cut),
+        truncated: clipped || info.truncated,
+        moreAvailable: clipped || info.moreAvailable,
+      };
     },
     complete: () => log?.complete(),
   };

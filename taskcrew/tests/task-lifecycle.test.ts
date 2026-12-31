@@ -3,8 +3,9 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { createTaskLifecycle } from "../src/lifecycle.js";
 import { createTaskBoard } from "../src/tool.js";
+import { emptyUsage } from "../src/types.js";
 import { completed, failed } from "./support/delegation.js";
-import { cancelled, holdTask, within, type CreateLifecycle } from "./support/task-lifecycle.js";
+import { cancelled, holdTask, trackWithin, type CreateLifecycle } from "./support/task-lifecycle.js";
 import { withPendingWork } from "./support/temp-dir.js";
 
 const createLifecycle: CreateLifecycle = createTaskLifecycle;
@@ -48,45 +49,48 @@ it("numbers shell commands and crew members on one board without tying status to
   });
 });
 
-it("releases a moved task's caller before settlement and preserves the same run and progress", async () => {
-  const board = createTaskBoard();
-  const lifecycle = createLifecycle({ board });
-  await withPendingWork(async (track) => {
-    const task = holdTask(track, lifecycle, { kind: "shell" });
-    const { signal, onStart, onProgress } = await task.execution();
-    onStart();
-    const before = { output: "first line", usage: completed("").usage, tools: [], toolCount: 1 };
-    onProgress(before);
-    const identity = { id: String(task.number), kind: "shell", status: "running" };
-    expect(lifecycle.inspect(task.number)).toMatchObject({ ...identity, mode: "foreground", ...before });
-    const response = vi.fn();
-    const settled = vi.fn();
-    track(task.response.then(response), task.release);
-    track(task.final.then(settled), task.release);
-    await nextTurn();
-    expect(response).not.toHaveBeenCalled();
+it.each(["agent", "shell"] as const)(
+  "releases the caller of a moved %s before settlement and preserves the same run and progress",
+  async (kind) => {
+    const board = createTaskBoard();
+    const lifecycle = createLifecycle({ board });
+    await withPendingWork(async (track) => {
+      const task = holdTask(track, lifecycle, { kind });
+      const { signal, onStart, onProgress } = await task.execution();
+      onStart();
+      const before = { output: "first line", usage: emptyUsage, tools: [], toolCount: 1 };
+      onProgress(before);
+      const identity = { id: String(task.number), kind, status: "running" };
+      expect(lifecycle.inspect(task.number)).toMatchObject({ ...identity, mode: "foreground", ...before });
+      const response = vi.fn();
+      const settled = vi.fn();
+      track(task.response.then(response), task.release);
+      track(task.final.then(settled), task.release);
+      await nextTurn();
+      expect(response).not.toHaveBeenCalled();
 
-    track(within(Promise.resolve(lifecycle.move(task.number)), "move"), task.release);
-    expect(await task.response).toMatchObject({
-      background: true,
-      tasks: [{ number: task.number, status: "running" }],
+      expect(lifecycle.move(task.number)).toBe(true);
+      expect(await task.response).toMatchObject({
+        background: true,
+        tasks: [{ number: task.number, status: "running" }],
+      });
+      const moved = { ...identity, mode: "background" };
+      expect(board.list()).toMatchObject([{ ...moved, ...before }]);
+      expect(signal.aborted).toBe(false);
+      expect(settled).not.toHaveBeenCalled();
+
+      const after = { ...before, output: "first line\nsecond line", toolCount: 2 };
+      onProgress(after);
+      expect(lifecycle.inspect(task.number)).toMatchObject({ ...moved, ...after });
+      task.finish(completed(after.output));
+      expect(await task.final).toMatchObject({ status: "completed", output: after.output });
+      expect(board.list()).toMatchObject([{ ...moved, status: "completed", output: after.output }]);
+      expect(task.run).toHaveBeenCalledOnce();
     });
-    const moved = { ...identity, mode: "background" };
-    expect(board.list()).toMatchObject([{ ...moved, ...before }]);
-    expect(signal.aborted).toBe(false);
-    expect(settled).not.toHaveBeenCalled();
+  },
+);
 
-    const after = { ...before, output: "first line\nsecond line", toolCount: 2 };
-    onProgress(after);
-    expect(lifecycle.inspect(task.number)).toMatchObject({ ...moved, ...after });
-    task.finish(completed(after.output));
-    expect(await task.final).toMatchObject({ status: "completed", output: after.output });
-    expect(board.list()).toMatchObject([{ ...moved, status: "completed", output: after.output }]);
-    expect(task.run).toHaveBeenCalledOnce();
-  });
-});
-
-it("cancels moved work at its original execution deadline", async () => {
+it.each(["agent", "shell"] as const)("stops a moved %s at its original execution deadline", async (kind) => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
   onTestFinished(() => {
     vi.useRealTimers();
@@ -95,11 +99,11 @@ it("cancels moved work at its original execution deadline", async () => {
 
   await withPendingWork(async (track) => {
     const deadline = Date.now() + 1_000;
-    const task = holdTask(track, lifecycle, { kind: "shell", deadline });
+    const task = holdTask(track, lifecycle, { kind, deadline });
     const { signal, onStart } = await task.execution();
     onStart();
     await vi.advanceTimersByTimeAsync(deadline - Date.now() - 300);
-    track(within(Promise.resolve(lifecycle.move(task.number)), "move"), task.release);
+    expect(lifecycle.move(task.number)).toBe(true);
     await expect(task.response).resolves.toMatchObject({ background: true });
 
     await vi.advanceTimersByTimeAsync(299);
@@ -141,12 +145,12 @@ it.each([
     const task = holdTask(track, lifecycle, { kind: "agent", signal: caller.signal });
     const { signal, onStart, onProgress } = await task.execution();
     onStart();
-    onProgress({ output: "partial reply", tools: [], usage: completed("").usage });
+    onProgress({ output: "partial reply", tools: [], usage: emptyUsage });
     const result = finish === "completed" ? completed("full reply") : { ...cancelled, partialOutput: "partial reply" };
     const controls: Promise<unknown>[] = [];
     const request = (action: "move" | "cancel") => {
       for (let attempt = 0; attempt < 2; attempt++) {
-        controls.push(track(within(Promise.resolve(lifecycle[action](task.number)), action), task.release));
+        controls.push(trackWithin(track, Promise.resolve(lifecycle[action](task.number)), action, task.release));
       }
     };
 
@@ -172,7 +176,9 @@ it.each([
     }
     expect(await task.final).toMatchObject(result);
     await Promise.all(controls);
-    expect(await within(lifecycle.wait(task.number), "a second wait for the final result")).toEqual(await task.final);
+    expect(
+      await trackWithin(track, lifecycle.wait(task.number), "a second wait for the final result", task.release),
+    ).toEqual(await task.final);
     expect(lifecycle.inspect(task.number)).toMatchObject({
       status: finish,
       mode: backgrounded ? "background" : "foreground",

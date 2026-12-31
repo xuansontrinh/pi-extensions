@@ -9,7 +9,13 @@ import { isRemoteExtensionSource, resolveAgentExtensions } from "./extensions.js
 import type { HistorySession, HistoryStore } from "./history.js";
 import { INSTRUCTION_FAILURE_EXIT_CODE, INSTRUCTION_FRAME, INSTRUCTIONS_READY } from "./instruction-pipe.js";
 import { until } from "./process-ownership.js";
-import { remainingMs, runOwnedProcess, withProcessCleanup, type ProcessResources } from "./process-runner.js";
+import {
+  remainingMs,
+  runOwnedProcess,
+  withCleanupFailure,
+  withProcessCleanup,
+  type ProcessResources,
+} from "./process-runner.js";
 import type { CausedStatuses } from "./process-tree.js";
 import type { ResolvedTask } from "./resolve.js";
 import { createScheduler, type Scheduler } from "./scheduler.js";
@@ -98,16 +104,6 @@ interface Resources extends ProcessResources {
   resolvingExtensions?: boolean;
 }
 
-function withCleanupFailure(result: RunResult, warning: string): RunResult {
-  const partialOutput = result.output ?? result.partialOutput;
-  return {
-    status: "failed",
-    error: result.error ? `${result.error}\n${warning}` : warning,
-    usage: result.usage,
-    ...(partialOutput ? { partialOutput } : {}),
-  };
-}
-
 // A native installer can outlive a reload and still write to Pi's shared cache.
 const packageRunsKey = Symbol.for("pi-subagents.packageRuns");
 const processScope = globalThis as typeof globalThis & { [packageRunsKey]?: Scheduler };
@@ -151,7 +147,7 @@ export async function runAgent(options: RunOptions): Promise<RunResult> {
 }
 
 async function runWithCleanup(options: RunOptions, resources: Resources = {}): Promise<RunResult> {
-  return withProcessCleanup(options.signal, resources, () => execute(options, resources), withCleanupFailure);
+  return withProcessCleanup(options.signal, resources, () => execute(options, resources));
 }
 
 async function execute(options: RunOptions, resources: Resources): Promise<RunResult> {

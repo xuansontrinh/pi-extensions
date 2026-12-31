@@ -38,7 +38,7 @@ import {
   type TaskStatus,
   type TaskView,
 } from "./renderer.js";
-import type { ToolActivity } from "./types.js";
+import { isLive, type ToolActivity } from "./types.js";
 
 /** Older output is dropped, so a long-running task cannot make every repaint slow. */
 const MAX_OUTPUT_CHARS = 100_000;
@@ -248,7 +248,6 @@ function wrapCommand(command: string, width: number): string[] {
   return rows;
 }
 
-const isLive = ({ status }: TaskView) => status === "queued" || status === "running";
 const progressOf = (view: TaskView) => `${view.status} ${countCalls(view)}`;
 const hasUnreadHistory = ({ view, readAt }: InspectedTask) => !!view.history && readAt !== progressOf(view);
 /** Pi saves the results of calls that ran at once, with the calls that they made, only after the last one has ended. */
@@ -333,8 +332,9 @@ function callDetails({ args, result, state, number }: Call, width: number, theme
 /** What the child said between its calls. */
 function messageRows(task: InspectedTask, width: number, theme: Colors): Row[] {
   const { messages = [], reply } = task.history ?? {};
-  // The reply has a section of its own, which tells what the parent received, unless that is unknown.
-  const shown = reply && task.view.status === "unknown" ? [...messages, reply] : messages;
+  // An unknown background outcome can mean the completion lost its verification evidence.
+  const shown =
+    reply && task.view.status === "unknown" && task.view.mode !== "background" ? [...messages, reply] : messages;
   let last = 0;
   const lastNumbers = [0, ...savedCalls(task).map(({ number }) => (last = Math.max(last, number)))];
   const texts = new Map<number, string>();

@@ -330,7 +330,8 @@ public static class PiLaunch {
     startup.flags = 0x100;
     startup.input = GetStdHandle(-10);
     startup.output = GetStdHandle(-11);
-    startup.error = GetStdHandle(-12);
+    // Managed output is combined. Reserve the launcher's stderr for the acknowledgement and diagnostics.
+    startup.error = ready == "" ? GetStdHandle(-12) : startup.output;
     foreach (IntPtr handle in new IntPtr[] { startup.input, startup.output, startup.error }) SetHandleInformation(handle, 1, 1);
     ProcessInformation started;
     uint flags = ready == "" ? 0u : 0x08000004u; // CREATE_NO_WINDOW | CREATE_SUSPENDED
@@ -340,9 +341,8 @@ public static class PiLaunch {
     }
     try {
       if (ready != "") {
-        // The child's stderr cannot interleave with the launch acknowledgement.
+        Check(ResumeThread(started.thread) == 1, "ResumeThread");
         Console.Error.WriteLine(ready);
-        Check(ResumeThread(started.thread) != 0xffffffff, "ResumeThread");
       }
     } catch (Exception) {
       TerminateProcess(started.process, 1);

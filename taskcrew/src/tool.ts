@@ -26,6 +26,7 @@ import { runAgent, type RunResult } from "./runner.js";
 import type { Scheduler } from "./scheduler.js";
 import {
   emptyUsage,
+  isLive,
   THINKING_LEVELS,
   type AgentDefinition,
   type SubagentConfig,
@@ -125,9 +126,9 @@ export function createTaskBoard() {
     set(view: TaskView): void {
       views.set(view.id, view);
       const removed: string[] = [];
-      for (const [id, { status }] of views) {
+      for (const [id, task] of views) {
         if (views.size <= MAX_BOARD_TASKS) break;
-        if (status === "queued" || status === "running") continue;
+        if (isLive(task)) continue;
         views.delete(id);
         removed.push(id);
       }
@@ -233,6 +234,8 @@ function untilAborted<T>(start: () => Promise<T>, signal: AbortSignal): Promise<
   return until(start(), signal);
 }
 
+type ApprovalUpdate = (phase: "Awaiting approval" | "Preparing" | "Denied") => void;
+
 type Prepared =
   | { request: SubagentTask; agent: AgentDefinition; resolved: ResolvedTask }
   | { request: SubagentTask; unknownAgent: string };
@@ -247,7 +250,7 @@ async function prepare(
   agentDir: string,
   ctx: ToolContext,
   signal: AbortSignal,
-  onApproval?: (pending: boolean) => void,
+  onApproval?: ApprovalUpdate,
 ): Promise<Prepared[]> {
   const projectTrust = projectTrustOf(agentDir, ctx);
   const parent = {
@@ -268,12 +271,10 @@ async function prepare(
               ...agent.extensions.map((source) => `- ${printable(describeExtensionSource(agent.filePath, source))}`),
             );
           }
-          onApproval?.(true);
-          try {
-            return await ctx.ui.confirm("Run project agent?", message.join("\n"), { signal });
-          } finally {
-            onApproval?.(false);
-          }
+          onApproval?.("Awaiting approval");
+          const approved = await ctx.ui.confirm("Run project agent?", message.join("\n"), { signal });
+          onApproval?.(approved ? "Preparing" : "Denied");
+          return approved;
         }, signal)
     : undefined;
 
@@ -426,7 +427,7 @@ export function createSubagentTool({
       ctx: ToolContext,
       isByOtherTool = false,
       onBackground?: (final: Promise<ToolResult>) => void,
-      onApproval?: (pending: boolean) => void,
+      onApproval?: ApprovalUpdate,
     ): Promise<ToolResult<CallDetails | { background: true }>> {
       const request = parseRequest(params, config.maxBatchSize);
       const signal = AbortSignal.any([callSignal, sessionSignal].filter((s) => s !== undefined));

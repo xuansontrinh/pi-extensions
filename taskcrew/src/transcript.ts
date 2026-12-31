@@ -14,6 +14,7 @@ import {
   outcomesOf,
   readCall,
   readStartedTask,
+  receiptNumbers,
   REPLY_WITHHELD,
   tryRead,
   valueIn,
@@ -120,6 +121,7 @@ interface SavedCompletion {
 
 export function completionEntries(branch: SessionEntry[]): SavedCompletion[] {
   const completions: SavedCompletion[] = [];
+  const numbers = givenNumbers(branch);
   const edits = new Map(
     branch.flatMap((entry) => (entry.type === "context_edit" ? [[entry.targetId, entry.replacement] as const] : [])),
   );
@@ -149,7 +151,9 @@ export function completionEntries(branch: SessionEntry[]): SavedCompletion[] {
       // The branch order pairs the evidence even when a message hook removes its reference.
       const edit = edits.get(entry.id);
       const verified =
+        !!evidence?.record &&
         matchesCompletion(entry, evidence) &&
+        matchesRecordedNumbers(numbers, evidence.record) &&
         (edit === undefined || (edit !== null && matchesCompletion({ ...entry, content: edit.content }, evidence)));
       completions.push({ entry, evidence, verified });
       evidence = undefined;
@@ -307,6 +311,33 @@ function dispatchAt(given: ReturnType<typeof givenNumbers>, place: CallPlace, co
   };
 }
 
+function matchesAssignment(given: ReturnType<typeof givenNumbers>, place: CallPlace, tasks: TaskResult[]) {
+  const assigned = dispatchAt(given, place)?.numbers;
+  return assigned?.length === tasks.length && tasks.every(({ number }, i) => number === assigned[i]);
+}
+
+function matchesRecordedNumbers(given: ReturnType<typeof givenNumbers>, record: CompletionRecord) {
+  let index = 0;
+  while (index < record.statuses.length) {
+    const { number, kind } = record.statuses[index]!;
+    const start = given.find(({ numbers }) => numbers.includes(number));
+    if (!start || !isRecord(start.place)) return false;
+    const { replyId, position } = start.place;
+    if (typeof replyId !== "string" || typeof position !== "number") return false;
+    const dispatch = dispatchAt(given, { replyId, position });
+    if (dispatch?.background === undefined) return false;
+    for (const assigned of dispatch.numbers) {
+      const task = record.statuses[index++];
+      if (task?.number !== assigned || task.kind !== kind) return false;
+      if (given.some((other) => other !== start && other.numbers.includes(assigned))) return false;
+    }
+  }
+  return (
+    tryRead(() => record.crew.every(({ record }) => matchesAssignment(given, record.place, record.outcomes.tasks))) ===
+    true
+  );
+}
+
 export const recordedCommands = (session: Session) =>
   turnsOf(session.getBranch()).flatMap(({ replyId, calls, entries }) => {
     const given = givenNumbers(entries);
@@ -424,7 +455,7 @@ export function completionCrew(branch: SessionEntry[], { entry, evidence, verifi
   const legacy = evidence === undefined && Array.isArray(entry.details);
   const records = legacy ? listIn(entry, "details") : evidence?.record?.crew;
   if (!records?.length) return [];
-  const numbers = givenNumbers(branch);
+  const numbers = legacy ? givenNumbers(branch) : undefined;
   const content = listIn(entry, "content");
   const allowReply =
     verified || (legacy && !branch.some((other) => other.type === "context_edit" && other.targetId === entry.id));
@@ -435,13 +466,7 @@ export function completionCrew(branch: SessionEntry[], { entry, evidence, verifi
     const position = valueIn(place, "position");
     if (typeof replyId !== "string" || typeof position !== "number") return [];
     const call = readOutcomesAt(record, { replyId, position });
-    const given = numbers.find((other) => isPlace(other.place, { replyId, position }))?.numbers;
-    if (
-      !call ||
-      call.tasks.length !== given?.length ||
-      !call.tasks.every(({ number }, index) => number === given[index])
-    )
-      return [];
+    if (!call || (numbers && !matchesAssignment(numbers, { replyId, position }, call.tasks))) return [];
     const block = valueIn(evidence, "block");
     const isError = valueIn(evidence, "isError");
     const part = typeof block === "number" ? content?.[block] : undefined;
@@ -458,9 +483,25 @@ export function completionCrew(branch: SessionEntry[], { entry, evidence, verifi
 export function savedTasks(session: Session): TaskView[] {
   const branch = session.getBranch();
   const recorded = recordedTasks(branch);
-  const results = turnsOf(branch).flatMap(crewResults);
-  const acknowledged = new Set(results.flatMap(({ background }) => background?.numbers ?? []));
-  const replied = results.flatMap((result) => finalizedCall(result).tasks);
+  const turns = turnsOf(branch);
+  const replied = turns.flatMap(crewResults).flatMap((result) => finalizedCall(result).tasks);
+  const foregroundNumbers = new Set(replied.map(({ number }) => number));
+  const backgroundNumbers = new Set(
+    givenNumbers(branch).flatMap(({ data, numbers }) => (valueIn(data, "background") === true ? numbers : [])),
+  );
+  // A hook can replace either half of a receipt. Text alone can rule out child recovery but not override a verified reply.
+  for (const turn of turns) {
+    const given = givenNumbers(turn.entries);
+    for (const { message, position } of resultsIn(turn)) {
+      const dispatch = dispatchAt(given, { replyId: turn.replyId, position });
+      if (!dispatch) continue;
+      const marked = valueIn(valueIn(message, "details"), "background") === true;
+      if (!marked && !receiptNumbers(message.content, dispatch)) continue;
+      for (const number of dispatch.numbers) {
+        if (marked || !foregroundNumbers.has(number)) backgroundNumbers.add(number);
+      }
+    }
+  }
   const completions = completionEntries(branch).flatMap((completion) => completionCrew(branch, completion));
   const background = new Map(
     completions.flatMap(({ tasks, text }) =>
@@ -471,9 +512,9 @@ export function savedTasks(session: Session): TaskView[] {
   return startedTasks(branch).map(({ number, ...started }): TaskView => {
     const completion = background.get(number);
     const mode: TaskView["mode"] =
-      completion || acknowledged.has(number)
+      completion || backgroundNumbers.has(number)
         ? "background"
-        : replied.some((task) => task.number === number)
+        : foregroundNumbers.has(number)
           ? "foreground"
           : undefined;
     const view = {
@@ -486,7 +527,10 @@ export function savedTasks(session: Session): TaskView[] {
     };
     if (completion) return { ...completion, ...view, output: completion.output.slice(-MAX_VIEW_CHARS) };
     const outcome = outcomes.find((task) => task.number === number);
-    if (!outcome) return { ...view, status: "unknown", usage: emptyUsage, output: NOT_RECORDED };
+    if (!outcome) {
+      const output = mode === "background" ? REPLY_WITHHELD : NOT_RECORDED;
+      return { ...view, status: "unknown", usage: emptyUsage, output };
+    }
     // Only a cancelled task can have ended without a reply and an error.
     const isWithheld = outcome.status !== "cancelled" && !outcome.output && !outcome.error;
     return { ...outcome, ...view, output: isWithheld ? REPLY_WITHHELD : outcome.output.slice(-MAX_VIEW_CHARS) };

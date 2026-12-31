@@ -1,9 +1,23 @@
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { readTaskHistory, type ChildHistory } from "../src/history-reader.js";
-import type { TaskView } from "../src/renderer.js";
+import { describeCall, outcomesOf, type TaskView } from "../src/renderer.js";
+import {
+  describeNumbers,
+  describeOutcomes,
+  describeStart,
+  HISTORY_ENTRY,
+  NUMBERS_ENTRY,
+  OUTCOMES_ENTRY,
+  savedResults,
+  savedTasks,
+} from "../src/transcript.js";
 import type { ToolActivity } from "../src/types.js";
+import { REPLY_WITHHELD } from "../src/verification.js";
 import { ENTER, inspectTasks } from "./support/activity.js";
 import { KEYS, NOW, taskView } from "./support/inspection.js";
+import { resultFor } from "./support/saved-child.js";
 
 vi.mock("../src/history-reader.js");
 
@@ -203,10 +217,10 @@ it("a missing history keeps the calls in memory and counts the other ones as una
   expect(stepsIn(screen)).toEqual([4, 5]);
 });
 
-describe("a task whose outcome is unknown", () => {
+describe("a task restored from history", () => {
   const unknown = taskView({ id: "2", status: "unknown", history, isRestored: true, output: "Not recorded." });
 
-  it("says so without an error or an end, and still shows its saved activity", async () => {
+  it("shows saved activity but no error or end for an unknown outcome", async () => {
     savesHistory({ calls: [call(1), call(2, "unfinished")] });
     const { drawn } = await inspectSaved(unknown);
 
@@ -218,15 +232,61 @@ describe("a task whose outcome is unknown", () => {
     expect(screen).not.toMatch(/Error|Failed|Finished|Live|FINAL RESULT|AGENT MESSAGE|History incomplete/);
   });
 
-  it("shows what the agent said last in the full history, because the parent did not receive it", async () => {
+  const receipt = (number: number) => JSON.stringify({ background: true, tasks: [{ number, status: "running" }] });
+
+  function restore(text: string, details?: unknown) {
+    const session = SessionManager.inMemory("/project");
+    const request = fauxToolCall("subagent", { agent: unknown.agent, task: unknown.task });
+    const replyId = session.appendMessage(fauxAssistantMessage(request, { stopReason: "toolUse" }));
+    const place = { replyId, position: 0 };
+    session.appendCustomEntry(NUMBERS_ENTRY, describeNumbers(place, [2], false));
+    session.appendCustomEntry(HISTORY_ENTRY, describeStart(unknown));
+    const content = [{ type: "text", text }];
+    if (details === undefined) {
+      const task = { ...unknown, number: 2, status: "completed" as const, output: text };
+      const call = describeCall("single", [task], { content, isError: false });
+      session.appendCustomEntry(OUTCOMES_ENTRY, describeOutcomes(place, outcomesOf(call)));
+      details = { ...call, place };
+    }
+    session.appendMessage(resultFor(request.id, request.name, { content, details }));
+    const [result] = savedResults({ replyId, calls: [request], entries: session.getBranch() });
+    expect(result).not.toHaveProperty("background");
+    return savedTasks(session)[0]!;
+  }
+
+  it("keeps a verified foreground label when the reply matches its own numbered receipt", async () => {
+    const text = receipt(2);
+    const restored = restore(text);
+    expect(restored).toMatchObject({ status: "completed", mode: "foreground", output: text });
+    savesHistory({});
+    const { drawn } = await inspectSaved(restored);
+    expect(await drawn()).toContain("Crew member · Foreground");
+  });
+
+  it("shows the last foreground message in full history even if the result resembles another task's receipt", async () => {
     savesHistory({ calls: [call(1)], reply: { text: "The finding.", after: 1, isBrokenOff: false } });
-    const { drawn } = await inspectSaved(unknown);
+    const { drawn } = await inspectSaved(restore(receipt(3), { filtered: true }));
     await drawn();
 
     expect(await drawn("h")).toMatch(/step-1[^]*Agent message[^]*The finding\.[^]*OUTCOME/);
   });
 
-  it("has a count and a filter of its own in the list, apart from the failed ones", () => {
+  it.each([
+    ["text", "Accepted", { background: true }],
+    ["details", receipt(2), { filtered: true }],
+  ] as const)("withholds a moved child's reply when a hook rewrites the receipt %s", async (_, text, details) => {
+    savesHistory({ calls: [call(1)], reply: { text: "Private finding.", after: 1, isBrokenOff: false } });
+    const restored = restore(text, details);
+    expect(restored).toMatchObject({ status: "unknown", mode: "background", output: REPLY_WITHHELD });
+    const { drawn } = await inspectSaved(restored);
+    await drawn();
+    const log = await drawn("h");
+    expect(log).toContain("step-1");
+    expect(log).toContain(REPLY_WITHHELD);
+    expect(log).not.toContain("Private finding.");
+  });
+
+  it("counts and filters unknown outcomes separately from failures", () => {
     const { press } = inspectTasks([taskView({ id: "1", status: "failed" }), unknown]);
     const list = press("l");
     expect(list).toMatch(/\[All 2\] +Failed 1 +Unknown 1/);

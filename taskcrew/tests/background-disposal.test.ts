@@ -4,7 +4,7 @@ import { backgroundScout } from "./support/background-conversation.js";
 import { completed, holdRuns, waitForStartedTasks } from "./support/delegation.js";
 import { scoutHome } from "./support/inspection.js";
 import { suiteTimeout } from "./support/ownership.js";
-import { expectReceipt, heldCommand, shellHome, shellSession } from "./support/shell-session.js";
+import { shellHome, shellSession } from "./support/shell-session.js";
 import { within } from "./support/task-lifecycle.js";
 import { withPendingWork } from "./support/temp-dir.js";
 
@@ -73,17 +73,8 @@ it("clears the live board after direct SDK disposal with a task still running", 
 it("discards a command completion that settles after direct SDK disposal", suiteTimeout, async () => {
   const home = await shellHome();
   const pi = await shellSession(home);
-  const work = heldCommand(home.cwd, "dispose", "", "console.log('Late command output');");
   await withPendingWork(async (track) => {
-    const turn = pi.startCommand(
-      track,
-      "taskcrew_command",
-      { command: work.command, background: true },
-      "dispose",
-      work.release,
-    );
-    const task = expectReceipt(await pi.result("dispose"));
-    await turn;
-    await checkDisposal(pi, task, work.release, true);
+    const { task, release } = await pi.startHeldCommand(track, "dispose", "", "console.log('Late command output');");
+    await checkDisposal(pi, task, release, true);
   });
 });

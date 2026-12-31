@@ -13,10 +13,8 @@ import {
   AgentSession,
   convertToLlm,
   createAgentSessionRuntime,
-  createAgentSessionServices,
   createCodingTools,
   InteractiveMode,
-  ModelRuntime,
   SessionManager,
   SettingsManager,
   type ExtensionFactory,
@@ -24,6 +22,7 @@ import {
 import { expect, it, onTestFinished, vi } from "vitest";
 import subagentExtension from "../index.js";
 import { LARGE, memoryTerminal, PARENT_REPLY } from "./support/display.js";
+import { createOfflineServices } from "./support/offline-pi.js";
 import { suiteTimeout } from "./support/ownership.js";
 import { writeSettings } from "./support/settings.js";
 import {
@@ -49,31 +48,33 @@ it("hides and refuses managed tools with an SDK base Bash override but leaves Ba
   const home = await shellHome();
   vi.stubEnv("PI_OFFLINE", "1");
   const faux = fauxProvider();
-  const modelRuntime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
-  modelRuntime.registerNativeProvider(faux.provider);
   const exec = vi.fn(async () => ({ exitCode: 0 }));
   const input = { command: "printf host > forbidden", timeout: 2 };
   const bash = createCodingTools(home.cwd, { bash: { operations: { exec } } }).find(({ name }) => name === "bash")!;
   const runtime = await createAgentSessionRuntime(
-    async ({ sessionManager, ...options }) => {
-      const services = await createAgentSessionServices({
+    async (options) => {
+      const { services, model } = await createOfflineServices(faux, {
         ...options,
-        modelRuntime,
         settingsManager: SettingsManager.inMemory({ quietStartup: true }),
         resourceLoaderReloadOptions: { resolveProjectTrust: async () => true },
-        resourceLoaderOptions: { noExtensions: true, extensionFactories: [subagentExtension, nestedCalls] },
+        extensions: [subagentExtension, nestedCalls],
       });
       const session = new AgentSession({
         ...services,
-        sessionManager,
+        sessionManager: options.sessionManager,
         agent: new Agent({
-          initialState: { model: faux.getModel() },
+          initialState: { model },
           convertToLlm,
-          streamFn: (model, context, options) => modelRuntime.streamSimple(model, context, options),
+          streamFn: (model, context, options) => services.modelRuntime.streamSimple(model, context, options),
         }),
         baseToolsOverride: { bash },
       });
-      return { session, services, extensionsResult: services.resourceLoader.getExtensions(), diagnostics: [] };
+      return {
+        session,
+        services,
+        extensionsResult: services.resourceLoader.getExtensions(),
+        diagnostics: services.diagnostics,
+      };
     },
     { ...home, sessionManager: SessionManager.inMemory(home.cwd) },
   );

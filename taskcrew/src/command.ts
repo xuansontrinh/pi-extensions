@@ -40,7 +40,7 @@ const GUIDANCE =
   "Use native bash for quick, routine work. Prefer taskcrew_command for local commands that may take a long time, " +
   "produce substantial output, or need inspection, cancellation or moving to the background. Start in the foreground " +
   "unless background execution was requested or independent work can proceed. Wait for the final result before dependent " +
-  "work; a background acknowledgement is not completion. Never retry a denied managed command with another tool.";
+  "work; a background acknowledgement is not completion. Never retry a command denied by Bash or taskcrew_command through another tool.";
 
 const COMMAND_PARAMETERS = {
   type: "object",
@@ -235,16 +235,18 @@ export function registerManagedCommand(
         timeoutMs: (input.timeout ?? DEFAULT_TIMEOUT_SECONDS) * 1000,
         ...(autoBackgroundSeconds !== "off" && { moveAfterMs: autoBackgroundSeconds * 1000 }),
         commandOutput: capture.info,
+        onQueued(number) {
+          const place = display.recordStart(args, number);
+          pi.appendEntry(NUMBERS_ENTRY, describeNumbers(place, [number], input.background ?? false, input.command));
+          const origin = taskOrigin(ctx.sessionManager);
+          if (origin) origins.set(number, { origin, capture, direct: directCalls.has(args) });
+        },
         run: (execution) => runCommand({ command: input.command, cwd, shell, capture }, execution),
       });
-      const place = display.recordStart(args, number);
-      pi.appendEntry(NUMBERS_ENTRY, describeNumbers(place, [number], input.background ?? false, input.command));
-      const origin = taskOrigin(ctx.sessionManager);
-      const direct = directCalls.has(args);
-      if (origin) origins.set(number, { origin, capture, direct });
+      const command = origins.get(number);
       const result = await response;
       if ("background" in result) {
-        if (origin && direct) {
+        if (command?.direct) {
           void final
             .then(({ status, durationMs, exitCode, error }) => {
               const summary = {
@@ -253,7 +255,7 @@ export function registerManagedCommand(
                 ...(exitCode !== undefined && { exitCode }),
                 ...(error !== undefined && { error }),
               };
-              deliverCompletion(ctx, origin, { kind: "shell", number, capture, summary });
+              deliverCompletion(ctx, command.origin, { kind: "shell", number, capture, summary });
             })
             .catch(() => warnUser(ctx, "TaskCrew: could not report the background command outcome."));
         }
@@ -264,7 +266,15 @@ export function registerManagedCommand(
       const text = formatCommandResult(number, result, capture.info, excerpt);
       return {
         content: [{ type: "text", text }],
-        details: { task: number, status, exitCode, durationMs, ...capture.info, excerptTruncated: excerpt.truncated },
+        details: {
+          task: number,
+          status,
+          exitCode,
+          durationMs,
+          ...capture.info,
+          excerptTruncated: excerpt.truncated,
+          moreAvailable: excerpt.moreAvailable,
+        },
         isError: status !== "completed",
       };
     },
@@ -311,11 +321,11 @@ export function registerManagedCommand(
       const range = page.from === undefined ? "no retained lines in this page" : `lines ${page.from}–${page.to}`;
       const report = [
         `Command #${task} ${status}: ${range} (${page.total} total).`,
-        commandOutputNotice({ ...page, truncated: capture.info.truncated }),
+        page.missing && commandOutputNotice(page),
         page.longLineTruncated && "Long line truncated.",
         page.nextOffset !== undefined
           ? `Next offset: ${page.nextOffset}.`
-          : page.moreAvailable && "Earlier retained output available.",
+          : page.moreAvailable && "More retained output available.",
         text,
       ]
         .filter(Boolean)

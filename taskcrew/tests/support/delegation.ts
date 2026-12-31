@@ -8,8 +8,9 @@ import { createTaskLifecycle } from "../../src/lifecycle.js";
 import { createScheduler } from "../../src/scheduler.js";
 import { runAgent, type RunOptions, type RunResult } from "../../src/runner.js";
 import { createSubagentTool, createTaskBoard } from "../../src/tool.js";
-import type { SubagentConfig, Usage } from "../../src/types.js";
+import type { SubagentConfig } from "../../src/types.js";
 import { patient } from "./readiness.js";
+import { cancelled } from "./run-results.js";
 import { makeTempDir, writeFileIn } from "./temp-dir.js";
 
 export interface ToolResult {
@@ -40,6 +41,8 @@ export interface RegisteredTool {
     signal: AbortSignal | undefined,
     onUpdate: ((update: ToolResult) => void) | undefined,
     ctx: ToolContext,
+    isByOtherTool?: boolean,
+    onBackground?: (final: Promise<ToolResult>) => void,
   ): Promise<ToolResult>;
 }
 
@@ -49,11 +52,7 @@ export interface HeldRun {
   finish(result: RunResult): void;
 }
 
-const noUsage: Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 };
-
-export const completed = (output: string): RunResult => ({ status: "completed", output, usage: noUsage });
-export const failed = (error: string): RunResult => ({ status: "failed", error, usage: noUsage });
-const cancelled: RunResult = { status: "cancelled", usage: noUsage };
+export { completed, failed } from "./run-results.js";
 
 /** Test files must mock "../src/runner.js" so that no child process starts. */
 export function answerRuns(answer: (options: RunOptions) => RunResult): void {
@@ -143,11 +142,16 @@ export const callTool = (
 
 export const textOf = (result: ToolResult) => result.content.map((block) => block.text).join("");
 
-export function sessionTool({ agentDir }: Home, settings: Partial<SubagentConfig> = {}): RegisteredTool {
+export function sessionTool(
+  { agentDir }: Home,
+  settings: Partial<SubagentConfig> = {},
+  lifecycle?: ReturnType<typeof createTaskLifecycle>,
+): RegisteredTool {
   const config = { ...DEFAULT_CONFIG, ...settings };
   return createSubagentTool({
     agentDir,
     config,
+    ...(lifecycle && { lifecycle }),
     scheduler: createScheduler({ maxConcurrency: config.maxConcurrency }),
   }) as unknown as RegisteredTool;
 }

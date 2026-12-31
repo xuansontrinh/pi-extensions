@@ -30,7 +30,7 @@ import { KEYS } from "./inspection.js";
 import { patient } from "./readiness.js";
 import { shellQuote } from "./shell-quote.js";
 import { writeSettings } from "./settings.js";
-import { within } from "./task-lifecycle.js";
+import { within, type Track } from "./task-lifecycle.js";
 import { withPendingWork } from "./temp-dir.js";
 
 export const managedCommands = { commands: { enabled: true } };
@@ -50,7 +50,6 @@ export function approvalDialog(confirm: ExtensionUIContext["confirm"]): Extensio
 }
 
 type CommandInput = Parameters<typeof fauxToolCall>[1];
-type Track = Parameters<Parameters<typeof withPendingWork>[0]>[0];
 type ToolEnd = Extract<AgentSessionEvent, { type: "tool_execution_end" }>;
 
 export async function shellSession(
@@ -61,6 +60,7 @@ export async function shellSession(
     mode = "tui",
     sessionManager = SessionManager.inMemory(home.cwd),
     projectTrusted = true,
+    shellSettings,
     tools,
     excludeTools,
   }: {
@@ -69,6 +69,7 @@ export async function shellSession(
     mode?: ExtensionContext["mode"];
     sessionManager?: SessionManager;
     projectTrusted?: boolean;
+    shellSettings?: { shellPath?: string; shellCommandPrefix?: string };
     tools?: string[];
     excludeTools?: string[];
   } = {},
@@ -86,7 +87,7 @@ export async function shellSession(
     (options) =>
       createOfflineSession(model, {
         ...options,
-        settingsManager: SettingsManager.inMemory({ quietStartup: true }),
+        settingsManager: SettingsManager.inMemory({ quietStartup: true, ...shellSettings }),
         resourceLoaderReloadOptions: { resolveProjectTrust: async () => projectTrusted },
         ...(tools ? { tools } : {}),
         ...(excludeTools ? { excludeTools } : {}),
@@ -154,6 +155,14 @@ export async function shellSession(
     });
   }
 
+  async function startHeldCommand(track: Track, id: string, beforeWait: string, afterWait: string) {
+    const { command, release } = heldCommand(home.cwd, id, beforeWait, afterWait);
+    const turn = startCommand(track, "taskcrew_command", { command, background: true }, id, release);
+    const task = expectReceipt(await result(id));
+    await within(turn, `the parent reply after starting ${id}`);
+    return { task, release };
+  }
+
   return {
     ...screen,
     get selectionWrites() {
@@ -170,6 +179,7 @@ export async function shellSession(
     results,
     command,
     startCommand,
+    startHeldCommand,
   };
 }
 

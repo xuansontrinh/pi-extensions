@@ -53,9 +53,10 @@ const AUTOMATED_NOTICE =
 function completionMessage(completions: Completion[]) {
   let remaining = COMMAND_OUTPUT_LIMITS.groupedChars;
   const reports = new Map<number, string>();
+  const priority = { failed: 0, cancelled: 1, completed: 2 };
   const commands = completions
     .filter((completion) => completion.kind === "shell")
-    .toSorted((a, b) => Number(a.summary.status === "completed") - Number(b.summary.status === "completed"));
+    .toSorted((a, b) => priority[a.summary.status] - priority[b.summary.status]);
   for (const { number, summary, capture } of commands) {
     const excerpt = capture.excerpt(summary.status === "completed", remaining);
     remaining -= excerpt.text.length;
@@ -103,14 +104,7 @@ function completionMessage(completions: Completion[]) {
     const safeText =
       details.mode === "parallel"
         ? JSON.stringify(
-            (JSON.parse(text) as { agent: string; status: string; output?: string; error?: string }[]).map(
-              ({ agent, status, output, error }) => ({
-                agent: completionText(agent),
-                status,
-                output: output === undefined ? undefined : completionText(output),
-                error: error === undefined ? undefined : completionText(error),
-              }),
-            ),
+            JSON.parse(text, (_key, value: unknown) => (typeof value === "string" ? completionText(value) : value)),
           )
         : isError
           ? failureHeading(tasks[0]!) + completionText(text.slice(failureHeading(details.tasks[0]!).length))
@@ -126,7 +120,7 @@ function completionMessage(completions: Completion[]) {
 }
 
 type SavedCompletion = ReturnType<typeof completionEntries>[number];
-type CompletionPayload = Pick<SavedCompletion["entry"], "customType" | "content" | "details">;
+type CompletionPayload = Parameters<typeof matchesCompletion>[0];
 
 function withheldContent(branch: SessionEntry[], message: CompletionPayload, completion: SavedCompletion | undefined) {
   const evidence = completion?.evidence;
@@ -262,7 +256,6 @@ export function createCompletionDelivery(
     };
   }
 
-  // Only live requests can restore originals, after Pi's conversation filters have run.
   pi.on("context_with_system", ({ messages }, { sessionManager }) => {
     if (closed || !messages.some((message) => message.role === "custom")) return;
     const projected = messages.map(projectCompletions(sessionManager.getBranch(), sessionManager.getSessionId()));
@@ -280,10 +273,19 @@ export function createCompletionDelivery(
     const { userWantsSummary, oldLeafId, entriesToSummarize } = preparation;
     if (closed || !userWantsSummary || oldLeafId === null) return;
     const branch = sessionManager.getBranch(oldLeafId);
+    const saved = new Map(completionEntries(branch).map((completion) => [completion.entry.id, completion]));
     const withheld = new Map<string, string>();
-    for (const completion of completionEntries(branch)) {
-      const content = withheldContent(branch, completion.entry, completion);
-      if (content !== undefined) withheld.set(completion.entry.id, content);
+    for (const entry of entriesToSummarize) {
+      if (entry.type !== "custom_message" && entry.type !== "context_edit") continue;
+      const id = entry.type === "custom_message" ? entry.id : entry.targetId;
+      const completion = saved.get(id);
+      const message =
+        entry.type === "custom_message"
+          ? entry
+          : completion && entry.replacement && { ...completion.entry, content: entry.replacement.content };
+      if (!message || (!completion && message.customType !== COMPLETION_MESSAGE)) continue;
+      const content = withheldContent(branch, message, completion);
+      if (content !== undefined) withheld.set(id, content);
     }
     // Pi summarizes this array by reference. Replace slots, not the shared session entries or their edits.
     for (const [index, entry] of entriesToSummarize.entries()) {

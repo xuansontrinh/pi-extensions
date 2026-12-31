@@ -1,4 +1,5 @@
 import { getEventListeners } from "node:events";
+import { setTimeout as sleep } from "node:timers/promises";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { DEFAULT_CONFIG } from "../src/config.js";
 import { createTaskLifecycle } from "../src/lifecycle.js";
@@ -9,6 +10,8 @@ import {
   completed,
   delegationHome,
   globalAgentsDir,
+  holdRuns,
+  managedCrewSession,
   toolContext,
   writeAgent,
 } from "./support/delegation.js";
@@ -62,6 +65,58 @@ it.each(["foreground", "moved", "background"])("counts a %s command timeout as a
   });
 });
 
+it.each(["progress report", "board subscriber"])("cancels the batch if the initial %s throws", async (source) => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  onTestFinished(() => void vi.useRealTimers());
+  const board = createTaskBoard();
+  const lifecycle = createTaskLifecycle({ board });
+  onTestFinished(() => lifecycle.shutdown());
+  const caller = new AbortController();
+  const run = vi.fn(async () => completed("not started"));
+  const onUpdate = vi.fn(() => {
+    throw new Error("cannot record task numbers");
+  });
+  if (source === "board subscriber") {
+    board.subscribe(({ id }) => {
+      if (id === "2") throw new Error("cannot publish task");
+    });
+  }
+  const work = [1, 2, 3].map(() => ({ kind: "agent" as const, run, deadline: Date.now() + 60_000 }));
+  expect(() => lifecycle.startBatch(work, { signal: caller.signal, onUpdate })).toThrow(
+    source === "progress report" ? "cannot record task numbers" : "cannot publish task",
+  );
+  expect(getEventListeners(caller.signal, "abort")).toEqual([]);
+  expect(vi.getTimerCount()).toBe(0);
+  for (const number of [1, 2, 3]) {
+    expect(lifecycle.inspect(number)?.status).toBe("cancelled");
+    await expect(lifecycle.wait(number)).resolves.toMatchObject({ status: "cancelled" });
+  }
+  expect(run).not.toHaveBeenCalled();
+  expect(onUpdate).toHaveBeenCalledTimes(source === "progress report" ? 1 : 0);
+});
+
+it("cancels a command before launch if recording its start throws", async () => {
+  const lifecycle = createTaskLifecycle({ board: createTaskBoard() });
+  onTestFinished(() => lifecycle.shutdown());
+  const caller = new AbortController();
+  const run = vi.fn(async () => completed("not started"));
+  expect(() =>
+    lifecycle.start({
+      kind: "shell",
+      background: true,
+      acknowledgeOnStart: true,
+      signal: caller.signal,
+      onQueued() {
+        throw new Error("cannot record command start");
+      },
+      run,
+    }),
+  ).toThrow("cannot record command start");
+  await expect(lifecycle.wait(1)).resolves.toMatchObject({ status: "cancelled" });
+  expect(run).not.toHaveBeenCalled();
+  expect(getEventListeners(caller.signal, "abort")).toEqual([]);
+});
+
 it("reports a thrown execution failure and detaches the caller's abort listener", async () => {
   const lifecycle = createTaskLifecycle({ board: createTaskBoard() });
   const caller = new AbortController();
@@ -78,6 +133,20 @@ it("reports a thrown execution failure and detaches the caller's abort listener"
   expect(result).toMatchObject({ status: "failed", error: "launch failed", partialOutput: "partial reply" });
   await expect(lifecycle.wait(number)).resolves.toEqual(result);
   expect(getEventListeners(caller.signal, "abort")).toEqual([]);
+});
+
+it.each([true, false])("attributes Node abort errors only to their own task signal (same: %s)", async (same) => {
+  const lifecycle = createTaskLifecycle({ board: createTaskBoard() });
+  onTestFinished(() => lifecycle.shutdown());
+  const { response } = lifecycle.start({
+    kind: "agent",
+    async run({ signal }) {
+      lifecycle.cancel(1);
+      await sleep(1, undefined, { signal: same ? signal : AbortSignal.abort() });
+      return completed("unexpected");
+    },
+  });
+  await expect(response).resolves.toMatchObject({ status: same ? "cancelled" : "failed" });
 });
 
 it("does not move a task from within an earlier listener on its interrupted caller", async () => {
@@ -111,6 +180,23 @@ it("ignores start and progress callbacks that arrive after a queued task settles
     onStart();
     onProgress({ output: "late progress", tools: [], usage: completed("").usage });
     expect(lifecycle.inspect(task.number)).toMatchObject({ status: "cancelled", output: "", mode: "foreground" });
+  });
+});
+
+it("acknowledges the admitted crew member as running and its waiting sibling as queued", async () => {
+  const home = await delegationHome({ maxConcurrency: 1 });
+  await writeAgent(globalAgentsDir(home), "scout");
+  const { tool, ctx } = await managedCrewSession(home);
+  const runs = holdRuns();
+  const tasks = ["first", "second"].map((task) => ({ agent: "scout", task }));
+  const receipt = await tool.execute("batch", { tasks, background: true }, undefined, undefined, ctx);
+  expect(runs).toHaveLength(1);
+  expect(JSON.parse(receipt.content[0]!.text)).toEqual({
+    background: true,
+    tasks: [
+      { number: 1, status: "running" },
+      { number: 2, status: "queued" },
+    ],
   });
 });
 

@@ -203,6 +203,10 @@ sequenceDiagram
   Pi's conversation filters. Native summaries bypass that projection. See [Background completions](README.md#background-completions)
   and the offline Pi checks in [`tests/background-completion.test.ts`](tests/background-completion.test.ts),
   [`tests/background-session.test.ts`](tests/background-session.test.ts) and [`tests/background-display.test.ts`](tests/background-display.test.ts).
+- **Deferred delivery.** To use Pi's command-only `waitForIdle`, [`index.ts`](index.ts) queues an internal wake with
+  `sendUserMessage`. Pi's public API provides no way to cancel a queued wake. See
+  [Background completions](README.md#background-completions) for the limits of the command handler and `input` hook
+  after reload.
 - **Native rows.** Pi alone draws the rows of other tools.
   [Results in the conversation](README.md#results-in-the-conversation) has the limit that follows, of which the group only
   warns.

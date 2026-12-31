@@ -1,4 +1,7 @@
 import { expect, it, vi } from "vitest";
+import { createTaskLifecycle } from "../src/lifecycle.js";
+import { createTaskBoard } from "../src/tool.js";
+import { emptyUsage } from "../src/types.js";
 import {
   callTool,
   completed,
@@ -6,33 +9,48 @@ import {
   failed,
   globalAgentsDir,
   holdRuns,
-  managedCrewSession,
+  sessionTool,
   startedTasks,
   textOf,
+  toolContext,
+  type ToolResult,
   waitForStartedTasks,
   writeAgent,
 } from "./support/delegation.js";
 import { scout } from "./support/display.js";
 import { suiteTimeout } from "./support/ownership.js";
-import { cancelled, within } from "./support/task-lifecycle.js";
+import { cancelled, within, type Track } from "./support/task-lifecycle.js";
 import { withPendingWork } from "./support/temp-dir.js";
 
 vi.mock("../src/runner.js");
 
 async function crew() {
-  const home = await delegationHome({ maxConcurrency: 2 });
+  const home = await delegationHome();
   await writeAgent(globalAgentsDir(home), "scout");
-  return managedCrewSession(home);
+  const lifecycle = createTaskLifecycle({ board: createTaskBoard() });
+  const tool = sessionTool(home, { maxConcurrency: 2 }, lifecycle);
+  const ctx = toolContext(home.cwd);
+  const caller = new AbortController();
+  function startBatch(track: Track, params: object) {
+    const release = () => lifecycle.shutdown();
+    const background = vi.fn((final: Promise<ToolResult>) => track(final, release));
+    const response = track(tool.execute("batch", params, caller.signal, undefined, ctx, false, background), release);
+    async function final() {
+      expect(background).toHaveBeenCalledOnce();
+      return within(background.mock.calls[0]![0], "the combined background reply");
+    }
+    return { response, final };
+  }
+  return { tool, ctx, lifecycle, caller, startBatch };
 }
 
 it("moves a batch as one call without restarting members or freeing a FIFO slot", suiteTimeout, async () => {
-  const { tool, ctx, lifecycle } = await crew();
+  const { tool, ctx, lifecycle, caller, startBatch } = await crew();
   const runs = holdRuns();
   const batch = ["First", "Second", "Third", "Fourth"];
-  const caller = new AbortController();
 
   await withPendingWork(async (track) => {
-    const response = track(callTool(tool, { tasks: batch.map(scout) }, ctx, caller.signal), () => caller.abort());
+    const { response, final } = startBatch(track, { tasks: batch.map(scout) });
     await waitForStartedTasks(runs, 2);
     for (const { options } of runs) options.onStart?.();
     runs[1]!.finish(completed("Second finished before move"));
@@ -41,7 +59,7 @@ it("moves a batch as one call without restarting members or freeing a FIFO slot"
     const foreground = track(callTool(tool, scout("Later foreground"), ctx, caller.signal), () => caller.abort());
     await vi.waitFor(() => expect(lifecycle.board.get("5")).toMatchObject({ status: "queued" }));
 
-    await track(within(Promise.resolve(lifecycle.move(1)), "moving the running batch"), () => caller.abort());
+    expect(lifecycle.move(1)).toBe(true);
     await vi.waitFor(() => {
       expect(lifecycle.inspect(3)).toMatchObject({ mode: "background", status: "running" });
       expect(lifecycle.inspect(4)).toMatchObject({ mode: "background", status: "queued" });
@@ -78,6 +96,12 @@ it("moves a batch as one call without restarting members or freeing a FIFO slot"
       runs[runIndex]!.finish(completed(reply));
       await waitForStartedTasks(runs, starts + 1);
     }
+    expect(JSON.parse(textOf(await final()))).toEqual([
+      { agent: "scout", status: "completed", output: "First reply" },
+      { agent: "scout", status: "completed", output: "Second finished before move" },
+      { agent: "scout", status: "completed", output: "Third reply" },
+      { agent: "scout", status: "completed", output: "Fourth reply" },
+    ]);
     expect(startedTasks(runs)).toEqual([...batch, "Later foreground", "Later background"]);
     runs[4]!.finish(completed("Foreground reply"));
     runs[5]!.finish(completed("Background reply"));
@@ -104,7 +128,7 @@ it.each([
   "cancels only the chosen members and keeps ordered $mode batch outcomes",
   suiteTimeout,
   async ({ mode, options }) => {
-    const { tool, ctx, lifecycle } = await crew();
+    const { lifecycle, startBatch } = await crew();
     const [running, uncertain, queued, sibling] = ["Running", "Unconfirmed cleanup", "Queued", "Keep running"] as const;
     const partial = "Half the reply before cancellation";
     const unconfirmed = {
@@ -112,13 +136,12 @@ it.each([
       partialOutput: "Reply before unconfirmed cleanup",
     };
     const runs = holdRuns(({ task }) => (task === uncertain ? unconfirmed : { ...cancelled, partialOutput: partial }));
-    const caller = new AbortController();
 
     await withPendingWork(async (track) => {
-      const response = track(
-        callTool(tool, { ...options, tasks: [running, uncertain, queued, sibling].map(scout) }, ctx, caller.signal),
-        () => caller.abort(),
-      );
+      const { response, final } = startBatch(track, {
+        ...options,
+        tasks: [running, uncertain, queued, sibling].map(scout),
+      });
       if (mode === "background") {
         expect(JSON.parse(textOf(await within(response, "the cancellable batch's acknowledgement")))).toMatchObject({
           background: true,
@@ -127,17 +150,17 @@ it.each([
       await waitForStartedTasks(runs, 2);
       for (const [index, output] of [partial, unconfirmed.partialOutput].entries()) {
         runs[index]!.options.onStart?.();
-        runs[index]!.options.onProgress?.({ output, tools: [], usage: completed("").usage });
+        runs[index]!.options.onProgress?.({ output, tools: [], usage: emptyUsage });
       }
 
-      track(within(Promise.resolve(lifecycle.cancel(3)), "cancelling the queued member"), () => caller.abort());
+      lifecycle.cancel(3);
       await expect(within(lifecycle.wait(3), "the queued member's cancellation")).resolves.toMatchObject({
         status: "cancelled",
       });
       expect(startedTasks(runs)).toEqual([running, uncertain]);
       expect(runs.map(({ options }) => options.signal?.aborted)).toEqual([false, false]);
 
-      track(within(Promise.resolve(lifecycle.cancel(1)), "cancelling the running member"), () => caller.abort());
+      lifecycle.cancel(1);
       await waitForStartedTasks(runs, 3);
       expect(startedTasks(runs)).toEqual([running, uncertain, sibling]);
       expect(runs.map(({ options }) => options.signal?.aborted)).toEqual([true, false, false]);
@@ -146,19 +169,26 @@ it.each([
         partialOutput: partial,
       });
 
-      track(within(Promise.resolve(lifecycle.cancel(2)), "cancelling with unconfirmed cleanup"), () => caller.abort());
+      lifecycle.cancel(2);
       await expect(within(lifecycle.wait(2), "unconfirmed cleanup result")).resolves.toMatchObject(unconfirmed);
       expect(runs.map(({ options }) => options.signal?.aborted)).toEqual([true, true, false]);
       runs[2]!.finish(completed("Unaffected reply"));
 
-      if (mode === "foreground") {
-        expect(JSON.parse(textOf(await within(response, "ordered batch results")))).toMatchObject([
-          { agent: "scout", status: "cancelled" },
-          { agent: "scout", status: "failed", error: unconfirmed.error },
-          { agent: "scout", status: "cancelled" },
-          { agent: "scout", status: "completed", output: "Unaffected reply" },
-        ]);
-      }
+      const combined = mode === "foreground" ? await within(response, "ordered batch results") : await final();
+      expect(JSON.parse(textOf(combined))).toMatchObject([
+        { agent: "scout", status: "cancelled" },
+        { agent: "scout", status: "failed", error: unconfirmed.error },
+        { agent: "scout", status: "cancelled" },
+        { agent: "scout", status: "completed", output: "Unaffected reply" },
+      ]);
+      expect(combined.details).toMatchObject({
+        tasks: [
+          { task: running, status: "cancelled", output: partial },
+          { task: uncertain, status: "failed", output: unconfirmed.partialOutput },
+          { task: queued, status: "cancelled" },
+          { task: sibling, status: "completed" },
+        ],
+      });
       await expect(within(lifecycle.wait(4), "the uncancelled member's reply")).resolves.toMatchObject({
         status: "completed",
         output: "Unaffected reply",

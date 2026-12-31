@@ -12,6 +12,7 @@ import {
   type Ownership,
 } from "./process-ownership.js";
 import { terminateProcessTree, type CausedStatuses } from "./process-tree.js";
+import type { RunResult } from "./runner.js";
 
 const CHANNEL_GRACE_MS = 500;
 const RELEASE_MS = 3000;
@@ -25,16 +26,24 @@ export interface ProcessResources {
 export const remainingMs = ({ cancelledAt = Date.now() }: ProcessResources) =>
   Math.max(0, cancelledAt + BUDGET_MS - Date.now());
 
-export async function withProcessCleanup<T>(
+export function withCleanupFailure({ output, ...result }: RunResult, warning: string): RunResult {
+  return {
+    ...result,
+    status: "failed",
+    ...(output !== undefined && { partialOutput: output }),
+    error: result.error ? `${result.error}\n${warning}` : warning,
+  };
+}
+
+export async function withProcessCleanup(
   signal: AbortSignal | undefined,
   resources: ProcessResources,
-  execute: () => Promise<T>,
-  cleanupFailed: (result: T, warning: string) => T,
-): Promise<T> {
+  execute: () => Promise<RunResult>,
+): Promise<RunResult> {
   const markCancelled = () => (resources.cancelledAt ??= Date.now());
   if (signal?.aborted) markCancelled();
   else signal?.addEventListener("abort", markCancelled, { once: true });
-  let result: T;
+  let result: RunResult;
   let releaseFailure: Error | undefined;
   try {
     result = await execute();
@@ -50,7 +59,7 @@ export async function withProcessCleanup<T>(
     }
   }
   return releaseFailure
-    ? cleanupFailed(result, `Failed to clean up after the Windows launcher: ${releaseFailure.message}`)
+    ? withCleanupFailure(result, `Failed to clean up after the Windows launcher: ${releaseFailure.message}`)
     : result;
 }
 

@@ -17,6 +17,8 @@ export interface BoardSettings {
   order: (typeof BOARD_ORDERS)[number];
 }
 
+export const isLive = ({ status }: { status: string }) => status === "queued" || status === "running";
+
 export const COMMAND_TOOL = "taskcrew_command";
 
 export interface CommandSettings {
