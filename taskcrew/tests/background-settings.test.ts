@@ -345,7 +345,7 @@ it(
   suiteTimeout,
   async () => {
     const home = await scoutHome();
-    await writeSettings(home.agentDir, { backgroundShortcut: "alt+down" });
+    await writeSettings(home.agentDir, { backgroundShortcut: "alt+down", subagentExecution: "foreground" });
     await writeFileIn(
       home.agentDir,
       "keybindings.json",

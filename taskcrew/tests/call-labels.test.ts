@@ -304,7 +304,7 @@ it.each([false, true])(
 );
 
 it("acknowledges the whole moved batch in its original order", suiteTimeout, async () => {
-  const pi = await shellSession(await scoutHome());
+  const pi = await shellSession(await scoutHome({ subagentExecution: "foreground" }));
   const runs = holdRuns();
   await withPendingWork(async (track) => {
     const tasks = [scout("Review cart"), scout("Review totals")];

@@ -29,7 +29,7 @@ import { withPendingWork } from "./support/temp-dir.js";
 vi.mock("../src/runner.js");
 
 async function homeWithAgents(names: string[], config?: { maxConcurrency?: number; maxBatchSize?: number }) {
-  const home = await delegationHome(config);
+  const home = await delegationHome({ subagentExecution: "foreground", ...config });
   for (const name of names) await writeAgent(globalAgentsDir(home), name);
   return home;
 }
@@ -152,7 +152,7 @@ describe("subagent tool registration", () => {
 
 describe("project agent trust", () => {
   async function callProjectAgent(overrides: Partial<ToolContext>, savedTrust = false) {
-    const home = await delegationHome();
+    const home = await delegationHome({ subagentExecution: "foreground" });
     await writeProjectAgent(home, "local");
     if (savedTrust) await saveProjectTrust(home, JSON.stringify({ [home.cwd]: true }));
     const { tool, ctx } = await startedExtension(home, toolContext(home.cwd, overrides));

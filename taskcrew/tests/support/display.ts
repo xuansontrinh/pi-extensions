@@ -272,13 +272,13 @@ export const waitForSettingsFeedback = (
   }, patient);
 
 export async function openPiRunning(calls: Call[], { started, ...options }: PiOptions & { started?: number } = {}) {
-  const pi = await openPi(await scoutHome(), options);
+  const pi = await openPi(await scoutHome({ subagentExecution: "foreground" }), options);
   await pi.delegate(calls, started);
   return pi;
 }
 
 export async function openSavedPi(options: PiOptions = {}) {
-  const home = await scoutHome();
+  const home = await scoutHome({ subagentExecution: "foreground" });
   const sessionManager = SessionManager.create(home.cwd, join(home.agentDir, "sessions"));
   const pi = await openPi(home, { ...options, sessionManager });
   const file = sessionManager.getSessionFile()!;

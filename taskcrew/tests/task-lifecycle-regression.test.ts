@@ -209,7 +209,7 @@ it("continues saved task numbering across lifecycle work and existing foreground
   const lifecycle = createTaskLifecycle({ board });
   const tool = createSubagentTool({
     agentDir: home.agentDir,
-    config: DEFAULT_CONFIG,
+    config: { ...DEFAULT_CONFIG, subagentExecution: "foreground" },
     scheduler: createScheduler({ maxConcurrency: DEFAULT_CONFIG.maxConcurrency }),
     board,
   });

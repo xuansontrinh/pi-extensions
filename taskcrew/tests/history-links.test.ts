@@ -32,7 +32,11 @@ const delegatingRead: ExtensionFactory = (pi) =>
   });
 
 const saveHistory = () =>
-  writeFileIn(getAgentDir(), "taskcrew/settings.json", JSON.stringify({ history: { enabled: true } }));
+  writeFileIn(
+    getAgentDir(),
+    "taskcrew/settings.json",
+    JSON.stringify({ history: { enabled: true }, subagentExecution: "foreground" }),
+  );
 
 const NOTE = "I will look at the callers next.";
 const REDACTED = "Redacted by another extension.";

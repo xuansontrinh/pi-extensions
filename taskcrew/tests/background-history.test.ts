@@ -23,7 +23,11 @@ import { withPendingWork } from "./support/temp-dir.js";
 vi.mock("../src/runner.js");
 
 it("retains opt-in history on the originating branch when a moved batch finishes elsewhere", suiteTimeout, async () => {
-  const home = await delegationHome({ maxConcurrency: 1, history: { enabled: true, retentionDays: 30 } });
+  const home = await delegationHome({
+    maxConcurrency: 1,
+    subagentExecution: "foreground",
+    history: { enabled: true, retentionDays: 30 },
+  });
   await writeAgent(globalAgentsDir(home), "scout");
   const sessionManager = SessionManager.create(home.cwd, join(home.agentDir, "sessions"));
   const lifecycle = createTaskLifecycle({ board: createTaskBoard() });

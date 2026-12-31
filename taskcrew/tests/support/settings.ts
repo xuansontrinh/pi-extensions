@@ -15,7 +15,7 @@ export async function settingsHome(settings: object | string) {
 }
 
 export const SETTINGS_ROW =
-  /^([❯ ]) +(Board mode|Visible tasks|Show first|Max concurrent crew members|Max batch size|Managed commands|Auto-background commands|Background shortcut|Save child sessions|Retention \(days\)) +(\S.*)$/;
+  /^([❯ ]) +(Board mode|Visible tasks|Show first|Max concurrent crew members|Max batch size|Crew member execution|Managed commands|Auto-background commands|Background shortcut|Save child sessions|Retention \(days\)) +(\S.*)$/;
 
 export const rowsIn = (pi: { screen(): string }) =>
   pi

@@ -146,14 +146,14 @@ export function sessionTool(
   { agentDir }: Home,
   settings: Partial<SubagentConfig> = {},
   lifecycle?: ReturnType<typeof createTaskLifecycle>,
-): RegisteredTool {
-  const config = { ...DEFAULT_CONFIG, ...settings };
+) {
+  const config: SubagentConfig = { ...DEFAULT_CONFIG, subagentExecution: "foreground", ...settings };
   return createSubagentTool({
     agentDir,
     config,
     ...(lifecycle && { lifecycle }),
     scheduler: createScheduler({ maxConcurrency: config.maxConcurrency }),
-  }) as unknown as RegisteredTool;
+  }) as unknown as RegisteredTool & Pick<ReturnType<typeof createSubagentTool>, "configure">;
 }
 
 export async function loadExtension(options?: Parameters<typeof extension>[1]) {

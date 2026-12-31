@@ -60,7 +60,7 @@ describe("the number of a task", { timeout: 20_000 }, () => {
   it.each(skippedCalls.flatMap((call) => [LARGE, SMALL].map((size) => ({ ...call, size }))))(
     "is its own from start to end after a call that $reason, at $size.columns×$size.rows",
     async ({ skipped, ...options }) => {
-      const pi = await openPi(await scoutHome(), options);
+      const pi = await openPi(await scoutHome({ subagentExecution: "foreground" }), options);
       pi.hideSpinner();
       await pi.delegate([skipped, billing, cache, docs], 3);
       dispatchRuns(pi);
@@ -97,7 +97,10 @@ describe("the number of a task", { timeout: 20_000 }, () => {
         await decision.opened;
       });
     };
-    const pi = await openPi(await scoutHome(), { size: SMALL, extensions: [delayAuth, ...policies] });
+    const pi = await openPi(await scoutHome({ subagentExecution: "foreground" }), {
+      size: SMALL,
+      extensions: [delayAuth, ...policies],
+    });
     onTestFinished(decision.open);
     pi.hideSpinner();
     const delegated = pi.delegate(calls, started);
@@ -188,7 +191,7 @@ describe("the number of a task", { timeout: 20_000 }, () => {
   it.each(["direct", "nested"])(
     "continues on an SDK resume without binding extensions when the first call is %s",
     async (kind) => {
-      const home = await scoutHome();
+      const home = await scoutHome({ subagentExecution: "foreground" });
       const sessionManager = SessionManager.inMemory(home.cwd);
       answerRuns(() => completed("The finding"));
       const delegate: ExtensionFactory = (pi) => {

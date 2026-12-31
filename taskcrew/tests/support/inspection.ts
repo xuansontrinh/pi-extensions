@@ -10,6 +10,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { expect, onTestFinished, vi } from "vitest";
 import type { TaskView } from "../../src/renderer.js";
+import type { SubagentConfig } from "../../src/types.js";
 import { delegationHome, globalAgentsDir, toolContext, writeAgent, type Home, type ToolResult } from "./delegation.js";
 import { patient } from "./readiness.js";
 import { makeTempDir } from "./temp-dir.js";
@@ -53,8 +54,8 @@ export const finalReviewReplies = [
   { agent: "scout", status: "completed", output: "Final notes for Review billing" },
 ];
 
-export async function scoutHome() {
-  const home = await delegationHome();
+export async function scoutHome(config?: Partial<SubagentConfig>) {
+  const home = await delegationHome(config);
   await writeAgent(globalAgentsDir(home), "scout", ["model: acme/fast", "thinkingLevel: high"]);
   return home;
 }
@@ -96,7 +97,7 @@ export async function liveChildren(options: { reply?: string; released?: boolean
 }
 
 export async function scoutSession(options?: Parameters<typeof liveChildren>[0]) {
-  const home = await scoutHome();
+  const home = await scoutHome({ subagentExecution: "foreground" });
   const children = await liveChildren(options);
   const pi = await loadFromPi(home);
   return { home, children, pi };

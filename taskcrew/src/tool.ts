@@ -65,16 +65,17 @@ export const SUBAGENT_TOOL = {
     "Delegate work to agents that each run in a separate Pi process with a fresh conversation. " +
     "Give either agent and task for one task, or tasks for a parallel batch. Preferably give each task a title. " +
     "A foreground batch returns a JSON array in input order, one object per task with agent and status, and output or error. " +
+    "Direct calls follow the user's Crew member execution setting, regardless of the background flag. " +
     "A background acknowledgement lists task numbers and statuses, not final replies. " +
     BACKGROUND_GUIDANCE,
-  promptGuidelines: ["For prerequisite work, use subagent in the foreground."],
   parameters: {
     type: "object",
     properties: {
       ...taskProperties,
       background: {
         type: "boolean",
-        description: "Run the single task or the entire batch in the background. Defaults to false.",
+        description:
+          "For nested calls only: run the single task or the entire batch in the background. Defaults to false.",
       },
       tasks: {
         type: "array",
@@ -434,6 +435,7 @@ export function createSubagentTool({
       onApproval?: ApprovalUpdate,
     ): Promise<ToolResult<CallDetails | { background: true }>> {
       const request = parseRequest(params, config.maxBatchSize);
+      const background = isByOtherTool ? request.background : config.subagentExecution === "background";
       const signal = AbortSignal.any([callSignal, sessionSignal].filter((s) => s !== undefined));
       const turn = admission;
       let admitted!: () => void;
@@ -482,7 +484,7 @@ export function createSubagentTool({
           }),
           {
             signal,
-            background: request.background,
+            background,
             withholdReplies: isByOtherTool,
             onUpdate(tasks) {
               views = tasks;

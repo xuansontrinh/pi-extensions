@@ -92,7 +92,7 @@ it.each([
   },
   {
     name: "history opt-in in a narrow terminal",
-    down: 8,
+    down: 9,
     shown: /Save child sessions +On$/,
     change: { history: { enabled: true } },
     size: { columns: 60, rows: 30 },

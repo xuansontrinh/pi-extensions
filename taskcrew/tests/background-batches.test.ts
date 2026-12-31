@@ -1,7 +1,8 @@
 import { expect, it, vi } from "vitest";
+import { DEFAULT_CONFIG } from "../src/config.js";
 import { createTaskLifecycle } from "../src/lifecycle.js";
 import { createTaskBoard } from "../src/tool.js";
-import { emptyUsage } from "../src/types.js";
+import { emptyUsage, type SubagentConfig } from "../src/types.js";
 import {
   callTool,
   completed,
@@ -24,11 +25,11 @@ import { withPendingWork } from "./support/temp-dir.js";
 
 vi.mock("../src/runner.js");
 
-async function crew() {
+async function crew(subagentExecution: SubagentConfig["subagentExecution"] = "foreground") {
   const home = await delegationHome();
   await writeAgent(globalAgentsDir(home), "scout");
   const lifecycle = createTaskLifecycle({ board: createTaskBoard() });
-  const tool = sessionTool(home, { maxConcurrency: 2 }, lifecycle);
+  const tool = sessionTool(home, { maxConcurrency: 2, subagentExecution }, lifecycle);
   const ctx = toolContext(home.cwd);
   const caller = new AbortController();
   function startBatch(track: Track, params: object) {
@@ -73,10 +74,8 @@ it("moves a batch as one call without restarting members or freeing a FIFO slot"
         { number: 4, status: "queued" },
       ],
     });
-    const background = track(
-      callTool(tool, { ...scout("Later background"), background: true }, ctx, caller.signal),
-      () => caller.abort(),
-    );
+    tool.configure({ ...DEFAULT_CONFIG, maxConcurrency: 2, subagentExecution: "background" });
+    const background = track(callTool(tool, scout("Later background"), ctx, caller.signal), () => caller.abort());
     expect(JSON.parse(textOf(await within(background, "the following background acknowledgement")))).toEqual({
       background: true,
       tasks: [{ number: 6, status: "queued" }],
@@ -121,14 +120,11 @@ it("moves a batch as one call without restarting members or freeing a FIFO slot"
   });
 });
 
-it.each([
-  { mode: "foreground", options: {} },
-  { mode: "background", options: { background: true } },
-])(
+it.each([{ mode: "foreground" }, { mode: "background" }] as const)(
   "cancels only the chosen members and keeps ordered $mode batch outcomes",
   suiteTimeout,
-  async ({ mode, options }) => {
-    const { lifecycle, startBatch } = await crew();
+  async ({ mode }) => {
+    const { lifecycle, startBatch } = await crew(mode);
     const [running, uncertain, queued, sibling] = ["Running", "Unconfirmed cleanup", "Queued", "Keep running"] as const;
     const partial = "Half the reply before cancellation";
     const unconfirmed = {
@@ -139,7 +135,6 @@ it.each([
 
     await withPendingWork(async (track) => {
       const { response, final } = startBatch(track, {
-        ...options,
         tasks: [running, uncertain, queued, sibling].map(scout),
       });
       if (mode === "background") {

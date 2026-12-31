@@ -123,7 +123,7 @@ describe("results of overlapping calls", { timeout: 20_000 }, () => {
 
   it("form a separate group for each turn, even when a later turn uses the same call IDs", async () => {
     const [first, second] = [tasks.slice(0, 2), tasks.slice(2)];
-    const pi = await openPi(await scoutHome());
+    const pi = await openPi(await scoutHome({ subagentExecution: "foreground" }));
     await pi.delegate(first.map(scout), 2, second.map(scout));
 
     for (const task of first.toReversed()) await pi.finish(task);

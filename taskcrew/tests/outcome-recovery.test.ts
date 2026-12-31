@@ -194,7 +194,9 @@ it("a blocked call keeps its text and the next outcome if its error flag cannot 
     pi.on("message_start", ({ message }) => setFlag(message, unreadable));
     pi.on("message_end", ({ message }) => setFlag(message, { value: true }));
   };
-  const pi = await openPi(await scoutHome(), { extensions: [blockTask(tasks[0]!), spoilFlag] });
+  const pi = await openPi(await scoutHome({ subagentExecution: "foreground" }), {
+    extensions: [blockTask(tasks[0]!), spoilFlag],
+  });
   await pi.delegate(overlappingCalls.slice(0, 2), 1);
   await finishAll(pi);
 

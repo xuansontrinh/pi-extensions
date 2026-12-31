@@ -27,7 +27,14 @@ import {
   spread,
   type Colors,
 } from "./renderer.js";
-import { BACKGROUND_SHORTCUTS, BOARD_LIMITS, BOARD_MODES, BOARD_ORDERS, type SubagentConfig } from "./types.js";
+import {
+  BACKGROUND_SHORTCUTS,
+  BOARD_LIMITS,
+  BOARD_MODES,
+  BOARD_ORDERS,
+  SUBAGENT_EXECUTIONS,
+  type SubagentConfig,
+} from "./types.js";
 
 interface Setting {
   label: string;
@@ -100,6 +107,18 @@ const shortcut: Setting = {
     })),
 };
 
+const crewExecution: Setting = {
+  label: "Crew member execution",
+  help: "Choose how new crew members start, regardless of the agent’s request. You can still move foreground tasks to the background.",
+  shown: ({ subagentExecution }) => capitalize(subagentExecution),
+  choices: (config) =>
+    SUBAGENT_EXECUTIONS.map((subagentExecution) => ({
+      label: capitalize(subagentExecution),
+      selected: subagentExecution === config.subagentExecution,
+      change: { subagentExecution },
+    })),
+};
+
 const SECTIONS: { name: string; settings: Setting[] }[] = [
   {
     name: "LIVE BOARD",
@@ -145,6 +164,7 @@ const SECTIONS: { name: string; settings: Setting[] }[] = [
         shown: ({ maxBatchSize }) => `${maxBatchSize}`,
         set: (maxBatchSize) => ({ maxBatchSize }),
       },
+      crewExecution,
       managed,
       delay,
       shortcut,
@@ -346,7 +366,13 @@ export function openSettings({
 
   /** The help keeps the height of the longest text, so that nothing moves with the selection. */
   function drawHelp(width: number): string[] {
-    const wrap = (text: string) => wrapTextWithAnsi(text, width);
+    const wrap = (text: string) => {
+      if (text !== crewExecution.help) return wrapTextWithAnsi(text, width);
+      return text
+        .split(/(?<=\.) /)
+        .flatMap((sentence) => (visibleWidth(sentence) > width ? sentence.split(/(?<=,) /) : [sentence]))
+        .flatMap((line) => wrapTextWithAnsi(line, width));
+    };
     const reserved = Math.max(...helpTexts.map((text) => wrap(text).length));
     const setting = SETTINGS[selected]!;
     const unavailable = (setting === delay || setting === managed) && reason;

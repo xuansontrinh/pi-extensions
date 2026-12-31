@@ -9,7 +9,7 @@ opt-in managed commands in the background while you keep chatting.
 Each **crew member** is a Pi subagent. It starts a fresh **child session** in a separate Pi process. The crew shares
 your project files, but not your chat history. Each member reports back to your conversation.
 
-![A crew member and a command keep running while you chat and inspect the command, then report back together](assets/demo.gif)
+![Two crew members keep running while you change Crew member execution, chat and inspect their progress, then report back together](assets/demo.gif)
 
 _Captured in Pi with a demo project and a scripted model._
 
@@ -120,10 +120,10 @@ inspector doesn't show system instructions or private reasoning.
 
 ### Move work to the background
 
-Ask Pi to start a TaskCrew task in the background, or press Alt+Down in chat to move all eligible foreground calls.
-Native Bash, other tools and pending approvals don't move. Moving a crew batch moves the whole call, including queued
-crew members. It doesn't restart the work or free a crew slot. The task list and inspector can move one call or cancel one
-task. Background work stays with the Pi session; Pi can ask you to stay or stop active background tasks before a session
+Direct crew calls start according to [Crew member execution](#settings). You can ask Pi to start a managed command in
+the background, or press Alt+Down in chat to move all eligible foreground calls. Native Bash, other tools and pending
+approvals don't move. Moving a crew batch moves the whole call, including queued crew members. It doesn't restart the
+work or free a crew slot. The task list and inspector can move one call or cancel one task. Background work stays with the Pi session; Pi can ask you to stay or stop active background tasks before a session
 change. Reloading or exiting stops them. See [Background completions](#background-completions) for what happens after
 Pi receives the acknowledgement.
 
@@ -150,16 +150,19 @@ The keys to select, confirm, scroll and go back are Pi's own and [can be changed
 
 ## Settings
 
-![TaskCrew settings with Managed commands Off, Auto-background commands Off and inactive, and Alt+Down as the background shortcut](assets/settings.png)
+![TaskCrew settings with the Crew member execution picker open and Background checked](assets/settings.png)
 
 Enter `/taskcrew settings` or press S in the task list. In the Pi editor, type `/taskcr` and press Tab twice to complete
 `/taskcrew settings`, then Enter to open it. Bare `/taskcrew` still opens the task list or inspector. Use Up and Down to
-select a setting. Press Enter to cycle through choices or edit a number. For numbers, Enter saves and Escape cancels.
-You don't need to reload.
+select a setting. Press Enter to change its value. In a picker, use Up and Down, then Enter to choose or Esc to cancel.
+For numbers, Enter saves and Esc cancels. You don't need to reload.
 
 - **Live board**: **Board mode**, **Visible tasks** and **Show first** update the crew board immediately.
 - **Max concurrent crew members**: raise it to start queued crew members in order. Lowering it never stops running crew
   members. Commands don't use these slots.
+- **Crew member execution**: **Background** by default, including for existing installations without this setting. Choose
+  **Foreground** to keep waiting for final replies as before. Your choice controls new direct crew calls, single or batch,
+  regardless of what the agent requests. It doesn't move or stop work already started.
 - **Managed commands**: Off by default. See [Managed commands](#managed-commands) before enabling.
 - **Auto-background commands**: Off by default. Choose 30 seconds, 1, 2 or 5 minutes, or a custom positive number of
   whole seconds. The delay starts when each new foreground command begins executing. It stays saved but inactive when
@@ -175,6 +178,7 @@ project file overrides them. This file has all the defaults, and each entry is o
 {
   "maxConcurrency": 4,
   "maxBatchSize": 8,
+  "subagentExecution": "background",
   "history": { "enabled": false, "retentionDays": 14 },
   "board": { "mode": "compact", "maxTasks": "auto", "order": "active" },
   "commands": { "enabled": false, "autoBackgroundSeconds": "off" },
@@ -186,6 +190,7 @@ project file overrides them. This file has all the defaults, and each entry is o
 | -------------------------------- | ------------------------------------- | --------------------------------------------------------------------------------------- |
 | `maxConcurrency`                 | positive integer                      | Crew members running at once in a session. Others wait in first-in, first-out order.    |
 | `maxBatchSize`                   | positive integer                      | Crew members per call. A larger batch is rejected before any task starts.               |
+| `subagentExecution`              | `"background"`, `"foreground"`        | Crew member execution for direct calls.                                                 |
 | `history.enabled`                | `true`, `false`                       | Whether new child sessions are [saved on this computer](#history-and-privacy).          |
 | `history.retentionDays`          | positive integer                      | [How long](#retention) a saved session is kept after its task ended.                    |
 | `board.mode`                     | `"compact"`, `"full"`                 | Whether the board only counts completed and cancelled tasks, or lists them too.         |
@@ -486,10 +491,11 @@ A parallel batch, in which each task may set `model` and `thinkingLevel` on its 
 `model` and `thinkingLevel` resolve independently: the task, then the agent profile, then the parent session. The crew
 member doesn't see the optional `title`. Put all instructions in `task`. Don't combine `agent`/`task` with `tasks`.
 
-Pass `background: true` at the top level to release the caller with a numbered acknowledgement instead of waiting for
-final results. For a batch, it applies to the whole call. An acknowledgement looks like
-`{"background":true,"tasks":[{"number":12,"status":"running"}]}`. See [Background completions](#background-completions)
-for delivery of final results.
+For direct calls, the [Crew member execution setting](#settings) determines whether the caller receives a numbered
+acknowledgement or waits for final results. For nested calls from another tool, `background: true` requests an
+acknowledgement; omitting it or passing `false` waits for final results. Either mode applies to the whole batch.
+An acknowledgement looks like `{"background":true,"tasks":[{"number":12,"status":"running"}]}`. See
+[Background completions](#background-completions) for delivery of final results.
 
 **Foreground results.** A single task returns the crew member's final reply exactly as written. A batch returns a JSON array in input
 order, one object per task with `agent` and `status` (`completed`, `failed` or `cancelled`), plus `output` (the reply)

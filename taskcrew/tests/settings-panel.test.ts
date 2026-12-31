@@ -297,6 +297,19 @@ describe("the settings panel", () => {
     };
   }
 
+  it("keeps both execution choices usable in eight rows without saving the current choice again", async () => {
+    const { agentDir } = await settingsHome({ subagentExecution: "foreground" });
+    const { loaded, press, screen, saved } = openPanel(agentDir, { width: 60, height: 8 });
+    await loaded();
+    press(...Array<string>(5).fill(KEYS.down), ENTER);
+    expect(screen()).toMatch(/› Foreground ✓/);
+    press(ENTER, ENTER, KEYS.up);
+    expect(screen()).toMatch(/› Background/);
+    press(ENTER);
+    await vi.waitFor(() => expect(saved.map(({ subagentExecution }) => subagentExecution)).toEqual(["background"]));
+    expect(savedIn(agentDir)).toEqual({ subagentExecution: "background" });
+  });
+
   it.each([60, 110])("keeps both command warnings visible in eight rows at %i columns", async (width) => {
     const { loaded, press, screen, saved } = openPanel(await makeTempDir(), {
       width,
@@ -304,7 +317,7 @@ describe("the settings panel", () => {
       unavailable: "No Bash",
     });
     await loaded();
-    press(...Array<string>(5).fill(KEYS.down), ENTER, KEYS.down, ENTER);
+    press(...Array<string>(6).fill(KEYS.down), ENTER, KEYS.down, ENTER);
     const dialog = screen().replace(/\s+/g, " ");
     expect(dialog).toContain("Enable managed commands?");
     expect(dialog).toContain(
@@ -319,7 +332,7 @@ describe("the settings panel", () => {
   it("refuses Enable between a width reduction and the next render", async () => {
     const { loaded, press, screen, resize, saved } = openPanel(await makeTempDir(), { width: 110, height: 8 });
     await loaded();
-    press(...Array<string>(5).fill(KEYS.down), ENTER, KEYS.down, ENTER);
+    press(...Array<string>(6).fill(KEYS.down), ENTER, KEYS.down, ENTER);
     expect(screen()).toContain("› Cancel");
     press(KEYS.down);
     expect(screen()).toContain("› Enable");
@@ -334,7 +347,7 @@ describe("the settings panel", () => {
   it("cannot confirm commands when the complete warnings do not fit", async () => {
     const { loaded, press, screen, saved } = openPanel(await makeTempDir(), { width: 60, height: 5 });
     await loaded();
-    press(...Array<string>(5).fill(KEYS.down), ENTER, KEYS.down, ENTER);
+    press(...Array<string>(6).fill(KEYS.down), ENTER, KEYS.down, ENTER);
     expect(screen()).toContain("Resize");
     press(KEYS.down, ENTER);
     expect(screen()).toContain("Resize");

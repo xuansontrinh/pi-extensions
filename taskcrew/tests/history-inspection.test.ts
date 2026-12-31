@@ -33,7 +33,11 @@ afterEach(() => {
 });
 
 const saveHistory = (enabled: boolean) =>
-  writeFileIn(getAgentDir(), "taskcrew/settings.json", JSON.stringify({ history: { enabled } }));
+  writeFileIn(
+    getAgentDir(),
+    "taskcrew/settings.json",
+    JSON.stringify({ history: { enabled }, subagentExecution: "foreground" }),
+  );
 
 /** The screen has room for a long activity log. */
 async function openWithHistory() {

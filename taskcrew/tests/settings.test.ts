@@ -37,6 +37,7 @@ const DEFAULTS = {
   "Show first": "Active and failed first",
   "Max concurrent crew members": "4",
   "Max batch size": "8",
+  "Crew member execution": "Background ▾",
   "Managed commands": "Off ▾",
   "Auto-background commands": "Off · Inactive",
   "Background shortcut": "Alt+↓ ▾",
@@ -224,6 +225,8 @@ describe("the layout of the settings", slow, () => {
     "Max concurrent crew members":
       "Only crew members use these slots. Raising this limit starts queued work. Lowering it never stops running tasks.",
     "Max batch size": "Maximum crew members in a single request. Larger batches are rejected before any task starts.",
+    "Crew member execution":
+      "Choose how new crew members start, regardless of the agent’s request. You can still move foreground tasks to the background.",
     "Managed commands":
       "Off by default. Enable once to run local commands without a TaskCrew prompt each time. Switching Off does not stop running tasks.",
     "Auto-background commands": "Enable Managed commands to change this delay. Your saved value is preserved.",
@@ -289,6 +292,7 @@ describe("the layout of the settings", slow, () => {
       expect.stringMatching(/^EXECUTION ─+$/),
       expect.stringMatching(/^ +Max concurrent crew members +4$/),
       expect.stringMatching(/^ +Max batch size +8$/),
+      expect.stringMatching(/^ +Crew member execution +Background ▾$/),
       expect.stringMatching(/^ +Managed commands +Off ▾$/),
       expect.stringMatching(/^ +Auto-background commands +Off · Inactive$/),
       expect.stringMatching(/^ +Background shortcut +Alt\+↓ ▾$/),
@@ -526,7 +530,7 @@ describe("changed settings", slow, () => {
     vi.waitFor(async () => expect(numbersIn((await pi.panes()).live)).toEqual(numbers), patient);
 
   it("survive a restart, and the board of the next run follows them", async () => {
-    const home = await scoutHome();
+    const home = await scoutHome({ subagentExecution: "foreground" });
     const pi = await openPi(home);
     await openSettings(pi);
     for (const label of ["Board mode", "Visible tasks", "Show first", "Save child sessions"] as const) {
@@ -541,6 +545,7 @@ describe("changed settings", slow, () => {
     await openSettings(restarted);
     expect(valuesIn(restarted)).toEqual({
       ...DEFAULTS,
+      "Crew member execution": "Foreground ▾",
       "Board mode": "Full",
       "Visible tasks": "3",
       "Show first": "Newest first",
@@ -567,7 +572,7 @@ describe("changed settings", slow, () => {
     ["Visible tasks", ["#5", "#3", "#1"]],
     ["Show first", ["#5", "#3", "#2", "#1"]],
   ])("in '%s' show on the current board at once, while its tasks keep running", async (label, after) => {
-    const pi = await openPi(await scoutHome());
+    const pi = await openPi(await scoutHome({ subagentExecution: "foreground" }));
     await pi.delegate([...tasks, "Review errors"].map(scout), 4);
     await pi.finish("Review billing", failed("Model overloaded"));
     await pi.finish("Review docs");
@@ -605,7 +610,7 @@ describe("changed settings", slow, () => {
   });
 
   it("in the batch size apply to the next call, but not to a batch that already runs", async () => {
-    const pi = await openPi(await scoutHome());
+    const pi = await openPi(await scoutHome({ subagentExecution: "foreground" }));
     const batch = { tasks: tasks.slice(0, 3).map(scout) };
     await pi.delegate([batch], 3, [batch]);
 

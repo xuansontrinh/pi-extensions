@@ -130,7 +130,9 @@ sequenceDiagram
   The child relies on Pi's startup diagnostics for factory failures; it does not probe runtime hooks. The parent
   advertises support via the [capability query](README.md#require-pi-extensions).
 - **Scheduling.** The limits come from `taskcrew/settings.json`, never from the parent model. `execute` in
-  [src/tool.ts](src/tool.ts) admits calls in submission order, including after one that leaves early.
+  [src/tool.ts](src/tool.ts) admits calls in submission order, including after one that leaves early. It captures the
+  configured execution mode at submission for direct crew calls, using Pi's nested-call routing in `index.ts` to
+  leave calls by other tools under their caller's control.
 - **Task lifecycle.** [`src/lifecycle.ts`](src/lifecycle.ts) owns the running tasks and their deadlines for a session.
   A start or move to the background changes the caller's response to a receipt without restarting the task or replacing
   its final result. Only crew members go through the FIFO scheduler. Managed commands and crew members share process

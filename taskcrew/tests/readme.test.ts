@@ -64,7 +64,7 @@ it("has a quick start whose agent replies with whatever model the user has", asy
   const name = /^name: (\S+)$/m.exec(agent)?.[1];
   expect(name).toBeDefined();
   expect(agent).not.toMatch(/^model:/m);
-  const home = await delegationHome();
+  const home = await delegationHome({ subagentExecution: "foreground" });
   await writeFileIn(globalAgentsDir(home), `${name}.md`, agent);
   await liveChildren({ released: true });
   const pi = await loadFromPi(home);

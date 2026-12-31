@@ -75,7 +75,11 @@ it("saving and inspecting child history changes no model request, neither live n
 
   /** Returns every request of a conversation that goes on after the delegation and once more after a resume. */
   async function converse({ inspected }: { inspected: boolean }) {
-    await writeFileIn(agentDir, "taskcrew/settings.json", JSON.stringify({ history: { enabled: inspected } }));
+    await writeFileIn(
+      agentDir,
+      "taskcrew/settings.json",
+      JSON.stringify({ history: { enabled: inspected }, subagentExecution: "foreground" }),
+    );
     const sessionManager = SessionManager.create(dir, join(agentDir, "sessions"));
     const pi = await open(sessionManager);
     await pi.runtime.session.prompt(DELEGATE);

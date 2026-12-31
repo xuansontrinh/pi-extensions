@@ -234,7 +234,7 @@ describe.each(["regular", "fullscreen"] as const)("the inspector during a turn i
   ] as const)("shows what replaced a reply if it %s", { timeout: 20_000 }, async (_name, execution, isOpen) => {
     const laterResults = gate();
     const extensions = [delayLaterResults(laterResults.opened), replaceAndRename];
-    const pi = await openPi(await scoutHome(), { tuiMode, extensions });
+    const pi = await openPi(await scoutHome({ subagentExecution: "foreground" }), { tuiMode, extensions });
     onTestFinished(laterResults.open);
     pi.runtime.session.agent.toolExecution = execution;
     const isSequential = execution === "sequential";
