@@ -8,7 +8,8 @@
     "typecheck": "tsc --noEmit",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "test": "vitest run"
+    "test": "vitest run",
+    "benchmark": "vitest run --config vitest.benchmark.config.ts"
   },
   "dependencies": {
     "unbash": "6.0.6",

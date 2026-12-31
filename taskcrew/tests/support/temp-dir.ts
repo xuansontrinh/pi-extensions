@@ -11,11 +11,16 @@ export function observeRemovals(observe: (dir: string) => void): void {
   onTestFinished(() => void removalObservers.delete(observe));
 }
 
-export async function makeTempDir(): Promise<string> {
+export async function makeDisposableTempDir() {
   const dir = await mkdtemp(join(tmpdir(), "subagents-test-"));
+  return { dir, remove: () => rm(dir, { recursive: true, force: true }) };
+}
+
+export async function makeTempDir(): Promise<string> {
+  const { dir, remove } = await makeDisposableTempDir();
   onTestFinished(async () => {
     for (const observe of removalObservers) observe(dir);
-    await rm(dir, { recursive: true, force: true });
+    await remove();
   });
   return dir;
 }
