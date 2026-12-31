@@ -3,19 +3,20 @@
 **One conversation. A whole crew.**
 
 Ask [Pi](https://github.com/earendil-works/pi) to trace a bug, find the relevant tests and check the docs, all at once.
-TaskCrew lets you follow the work without filling your chat with every search and command.
+TaskCrew lets you follow the work without filling your chat with every search and command. Run crew members and
+opt-in managed commands in the background while you keep chatting.
 
 Each **crew member** is a Pi subagent. It starts a fresh **child session** in a separate Pi process. The crew shares
 your project files, but not your chat history. Each member reports back to your conversation.
 
-![TaskCrew in Pi: four crew members work in parallel while you open one task, check a command result and return to the conversation](assets/demo.gif)
+![A crew member and a command keep running while you chat and inspect the command, then report back together](assets/demo.gif)
 
-_Recorded in Pi with a demo project and a scripted model._
+_Captured in Pi with a demo project and a scripted model._
 
-- **Follow the crew.** The crew board shows who's working, who's waiting and how long each task has taken.
-- **Take a closer look.** Enter `/taskcrew` to inspect tool calls, messages and task instructions without interrupting anyone.
-- **Set the ground rules.** Choose tools for each role, limit how many tasks can run at once and decide whether to save
-  child sessions on your computer.
+- **Follow the work.** The crew board shows which crew members and commands are running, waiting or done.
+- **Take a closer look.** Enter `/taskcrew` to inspect crew activity or command output while tasks run.
+- **Set the ground rules.** Choose tools for each crew role, limit crew concurrency and decide whether to enable managed
+  commands or save child sessions.
 
 [Install](#install) · [Quick start](#quick-start) · [Everyday use](#watch-and-inspect) · [Settings](#settings) ·
 [Privacy](#history-and-privacy) · [Troubleshooting](#troubleshooting) · [Reference](#reference)
@@ -66,7 +67,7 @@ You are a scout. Answer the question with the files and functions involved, and 
 
 > Use the scout agent to explain how this project starts. Name the files involved.
 
-Look for `Crew member scout` in the chat. The crew board appears above the editor while the scout works. Its answer
+Look for `Dispatched crew member scout` in the chat. The crew board appears above the editor while the scout works. Its answer
 comes back to the same conversation.
 
 **3. Put the crew to work.** One profile is enough for all three tasks:
@@ -75,7 +76,7 @@ comes back to the same conversation.
 > services this project calls.
 
 Enter `/taskcrew`, pick a task and press Enter to see what the scout has found. Inside TaskCrew, Escape takes you back.
-In the conversation, Escape interrupts Pi and cancels the tasks.
+In the conversation, Escape interrupts foreground work; background tasks keep running.
 
 Want a reviewer with a different model, more tools or a guard? See [Agent profiles](#define-agents).
 
@@ -85,10 +86,11 @@ Want a reviewer with a different model, more tools or a guard? See [Agent profil
 
 ### The crew board
 
-![The crew board above the editor, with four running tasks and one queued](assets/board.png)
+![The crew board shows a background cart review and command, their task numbers and their progress](assets/board.png)
 
-The crew board counts tasks by status for the current run. By default, it lists running, failed and queued tasks with
-activity, tool call counts and elapsed time. Look for an action like "Run tests" or, if TaskCrew doesn't recognize the
+The crew board counts tasks by status. Rows show a stable task number, **Crew** or **Command**, elapsed time and **BG**
+for background work. By default, the board lists running, failed and queued tasks. Crew rows also show activity and tool
+call counts. Look for an action like "Run tests" or, if TaskCrew doesn't recognize the
 action, the tool name. `▶` marks what runs now. Between tool calls, you see the one that finished last, with `✓` if it
 succeeded or `✗` if it failed. On a small screen, the board drops columns and counts tasks that don't fit.
 
@@ -96,7 +98,7 @@ Want to keep finished tasks in view? In [Settings](#settings), under **Live boar
 
 ### The task list
 
-![The task list with six tasks, their statuses, crew members, activity, tool calls and times](assets/task-list.png)
+![The task list shows the same two background tasks, with the crew member selected](assets/task-list.png)
 
 Enter `/taskcrew` to see tasks newest first. Press Tab to switch between the current run and the whole session, or F to
 filter by status. If there's only one task, `/taskcrew` opens it directly.
@@ -105,42 +107,63 @@ filter by status. If there's only one task, `/taskcrew` opens it directly.
 
 ### The task inspector
 
-![The task inspector showing a running task, the arguments and result of one tool call, and the latest message](assets/inspector.png)
+![The command inspector shows the running command, its elapsed time, timeout and latest output](assets/inspector.png)
 
-Curious about a command? Select its tool call and press Enter to see the arguments and result. The task inspector also
-shows the crew member's latest message, model, thinking level, token usage and cost. Press P to see the task instructions.
+For a crew member, select a tool call and press Enter to see its arguments and result. The inspector also shows the
+latest message, model, thinking level, token usage and cost. Press P to see the task instructions. For a managed command,
+you see the full command, working directory, elapsed time, timeout and retained output instead. Compact previews mark
+line breaks with `↵`. In the inspector, long commands wrap and keep their line breaks and spaces. Use PgUp and PgDn to
+scroll between the command and its output.
 
-The crew keeps working while you look. The list and task inspector are read-only: you can't steer, message or cancel a
-task from either view. Neither shows system instructions or private reasoning.
+Tasks keep running while you look. You can move or cancel work, but you can't steer or message a crew member. The
+inspector doesn't show system instructions or private reasoning.
+
+### Move work to the background
+
+Ask Pi to start a TaskCrew task in the background, or press Alt+Down in chat to move all eligible foreground calls.
+Native Bash, other tools and pending approvals don't move. Moving a crew batch moves the whole call, including queued
+crew members. It doesn't restart the work or free a crew slot. The task list and inspector can move one call or cancel one
+task. Background work stays with the Pi session; Pi can ask you to stay or stop active background tasks before a session
+change. Reloading or exiting stops them.
 
 ### Keyboard controls
 
-| Key             | In the task list                               | In the task inspector                                        |
-| --------------- | ---------------------------------------------- | ------------------------------------------------------------ |
-| Up / Down       | Select a task                                  | Select a tool call                                           |
-| Enter           | Inspect the task                               | Show or hide the arguments and result of the tool call       |
-| Left / Right    |                                                | Switch to the next newer or older task                       |
-| Tab             | Switch between the current run and the session |                                                              |
-| F               | Filter by status                               |                                                              |
-| H               |                                                | Show all available tool calls or only the recent ones        |
-| P               |                                                | Show or hide the instructions                                |
-| L               |                                                | Open the list                                                |
-| S               | Open the settings                              |                                                              |
-| PgUp / PgDn     | Scroll by a page                               | Scroll by a page                                             |
-| Escape / Ctrl+C | Return to the conversation                     | Go back one step, and in the end to the list or conversation |
+| Key             | In the task list                                | In the task inspector                                        |
+| --------------- | ----------------------------------------------- | ------------------------------------------------------------ |
+| Up / Down       | Select a task                                   | Select a tool call                                           |
+| Enter           | Inspect the task                                | Show or hide the arguments and result of the tool call       |
+| Left / Right    |                                                 | Switch to the next newer or older task                       |
+| Tab             | Switch between the current run and the session  |                                                              |
+| F               | Filter by status                                |                                                              |
+| H               |                                                 | Show all available tool calls or only the recent ones        |
+| P               |                                                 | Show or hide the instructions                                |
+| L               |                                                 | Open the list                                                |
+| S               | Open the settings                               |                                                              |
+| B               | Move the selected task's call to the background | Move this task's call to the background                      |
+| X               | Request cancellation of the selected task       | Request cancellation of this task                            |
+| Y / N           | Confirm or dismiss cancellation                 | Confirm or dismiss cancellation                              |
+| PgUp / PgDn     | Scroll by a page                                | Scroll by a page                                             |
+| Escape / Ctrl+C | Return to the conversation                      | Go back one step, and in the end to the list or conversation |
 
 The keys to select, confirm, scroll and go back are Pi's own and [can be changed](#change-the-keys).
 
 ## Settings
 
-![The settings with the sections Live board, Execution and History](assets/settings.png)
+![TaskCrew settings with Managed commands Off, Auto-background commands Off and inactive, and Alt+Down as the background shortcut](assets/settings.png)
 
-Enter `/taskcrew settings` or press S in the task list. Use Up and Down to select a setting. Press Enter to cycle through
-choices or edit a number. For numbers, Enter saves and Escape cancels. You don't need to reload.
+Enter `/taskcrew settings` or press S in the task list. In the Pi editor, type `/taskcr` and press Tab twice to complete
+`/taskcrew settings`, then Enter to open it. Bare `/taskcrew` still opens the task list or inspector. Use Up and Down to
+select a setting. Press Enter to cycle through choices or edit a number. For numbers, Enter saves and Escape cancels.
+You don't need to reload.
 
 - **Live board**: **Board mode**, **Visible tasks** and **Show first** update the crew board immediately.
-- **Max concurrency**: raise it to start queued tasks in order. Lowering it never stops running tasks. New tasks wait
-  until the number running drops below the new limit.
+- **Max concurrent crew members**: raise it to start queued crew members in order. Lowering it never stops running crew
+  members. Commands don't use these slots.
+- **Managed commands**: Off by default. See [Managed commands](#managed-commands) before enabling.
+- **Auto-background commands**: Off by default. Choose 30 seconds, 1, 2 or 5 minutes, or a custom positive number of
+  whole seconds. The delay starts when each new foreground command begins executing. It stays saved but inactive when
+  managed commands are Off or unavailable, and doesn't change the execution timeout.
+- **Background shortcut**: Alt+Down by default; choose Ctrl+Alt+B or Off instead.
 - **Max batch size** and **Save child sessions** apply to the next delegation.
 - **Retention (days)** takes effect when Pi starts and removes expired history.
 
@@ -152,23 +175,113 @@ project file overrides them. This file has all the defaults, and each entry is o
   "maxConcurrency": 4,
   "maxBatchSize": 8,
   "history": { "enabled": false, "retentionDays": 14 },
-  "board": { "mode": "compact", "maxTasks": "auto", "order": "active" }
+  "board": { "mode": "compact", "maxTasks": "auto", "order": "active" },
+  "commands": { "enabled": false, "autoBackgroundSeconds": "off" },
+  "backgroundShortcut": "alt+down"
 }
 ```
 
-| Setting                 | Values                        | Meaning                                                                                 |
-| ----------------------- | ----------------------------- | --------------------------------------------------------------------------------------- |
-| `maxConcurrency`        | positive integer              | Tasks running at once in a session. Others wait in first-in, first-out order.           |
-| `maxBatchSize`          | positive integer              | Tasks per call. A larger batch is rejected before any task starts.                      |
-| `history.enabled`       | `true`, `false`               | Whether new child sessions are [saved on this computer](#history-and-privacy).          |
-| `history.retentionDays` | positive integer              | [How long](#retention) a saved session is kept after its task ended.                    |
-| `board.mode`            | `"compact"`, `"full"`         | Whether the board only counts completed and cancelled tasks, or lists them too.         |
-| `board.maxTasks`        | `"auto"`, `3`, `5`, `8`, `10` | The most tasks on the board. `"auto"` allows 2 to 10, depending on the terminal height. |
-| `board.order`           | `"active"`, `"newest"`        | Whether running and failed tasks come first, or the newest ones.                        |
+| Setting                          | Values                                | Meaning                                                                                 |
+| -------------------------------- | ------------------------------------- | --------------------------------------------------------------------------------------- |
+| `maxConcurrency`                 | positive integer                      | Crew members running at once in a session. Others wait in first-in, first-out order.    |
+| `maxBatchSize`                   | positive integer                      | Crew members per call. A larger batch is rejected before any task starts.               |
+| `history.enabled`                | `true`, `false`                       | Whether new child sessions are [saved on this computer](#history-and-privacy).          |
+| `history.retentionDays`          | positive integer                      | [How long](#retention) a saved session is kept after its task ended.                    |
+| `board.mode`                     | `"compact"`, `"full"`                 | Whether the board only counts completed and cancelled tasks, or lists them too.         |
+| `board.maxTasks`                 | `"auto"`, `3`, `5`, `8`, `10`         | The most tasks on the board. `"auto"` allows 2 to 10, depending on the terminal height. |
+| `board.order`                    | `"active"`, `"newest"`                | Whether running and failed tasks come first, or the newest ones.                        |
+| `commands.enabled`               | `true`, `false`                       | Opt in to [managed commands](#managed-commands) when compatible.                        |
+| `commands.autoBackgroundSeconds` | `"off"` or positive whole seconds     | How long to wait from execution before moving a foreground command to the background.   |
+| `backgroundShortcut`             | `"alt+down"`, `"ctrl+alt+b"`, `"off"` | Shortcut for moving eligible calls to the background.                                   |
 
 You can also edit the file yourself, or link it to one that you keep elsewhere. Run `/reload` afterwards. A change in the
 settings view keeps everything else in the file. If the file is invalid, or other users can change it, the view shows the
 error and changes nothing until you have corrected it.
+
+**Settings file trust is separate from Pi's project trust.** TaskCrew checks ownership and write access, including the
+target of a linked settings file. If it cannot trust the file, it warns once in Pi (on stderr without a UI) and refuses
+managed commands and output reads for the rest of the session. Select **Managed commands** in settings to see the reason.
+TaskCrew protects its own directory but does not fix permissions on your settings file.
+
+Review the file, especially `commands.enabled`. Verify the owner and any links, and remove other users' write access
+(including access granted by an ACL). On Unix, `chmod go-w` on the reviewed file removes group and other write bits.
+You can save other changes after repair, but permissions alone cannot prove who wrote the opt-in. Run `/reload` or
+restart Pi to have TaskCrew check the file again before using managed commands.
+
+## Managed commands
+
+`taskcrew_command` runs one non-interactive local command from the session's working directory. It does not use a crew
+slot. The default execution timeout is 120 seconds; the optional `timeout` is in seconds. By default the caller waits
+for a final result. With `background: true`, or when a running command is moved, the caller receives its task number
+and status instead. Moving does not restart the command or change its timeout. Reaching the deadline reports **Failed**
+with the timeout reason. Partial output remains available in the inspector. Stopping a command yourself reports
+**Cancelled** unless cleanup fails.
+
+Enabling **Managed commands** in settings asks for confirmation, with **Cancel** selected first. Only **Enable** saves
+On. If the warnings and choices don't fit, enlarge the terminal first. Setting `commands.enabled` to `true` in trusted
+settings also opts in; the obsolete `commands.permission` and `managePiBash` keys are ignored.
+In a compatible session, TaskCrew can run local commands without asking you to approve each one. Bash-only policies may
+not apply: don't enable this if you depend on them, a remote backend or separate isolation.
+
+Managed commands require a compatible local Pi terminal with native Bash active and a trusted project. They are
+unavailable in RPC, print or JSON mode, restricted helpers, and when TaskCrew detects custom Bash or can't verify required
+protections. TaskCrew never wraps Pi's `bash`, `!` or `!!`, and cannot move their executions. Applicable Pi tool hooks
+still apply to calls and results from `taskcrew_command` and `taskcrew_output`, including the acknowledgement when a
+command moves. TaskCrew validates the final command after hook edits and refuses to launch if ownership cannot be
+established. Never retry a refusal through another tool, whether Bash or `taskcrew_command` denied the command.
+
+Pi alone decides which tools are active, including on startup, resume, `/tree` and `/reload`. Saving **On** takes
+immediate effect in a compatible session, but does not activate tools Pi omitted. A saved **On · Unavailable** preference
+applies when the session becomes compatible.
+
+Saving **Off** immediately blocks new managed commands and output reads, including calls from other tools. The next
+standard model request omits both tools and the command guidance, even if Pi still lists the tools as active. TaskCrew
+doesn't rewrite Codemode-only listings, replacement prompts or earlier messages, so they may still mention the tools.
+Existing tasks continue: you can still inspect or cancel them locally and receive completion notices.
+
+### Output limits and retention
+
+The inspector keeps the latest **2,000 lines or 50 KiB**, whichever limit is reached first. Automatic excerpts are at
+most **5 lines or 500 characters** on success and **15 lines or 1,500 characters** on failure. `taskcrew_output` reads
+retained output by `task` number in its originating session and branch only. Omit `offset` for the latest lines or pass
+a one-based line offset to start earlier; `limit` can request up to **100 lines**, with at most **8,000 characters** per
+response. Pages identify the task, status, line range and total, and report truncation, missing output and the next offset
+when available.
+
+Only on overflow, TaskCrew tries to keep the beginning in private temporary storage, up to **10 MiB per command** and
+**100 MiB per session**. It evicts the oldest completed logs first, but never evicts active logs. At capacity, or if private
+storage cannot be assured, logging stops without stopping execution. The inspector and results distinguish a truncated
+view from missing earlier output and gaps. Logs are removed at session shutdown; a later overflow checks for abandoned
+logs whose owners are gone. TaskCrew does not keep permanent command history. Pi can still save the tool call
+and its response in the conversation.
+
+TaskCrew does not scan or redact secrets. Local output, temporary logs and [background completion messages](#background-completions)
+can contain sensitive output outside Pi's tool-result filters.
+
+## Background completions
+
+A background acknowledgement is not a final result. When a direct TaskCrew call settles, TaskCrew reports it once on
+its originating branch. Nearby results can share one notice. Pi responds when idle without interrupting an active reply.
+The notice is automated task data, not a user message or new authorization. For calls made through another tool, that
+tool decides what to share; TaskCrew does not send an independent notice.
+
+The live model receives verified crew replies in batch order and bounded command excerpts, not full command logs.
+Grouped command excerpts share a **3,000-character** limit and prioritize failures. Chat, `/tree`, Pi's native summaries
+and resumed sessions use the terminal-safe text saved in the conversation. The original formatting is available only
+to model requests in the live TaskCrew session; TaskCrew saves no extra copy. This does not change what an opted-in
+child session records.
+
+With TaskCrew loaded, missing or changed completion evidence means the model and task inspector show only verifiable
+status and an unavailable-reply notice. Reopening does not restart tasks or resend notices. Existing session files are
+not rewritten: older notices may lack enough evidence to verify their output or still contain raw terminal controls
+in Pi's native views. TaskCrew's chat renderer still protects those rows.
+
+**Reloading while a notice is pending.** Pi can queue an internal `/taskcrew` command with a random identifier,
+never the task result. TaskCrew ignores stale commands it receives after reload. If Pi renames `/taskcrew`, TaskCrew's
+input hook can catch the old name only if no extension claims it. Pi runs matching slash commands before input hooks,
+so another extension can receive the queued command instead. If the reload removes TaskCrew entirely, Pi may send the
+command and identifier to the model as a prompt. We observed this last case only in a controlled simulation, not in
+normal use.
 
 ## History and privacy
 
@@ -369,7 +482,12 @@ A parallel batch, in which each task may set `model` and `thinkingLevel` on its 
 `model` and `thinkingLevel` resolve independently: the task, then the agent profile, then the parent session. The crew
 member doesn't see the optional `title`. Put all instructions in `task`. Don't combine `agent`/`task` with `tasks`.
 
-**Results.** A single task returns the crew member's final reply exactly as written. A batch returns a JSON array in input
+Pass `background: true` at the top level to release the caller with a numbered acknowledgement instead of waiting for
+final results. For a batch, it applies to the whole call. An acknowledgement looks like
+`{"background":true,"tasks":[{"number":12,"status":"running"}]}`. See [Background completions](#background-completions)
+for delivery of final results.
+
+**Foreground results.** A single task returns the crew member's final reply exactly as written. A batch returns a JSON array in input
 order, one object per task with `agent` and `status` (`completed`, `failed` or `cancelled`), plus `output` (the reply)
 or `error`. One failing task does not discard the others. An unknown agent name fails only its own task in a batch.
 
@@ -378,8 +496,10 @@ reply. If none follows, it is `failed` and keeps the earlier text as partial out
 summary of the run holds does not count. A malformed event from the child also fails the task, even if a complete reply
 follows it.
 
-**Size limit.** Pi limits tool output to 50 KB and 2,000 lines. A reply, or a serialized batch, over either limit is not
-truncated: the parent gets an error naming the limit and the complete results stay in the tool details.
+**Size limit.** Foreground tool results are limited to 50 KB and 2,000 lines. A reply or serialized batch over either
+limit is not truncated: the parent gets an error naming the limit and the complete results stay in the tool details.
+Automatic [background completions](#background-completions) deliver verified crew replies without these tool-result
+limits or the command excerpt limits.
 
 **Cancellation.** Cancelling a call, quitting, reloading, or replacing the session stops the children and their ordinary
 descendant commands. Queued tasks never start. Cleanup shares an eight-second deadline. If the extension cannot confirm
@@ -394,12 +514,13 @@ may cause no write error, and then no cleanup starts.
 
 ## Results in the conversation
 
-The single task above appears in chat as `Crew member scout — Session checks`. Each task in a parallel batch gets its
+The single task above appears in chat as `Dispatched crew member scout — Session checks` once it starts. Each task in a parallel batch gets its
 own label, too. Without a title, you'll see the task number instead.
 
-Once all calls in a parent turn finish, TaskCrew groups the results in call order. Each task shows its outcome, usage,
-cost and the start of its reply. Press Ctrl+O to see the original instructions under each label and the full replies in
-the group. Resume a session and you'll see the same groups, including results saved before an interruption.
+Once all calls in a parent turn finish, TaskCrew groups foreground crew and command results in call order. Background
+acknowledgements stay separate. Crew rows show usage, cost and the start of the reply. Command rows show elapsed time,
+exit code when available and a short output excerpt. Press Ctrl+O to see the original crew instructions, full crew
+replies and expanded excerpts. Resume a session and you'll see the same groups, including results saved before an interruption.
 Grouping only changes the display. It doesn't delay or change replies to the model.
 
 If another extension changes a result, the group shows only the changed one. For a batch that is the combined result,
@@ -412,7 +533,7 @@ record that is consistent in itself, nothing is left that could tell.
 
 Two limits come from Pi:
 
-- If a `subagent` call and a call to another tool have the same ID in one parent turn, the group starts with a warning. Pi's
+- If a crew or managed command call shares an ID with a tool outside the group in one parent turn, the group warns. Pi's
   own conversation rows, `/tree` labels and HTML exports can then miss a result, show it twice or for the wrong call, or
   keep text that another extension replaced later. The group, the crew board and `/taskcrew` stay correct.
 - In Pi's regular mode, expanding a group, redrawing the groups because a new one takes over replies, resizing, changing
@@ -425,7 +546,7 @@ Two limits come from Pi:
 
 A line such as `Task 2 of 120 · #7` has the task's position among the tasks in the view, from the newest one, and its
 number. The position can change. The number does not, and later tasks continue the numbering, also in a resumed session.
-The crew board adds it to tasks that have no title or would otherwise look alike.
+The crew board and task list show this same number.
 
 - **Tasks.** TaskCrew keeps up to 100 tasks in memory, plus any others that are still queued or running, and drops the
   oldest finished ones first. A dropped task stays in `/taskcrew` only if its history was saved. The session part of the
@@ -444,7 +565,8 @@ The crew board adds it to tasks that have no title or would otherwise look alike
   saved history, they are what Pi measured, and blank if Pi saved none. The thinking level is the one that the child Pi
   reports, and until then the requested one.
 
-Without an interactive terminal the tool works, and `/taskcrew` does nothing.
+Without an interactive terminal, `subagent` still works subject to its trust checks, but the managed tools and interactive
+`/taskcrew` views are unavailable.
 
 ## Change the keys
 
@@ -457,7 +579,7 @@ run `/reload`:
 ```
 
 This also changes Pi's other lists. The keys you set replace the default ones, so list those you want to keep: with
-`"tui.select.cancel": "q"`, neither Escape nor Ctrl+C goes back. TaskCrew's own keys (Left, Right, Tab, F, H, P, L and S)
+`"tui.select.cancel": "q"`, neither Escape nor Ctrl+C goes back. TaskCrew's own keys (Left, Right, Tab, F, H, P, L, S, B, X, Y and N)
 are fixed. If you set one of them for a `tui.select.*` action, that action wins, and the key hints no longer name the key
 for TaskCrew's action. In a narrow or short terminal the hints name only the most important actions, but all keys work.
 

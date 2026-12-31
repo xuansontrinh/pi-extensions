@@ -2,6 +2,7 @@ import {
   CURSOR_MARKER,
   KeybindingsManager,
   matchesKey,
+  sliceByColumn,
   stripTerminalSequences,
   truncateToWidth,
   TUI_KEYBINDINGS,
@@ -9,10 +10,12 @@ import {
   wrapTextWithAnsi,
   type Component,
 } from "@earendil-works/pi-tui";
+import { commandOutputNotice } from "./command-output.js";
 import { readTaskHistory, type ChildHistory } from "./history-reader.js";
 import {
   brand,
   capitalize,
+  commandText,
   countCalls,
   cutText,
   drawStatus,
@@ -20,19 +23,22 @@ import {
   elapsedTime,
   fitColumns,
   formatThinkingLevel,
+  formatTimeout,
   formatUsage,
   nameKey,
   NO_COLORS,
   padText,
   printable,
   rule,
+  shortPath,
   spread,
   toolLine,
+  waitingForSlot,
   type Colors,
   type TaskStatus,
   type TaskView,
 } from "./renderer.js";
-import type { ToolActivity } from "./types.js";
+import { isLive, type ToolActivity } from "./types.js";
 
 /** Older output is dropped, so a long-running task cannot make every repaint slow. */
 const MAX_OUTPUT_CHARS = 100_000;
@@ -47,21 +53,23 @@ const SELECT_ACTIONS = [
   "tui.select.cancel",
 ] as const;
 type SelectAction = (typeof SELECT_ACTIONS)[number];
-type OwnKey = "left" | "right" | "tab" | "f" | "h" | "l" | "p" | "s";
+type OwnKey = "left" | "right" | "tab" | "b" | "f" | "h" | "l" | "n" | "p" | "s" | "x" | "y";
 type Hint = [use: string, ...shortcuts: (SelectAction | OwnKey)[]];
 const SELECT_HINT: Hint = ["Select", "tui.select.up", "tui.select.down"];
 const SCROLL_HINT: Hint = ["Scroll", "tui.select.pageUp", "tui.select.pageDown"];
 const BACK_HINT: Hint = ["Back", "tui.select.cancel"];
+const SWITCH_HINT: Hint = ["Switch task", "left", "right"];
+const TASK_FOOTER: Hint[] = [SCROLL_HINT, ["List", "l"], BACK_HINT];
+const INSTRUCTION_HINTS: Hint[] = [SWITCH_HINT, ["Activity", "p"], ...TASK_FOOTER];
 const HINTS: Hint[] = [
-  ["Switch task", "left", "right"],
+  SWITCH_HINT,
   SELECT_HINT,
   ["Details", "tui.select.confirm"],
   ["History", "h"],
   ["Instructions", "p"],
-  SCROLL_HINT,
-  ["List", "l"],
-  BACK_HINT,
+  ...TASK_FOOTER,
 ];
+const COMMAND_HINTS: Hint[] = [SWITCH_HINT, SELECT_HINT, ...TASK_FOOTER];
 const LIST_HINTS: Hint[] = [
   SELECT_HINT,
   ["Inspect", "tui.select.confirm"],
@@ -124,6 +132,10 @@ export interface InspectorOptions {
   onSettings?(): void;
   /** Called when there is more to draw, because the saved history of a task has been read. */
   onChange?(): void;
+  activeBatch?(id: string): number[];
+  moveTargets?(id: string): number[];
+  onMove?(id: string): void;
+  onCancel?(id: string): void;
 }
 
 export interface Inspector extends Component {
@@ -214,7 +226,28 @@ function wrapBody(lead: string, content: string, width: number): Row[] {
   });
 }
 
-const isLive = ({ status }: TaskView) => status === "queued" || status === "running";
+// Pi's word wrapping drops spaces at a wrap, which can change a quoted shell argument.
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+function wrapCommand(command: string, width: number): string[] {
+  const rows: string[] = [];
+  for (const line of commandText(command).split("\n")) {
+    let row = "";
+    let used = 0;
+    for (const { segment } of graphemes.segment(line)) {
+      const cells = visibleWidth(segment);
+      if (row && used + cells > width) {
+        rows.push(row);
+        row = "";
+        used = 0;
+      }
+      row += segment;
+      used += cells;
+    }
+    rows.push(row);
+  }
+  return rows;
+}
+
 const progressOf = (view: TaskView) => `${view.status} ${countCalls(view)}`;
 const hasUnreadHistory = ({ view, readAt }: InspectedTask) => !!view.history && readAt !== progressOf(view);
 /** Pi saves the results of calls that ran at once, with the calls that they made, only after the last one has ended. */
@@ -299,8 +332,9 @@ function callDetails({ args, result, state, number }: Call, width: number, theme
 /** What the child said between its calls. */
 function messageRows(task: InspectedTask, width: number, theme: Colors): Row[] {
   const { messages = [], reply } = task.history ?? {};
-  // The reply has a section of its own, which tells what the parent received, unless that is unknown.
-  const shown = reply && task.view.status === "unknown" ? [...messages, reply] : messages;
+  // An unknown background outcome can mean the completion lost its verification evidence.
+  const shown =
+    reply && task.view.status === "unknown" && task.view.mode !== "background" ? [...messages, reply] : messages;
   let last = 0;
   const lastNumbers = [0, ...savedCalls(task).map(({ number }) => (last = Math.max(last, number)))];
   const texts = new Map<number, string>();
@@ -310,6 +344,15 @@ function messageRows(task: InspectedTask, width: number, theme: Colors): Row[] {
     texts.set(number, `${previous ? `${previous}\n\n` : "Agent message\n"}${text}`);
   }
   return [...texts].flatMap(([number, text]) => indentRows(text, callStart(number) + CALL_SPAN / 2, width, theme));
+}
+
+function commandMeta({ cwd, timeoutMs }: TaskView, width: number) {
+  const timeout = timeoutMs === undefined ? "" : `Timeout ${formatTimeout(timeoutMs)}`;
+  if (!cwd) return [timeout];
+  const path = printable(shortPath(cwd)).replace(/[\r\n]/g, " ");
+  const room = Math.max(1, width - (timeout ? timeout.length + 3 : 0));
+  const length = visibleWidth(path);
+  return [length <= room ? path : `…${sliceByColumn(path, length - room + 1, room - 1, true)}`, timeout];
 }
 
 function flow(items: string[], width: number, separator: string): string[] {
@@ -331,6 +374,10 @@ export function createInspector({
   currentRun = () => [],
   onSettings,
   onChange,
+  activeBatch,
+  moveTargets,
+  onMove,
+  onCancel,
 }: InspectorOptions): Inspector {
   const tasks = new Map<string, InspectedTask>();
   /** In both the list and the inspector. */
@@ -343,6 +390,7 @@ export function createInspector({
   let listTop = 0;
   /** Not after the page keys, which move the list alone. */
   let listFollowsSelection = true;
+  let confirming: { id: string; title: string; batch: boolean } | undefined;
 
   const accent = (text: string) => theme.fg("accent", text);
   const muted = (text: string) => theme.fg("muted", text);
@@ -377,25 +425,34 @@ export function createInspector({
     return flow(drawn, width, muted(" · "));
   }
 
-  function chooseLayout(width: number, hints: Hint[]) {
+  function chooseLayout(width: number, navigation: Hint[], view?: TaskView) {
     const rows = typeof height === "number" ? height : height();
+    const { hints: actions, batch } = controls(view);
+    const hints = [...actions, ...navigation];
     const [full, brief] = [false, true].map((isBrief) => drawHints(hints, width, isBrief)) as [string[], string[]];
     const allHints = full.length > brief.length ? brief : full;
     // Not the current header's length: the layout would flip as metadata appears.
     const compact = rows < FULL_LAYOUT_ROWS + MIN_OUTPUT_ROWS + allHints.length;
-    const isNarrowHint = ([use]: Hint) => NARROW_USES.includes(use);
+    const isNarrowHint = ([use, key]: Hint) => NARROW_USES.includes(use) || key === "x" || key === "b";
     const narrowHints = hints.filter(isNarrowHint);
     const inOneRow = drawHints([...narrowHints, ...hints.filter((hint) => !isNarrowHint(hint))], width, true);
     const fewHints = compact && inOneRow.length === 1 ? inOneRow : drawHints(narrowHints, width, true);
     const shown = compact || width < MIN_HINTS_WIDTH ? fewHints : allHints;
     const last = shown.at(-1) ?? "";
+    const numbers = batch.length > 1 ? wrapTextWithAnsi(`Batch ${batch.map((id) => `#${id}`).join(", ")}`, width) : [];
+    const scope = numbers.slice(0, Math.max(0, rows - shown.length - FULL_LAYOUT_ROWS)).map(muted);
     return {
       rows,
       compact,
       gap: rows >= ROOMY_ROWS ? [""] : [],
       footer: compact
-        ? shown
-        : [rule(width, theme), ...shown.slice(0, -1), spread(last, muted("Read-only"), width) ?? last],
+        ? [...scope, ...shown]
+        : [
+            rule(width, theme),
+            ...scope,
+            ...shown.slice(0, -1),
+            ...(!onMove && !onCancel ? [spread(last, muted("Read-only"), width) ?? last] : [last]),
+          ],
     };
   }
 
@@ -410,7 +467,7 @@ export function createInspector({
 
   function drawHeading(label: string, width: number, { count = "", note = "" } = {}): string | undefined {
     const left = `${accent(label)} ${count && `${muted(count)} `}`;
-    const right = note && ` ${accent(note)}`;
+    const right = note && ` ${note}`;
     const room = width - visibleWidth(left) - visibleWidth(right);
     return room > 0 ? left + rule(room, theme) + right : undefined;
   }
@@ -433,7 +490,7 @@ export function createInspector({
     );
     const label = showsHistory ? "ACTIVITY LOG" : "RECENT ACTIVITY";
     const count = total > 0 ? `${shown} of ${total}` : "";
-    const heading = notes.map((note) => drawHeading(label, width, { count, note })).find(Boolean);
+    const heading = notes.map((note) => drawHeading(label, width, { count, note: note && accent(note) })).find(Boolean);
     if (heading) return [heading];
     const shortNote = notes.at(-1)!;
     const labelOnly = drawHeading(label, width, { count });
@@ -443,12 +500,25 @@ export function createInspector({
     ];
   }
 
+  function controls(view: TaskView | undefined) {
+    const hints: Hint[] = [];
+    if (!view || !isLive(view)) return { hints, batch: [] };
+    const targets = moveTargets?.(view.id) ?? [];
+    if (targets.length && onMove) {
+      hints.push([targets.length === 1 ? `Background #${view.id}` : `Background batch (${targets.length})`, "b"]);
+    }
+    if (onCancel && !view.isRestored) hints.push([`Cancel #${view.id}`, "x"]);
+    return { hints, batch: targets.length ? targets : (activeBatch?.(view.id) ?? []) };
+  }
+
   function layoutTask(task: InspectedTask, width: number) {
-    const { rows, compact, gap, footer } = chooseLayout(width, HINTS);
     const { view, anchors } = task;
+    const command = view.kind === "shell";
+    const hints = command ? COMMAND_HINTS : task.showsInstructions ? INSTRUCTION_HINTS : HINTS;
+    const { rows, compact, gap, footer } = chooseLayout(width, hints, view);
     const { id, agent, title, error, output, status } = view;
     const place = `${newestFirst().indexOf(task) + 1} of ${tasks.size}`;
-    const symbol = drawStatus(status, theme);
+    const symbol = drawStatus(view, theme);
     const time = elapsedTime(view, now());
     const withTime = symbol + (time && ` · ${time}`);
     const number = muted(` · #${id}`);
@@ -463,12 +533,15 @@ export function createInspector({
     const position = `Task ${place}${compact ? "" : ` · #${id}`}`;
     const isInTitle = compact && titleLine.right.includes(place);
     const origin = accent(cameFromList ? "← Task list" : "← Conversation");
-    const progress = isLive(view) ? "Live" : status === "unknown" ? "Unknown" : "Finished";
-    const nav =
-      gap.length > 0 ? [spread(origin, muted(`${progress} · Read-only`), width) ?? origin, rule(width, theme)] : [];
+    const progress = view.mode
+      ? `${command ? "Command" : "Crew member"} · ${capitalize(view.mode)}`
+      : `${isLive(view) ? "Live" : status === "unknown" ? "Unknown" : "Finished"} · Read-only`;
+    const nav = gap.length > 0 ? [spread(origin, muted(progress), width) ?? origin, rule(width, theme)] : [];
     // A long model identifier takes further rows, as long as some output stays in sight. The rest scrolls with it.
     const metaRows = compact ? 0 : Math.max(1, rows - footer.length - nav.length - 3);
-    const meta = [title && agent, view.model, formatThinkingLevel(view), formatUsage(view.usage)];
+    const meta = command
+      ? commandMeta(view, width - (isInTitle ? 0 : visibleWidth(position) + 2))
+      : [title && agent, view.model, formatThinkingLevel(view), formatUsage(view.usage)];
     const metaParts = meta.flatMap((part) => (part ? [printable(part)] : []));
     const wrapped = flow(metaParts, width, " · ").flatMap((line) => wrapTextWithAnsi(line, width));
     const lastWithPosition = spread(wrapped.at(-1) ?? "", position, width);
@@ -479,7 +552,7 @@ export function createInspector({
     const metaLines = isInTitle ? wrapped : fits ? withPosition : [position, ...wrapped];
     const header = [...nav, titleLine.line, ...metaLines.slice(0, metaRows).map(muted)];
     const details = [
-      ...(titleLine.isCut ? wrapTextWithAnsi(`${title ? "Title" : "Agent"}: ${name}`, width) : []),
+      ...(!command && titleLine.isCut ? wrapTextWithAnsi(`${title ? "Title" : "Agent"}: ${name}`, width) : []),
       ...metaLines.slice(metaRows).map(muted),
     ].map((row, index) => ({ row, start: DETAILS_START + index }));
 
@@ -502,9 +575,25 @@ export function createInspector({
 
     const lead = error ? stripTerminalSequences(`Error: ${error}`) + (output ? "\n\n" : "") : "";
     const reply = lead || output ? wrapBody(lead, output, width) : [];
-    const replyLabel = REPLY_LABELS[status] ?? "LATEST AGENT MESSAGE";
-    const headingOf = (label: string) => [...gap, drawHeading(label, width) ?? accent(label)];
-    const replyHeading = reply.length > 0 ? headingOf(replyLabel) : [];
+    const replyLabel = command ? "OUTPUT" : (REPLY_LABELS[status] ?? "LATEST AGENT MESSAGE");
+    const headingOf = (label: string, note = "") => [...gap, drawHeading(label, width, { note }) ?? accent(label)];
+    const info = view.commandOutput;
+    const unavailable = info === "unverified" || (info?.missing && !output);
+    const outputNotice =
+      info === "unverified"
+        ? "Command output is unavailable because its completion could not be verified."
+        : info && (unavailable ? "Command output is unavailable." : commandOutputNotice(info));
+    const commandLine = command
+      ? wrapCommand(view.task, width - 2).map((line, index) => (index ? "  " : accent("$ ")) + theme.bold(line))
+      : [];
+    const replyHeading =
+      command || reply.length || outputNotice
+        ? [
+            ...commandLine,
+            ...headingOf(replyLabel, command ? muted(unavailable ? "Unavailable" : "Latest output") : ""),
+            ...(outputNotice ? wrapTextWithAnsi(outputNotice, width).map(muted) : []),
+          ]
+        : [];
 
     // The recent calls stay above the output if there is room for both. All other rows scroll with it.
     const room = rows - header.length - footer.length;
@@ -533,14 +622,23 @@ export function createInspector({
           ];
 
     const content = level === "instructions" ? wrapBody("", stripTerminalSequences(view.task), width) : reply;
-    const heading = level === "instructions" ? headingOf("ORIGINAL INSTRUCTIONS") : replyHeading;
-    // The heading is always in sight unless there is something else to scroll to above the text.
-    const isHeadingPinned = !compact && details.length + activity.length === 0;
+    const heading =
+      level === "instructions"
+        ? headingOf("ORIGINAL INSTRUCTIONS")
+        : waitingForSlot(view)
+          ? [
+              ...gap,
+              ...wrapTextWithAnsi("Waiting for a crew member slot.", width).map((line) => theme.fg("warning", line)),
+              ...wrapTextWithAnsi("Commands do not count toward this limit.", width).map(muted),
+            ]
+          : replyHeading;
+    const isHeadingPinned =
+      !compact && details.length + activity.length === 0 && (!command || heading.length + MIN_OUTPUT_ROWS <= room);
     const pinned = [...pinnedCalls, ...(isHeadingPinned ? heading : [])];
     const body = [
       ...details,
       ...activity,
-      ...(isHeadingPinned ? [] : heading.map((row) => ({ row, start: CALLS_END }))),
+      ...(isHeadingPinned ? [] : heading.map((row, index) => ({ row, start: CALLS_END + index }))),
       ...content,
     ];
     const visible = Math.max(0, room - pinned.length);
@@ -570,16 +668,17 @@ export function createInspector({
       drawChip(`Session · ${tasks.size}`, scope === "session", ""),
     ];
     const name = brand(theme);
-    const origin = padText(accent("← Conversation"), Math.floor((width - visibleWidth(name)) / 2));
+    const back = accent("← Conversation");
+    const origin = padText(back, Math.floor((width - visibleWidth(name)) / 2));
     const statuses = inScope(scope).map(({ view }) => view.status);
     const chips = FILTERS.flatMap((status) => {
       const count = status === "all" ? statuses.length : statuses.filter((counted) => counted === status).length;
       const isShown = count > 0 || status === "all" || status === filter;
       return isShown ? [drawChip(`${capitalize(status)} ${count}`, status === filter)] : [];
     });
-    const heading = spread(origin + name, tabs.join(" "), width);
+    const heading = spread(origin + name, tabs.join(" "), width) ?? spread(back, [name, ...tabs].join(" "), width);
     return [
-      ...(heading ? [heading] : flow([name, ...tabs], width, " ")),
+      ...(heading ? [heading] : flow([back, name, ...tabs], width, " ")),
       rule(width, theme),
       ...flow(chips, width, " "),
     ];
@@ -587,7 +686,6 @@ export function createInspector({
 
   function layoutList(width: number) {
     const hints = LIST_HINTS.filter(([use]) => onSettings || use !== "Settings");
-    const { rows, compact, gap, footer } = chooseLayout(width, hints);
     const listed = listedTasks();
     const index = Math.max(
       0,
@@ -595,6 +693,7 @@ export function createInspector({
     );
     // A newer task would otherwise take over the highlight from the one that replaced a task no longer listed.
     selected = listed[index]?.id ?? selected;
+    const { rows, compact, gap, footer } = chooseLayout(width, hints, listed[index]);
     const place = `${Math.min(index + 1, listed.length)} of ${listed.length}`;
     const earlier = tasks.size - inScope("run").length;
     const order = muted(`${place} · Newest first`);
@@ -753,7 +852,7 @@ export function createInspector({
     if (matchesOwn(data, "left")) return switchTask(-1);
     if (matchesOwn(data, "right")) return switchTask(1);
     if (!task) return;
-    if (matchesOwn(data, "p")) {
+    if (task.view.kind !== "shell" && matchesOwn(data, "p")) {
       if (level === "instructions") return leaveLevel(task, level);
       task.showsInstructions = true;
       task.anchors.set("instructions", CALLS_END);
@@ -851,10 +950,28 @@ export function createInspector({
     render(width) {
       lastWidth = width;
       const { rows, footer, header, body } = showsList ? renderList(width) : renderTask(width);
-      const room = Math.max(0, rows - footer.length);
+      const confirmation = confirming
+        ? [
+            theme.fg(
+              "warning",
+              theme.bold(`Cancel #${confirming.id} — ${cutText(confirming.title, width - confirming.id.length - 13)}?`),
+            ),
+            muted(confirming.batch ? "The rest of the batch will keep working." : "Any partial output will be kept."),
+            ...drawHints(
+              [
+                [`Cancel #${confirming.id}`, "y"],
+                ["Keep running", "n", "tui.select.cancel"],
+              ],
+              width,
+              true,
+            ),
+          ]
+        : [];
+      const keys = confirming ? confirmation : footer;
+      const room = Math.max(0, rows - keys.length);
       const padding = Array<string>(Math.max(0, room - header.length - body.length)).fill("");
       // A very short view loses header lines rather than the key hints.
-      const lines = [...[...header, ...body, ...padding].slice(0, room), ...footer].slice(0, rows);
+      const lines = [...[...header, ...body, ...padding].slice(0, room), ...keys].slice(-rows);
       // Other widgets or footer lines can leave fullscreen less room than `rows`. It clips around the cursor
       // marker, so marking the last hint keeps the hints on screen.
       return lines.map((line, index) => {
@@ -864,6 +981,25 @@ export function createInspector({
     },
 
     handleInput(data) {
+      if (confirming) {
+        const { id } = confirming;
+        if (matchesOwn(data, "y")) {
+          confirming = undefined;
+          const task = tasks.get(id);
+          if (task && isLive(task.view)) onCancel?.(id);
+        } else if (matchesOwn(data, "n") || keybindings.matches(data, "tui.select.cancel")) confirming = undefined;
+        return;
+      }
+      if (showsList) layoutList(lastWidth);
+      const view = selected === undefined ? undefined : tasks.get(selected)?.view;
+      if (view && (!showsList || listedTasks().some(({ id }) => id === view.id))) {
+        const { hints, batch } = controls(view);
+        if (matchesOwn(data, "b") && hints.some(([, key]) => key === "b")) return onMove?.(view.id);
+        if (matchesOwn(data, "x") && hints.some(([, key]) => key === "x")) {
+          confirming = { id: view.id, title: printable(view.title || view.agent), batch: batch.length > 1 };
+          return;
+        }
+      }
       if (showsList) handleListInput(data);
       else handleTaskInput(data);
     },

@@ -1,14 +1,16 @@
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
-import { createEventBus } from "@earendil-works/pi-coding-agent";
+import { createEventBus, SessionManager } from "@earendil-works/pi-coding-agent";
 import { expect, onTestFinished, vi } from "vitest";
 import extension from "../../index.js";
 import { DEFAULT_CONFIG } from "../../src/config.js";
+import { createTaskLifecycle } from "../../src/lifecycle.js";
 import { createScheduler } from "../../src/scheduler.js";
 import { runAgent, type RunOptions, type RunResult } from "../../src/runner.js";
-import { createSubagentTool } from "../../src/tool.js";
-import type { SubagentConfig, Usage } from "../../src/types.js";
+import { createSubagentTool, createTaskBoard } from "../../src/tool.js";
+import type { SubagentConfig } from "../../src/types.js";
 import { patient } from "./readiness.js";
+import { cancelled } from "./run-results.js";
 import { makeTempDir, writeFileIn } from "./temp-dir.js";
 
 export interface ToolResult {
@@ -39,6 +41,8 @@ export interface RegisteredTool {
     signal: AbortSignal | undefined,
     onUpdate: ((update: ToolResult) => void) | undefined,
     ctx: ToolContext,
+    isByOtherTool?: boolean,
+    onBackground?: (final: Promise<ToolResult>) => void,
   ): Promise<ToolResult>;
 }
 
@@ -48,11 +52,7 @@ export interface HeldRun {
   finish(result: RunResult): void;
 }
 
-const noUsage: Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 };
-
-export const completed = (output: string): RunResult => ({ status: "completed", output, usage: noUsage });
-export const failed = (error: string): RunResult => ({ status: "failed", error, usage: noUsage });
-const cancelled: RunResult = { status: "cancelled", usage: noUsage };
+export { completed, failed } from "./run-results.js";
 
 /** Test files must mock "../src/runner.js" so that no child process starts. */
 export function answerRuns(answer: (options: RunOptions) => RunResult): void {
@@ -61,7 +61,7 @@ export function answerRuns(answer: (options: RunOptions) => RunResult): void {
     .mockImplementation(async (options) => answer(options));
 }
 
-export function holdRuns(): HeldRun[] {
+export function holdRuns(onAbort: (options: RunOptions) => RunResult = () => cancelled): HeldRun[] {
   const runs: HeldRun[] = [];
   vi.mocked(runAgent)
     .mockReset()
@@ -77,8 +77,8 @@ export function holdRuns(): HeldRun[] {
             },
           };
           runs.push(run);
-          if (options.signal?.aborted) run.finish(cancelled);
-          options.signal?.addEventListener("abort", () => run.finish(cancelled), { once: true });
+          if (options.signal?.aborted) run.finish(onAbort(options));
+          options.signal?.addEventListener("abort", () => run.finish(onAbort(options)), { once: true });
         }),
     );
   return runs;
@@ -142,16 +142,21 @@ export const callTool = (
 
 export const textOf = (result: ToolResult) => result.content.map((block) => block.text).join("");
 
-export function sessionTool({ agentDir }: Home, settings: Partial<SubagentConfig> = {}): RegisteredTool {
+export function sessionTool(
+  { agentDir }: Home,
+  settings: Partial<SubagentConfig> = {},
+  lifecycle?: ReturnType<typeof createTaskLifecycle>,
+): RegisteredTool {
   const config = { ...DEFAULT_CONFIG, ...settings };
   return createSubagentTool({
     agentDir,
     config,
+    ...(lifecycle && { lifecycle }),
     scheduler: createScheduler({ maxConcurrency: config.maxConcurrency }),
   }) as unknown as RegisteredTool;
 }
 
-export async function loadExtension() {
+export async function loadExtension(options?: Parameters<typeof extension>[1]) {
   const handlers = new Map<string, ((event: unknown, ctx: unknown) => unknown)[]>();
   const tools: RegisteredTool[] = [];
   const api: Record<string, unknown> = {
@@ -164,7 +169,7 @@ export async function loadExtension() {
     get: (target, key) =>
       typeof key === "string" && key !== "then" && !(key in target) ? vi.fn() : Reflect.get(target, key),
   });
-  await extension(pi as never);
+  await extension(pi as never, options);
 
   const emit = async (type: string, reason: string, ctx: unknown = {}) => {
     for (const handler of handlers.get(type) ?? []) await handler({ type, reason }, ctx);
@@ -176,8 +181,17 @@ export async function loadExtension() {
       if (!registered) throw new Error("The extension did not register a tool named subagent.");
       return registered;
     },
-    startSession: (ctx?: ToolContext) => emit("session_start", "startup", ctx),
+    startSession: (ctx?: ToolContext) =>
+      emit("session_start", "startup", { sessionManager: SessionManager.inMemory(ctx?.cwd), ...ctx }),
     shutdown: (reason: "quit" | "reload" | "new" | "resume" | "fork", ctx?: ToolContext) =>
       emit("session_shutdown", reason, ctx),
   };
+}
+
+export async function managedCrewSession(home: Home, ctx = toolContext(home.cwd)) {
+  const lifecycle = createTaskLifecycle({ board: createTaskBoard() });
+  const extension = await loadExtension({ lifecycle });
+  onTestFinished(() => extension.shutdown("quit", ctx));
+  await extension.startSession(ctx);
+  return { tool: extension.tool, lifecycle, ctx };
 }

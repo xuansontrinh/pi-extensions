@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { chmod, readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { settingsHome } from "./support/settings.js";
@@ -30,10 +30,17 @@ describe("loadConfig", () => {
         maxBatchSize: 8,
         history: { enabled: false, retentionDays: 14 },
         board: { mode: "compact", maxTasks: "auto", order: "active" },
+        commands: { enabled: false, autoBackgroundSeconds: "off" },
+        backgroundShortcut: "alt+down",
       });
       expect(await readFile(former, "utf8")).toBe(content);
     },
   );
+
+  it("uses explicit enablement and ignores obsolete permission values, even if malformed", async () => {
+    const home = await settingsHome({ commands: { enabled: true, permission: {}, managePiBash: false } });
+    expect((await loadConfig(home)).commands).toEqual({ enabled: true, autoBackgroundSeconds: "off" });
+  });
 
   it("keeps the default for a limit the file leaves out", async () => {
     const onlyConcurrency = await settingsHome({ maxConcurrency: 1 });
@@ -63,6 +70,16 @@ describe("loadConfig", () => {
     expect(error).toBeInstanceOf(Error);
     expect((error as Error).message).toContain(setting);
     expect((error as Error).message).toMatch(SETTINGS_FILE);
+  });
+
+  it.skipIf(process.platform === "win32")("reports unsafe permissions even when parsing fails", async () => {
+    const home = await settingsHome("{");
+    await chmod(home.file, 0o666);
+    const problems: string[] = [];
+    await expect(loadConfig({ ...home, onUntrusted: (problem) => problems.push(problem) })).rejects.toThrow(
+      /not valid JSON/,
+    );
+    expect(problems).toEqual([`other users can change ${home.file}`]);
   });
 
   it("rejects a file that is not valid JSON and names the file", async () => {

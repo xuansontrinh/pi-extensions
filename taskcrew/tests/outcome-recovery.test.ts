@@ -200,7 +200,7 @@ it("a blocked call keeps its text and the next outcome if its error flag cannot 
 
   expect(pi.history()).not.toContain("The value is gone");
   const group = await expectOneGroup(pi, ["Blocked by policy", REPLIES[1]!], [...KNOWN, "Blocked by policy"]);
-  expect(group).toMatch(/^TaskCrew: 1 completed · 1 call without statuses/);
+  expect(group).toMatch(/^TASKCREW  Results · 1 completed · 1 call without statuses/);
   expect(statusIn(rowsOf(tasks[1]!, group, 1))).toBe("completed");
 }, 30_000);
 

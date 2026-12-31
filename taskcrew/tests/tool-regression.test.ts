@@ -15,6 +15,7 @@ import {
   globalAgentsDir,
   holdRuns,
   loadExtension,
+  managedCrewSession,
   saveProjectTrust,
   startedTasks,
   textOf,
@@ -24,6 +25,7 @@ import {
   writeProjectAgent,
 } from "./support/delegation.js";
 import { patient } from "./support/readiness.js";
+import { within } from "./support/task-lifecycle.js";
 import { withPendingWork, writeFileIn } from "./support/temp-dir.js";
 
 vi.mock("../src/runner.js");
@@ -101,6 +103,12 @@ describe("request validation", () => {
     ["a whitespace-only model override for a single task", { agent: "scout", task: "Look", model: " \t " }, /model/],
     ["a batch holding an empty model override", batchWithModel(""), /tasks\[1\].*model/],
     ["a batch holding a whitespace-only model override", batchWithModel("   "), /tasks\[1\].*model/],
+    ["a non-boolean background flag", { agent: "scout", task: "Look", background: "true" }, /background/],
+    [
+      "a background flag on a batch member",
+      { tasks: [{ agent: "scout", task: "Look", background: true }] },
+      /background/,
+    ],
   ])("rejects %s before running anything", async (_case, request, error) => {
     const { call } = await session();
     answerRuns(() => completed("done"));
@@ -435,6 +443,40 @@ describe("a call waiting for project agent approval", () => {
     expect(signals).toHaveLength(0);
   });
 });
+
+it.each(["started", "moved"] as const)(
+  "keeps a %s background batch running when its caller is interrupted",
+  async (departure) => {
+    const home = await delegationHome({ maxConcurrency: 1 });
+    await writeAgent(globalAgentsDir(home), "scout");
+    const { tool, ctx, lifecycle } = await managedCrewSession(home);
+    const caller = new AbortController();
+    const runs = holdRuns();
+    const tasks = ["first", "second"].map((task) => ({ agent: "scout", task }));
+
+    await withPendingWork(async (track) => {
+      const response = track(callTool(tool, { tasks, background: departure === "started" }, ctx, caller.signal), () =>
+        lifecycle.shutdown(),
+      );
+      await waitForStartedTasks(runs, 1);
+      if (departure === "moved") expect(lifecycle.move(1)).toBe(true);
+      expect(JSON.parse(textOf(await within(response, "the background acknowledgement")))).toMatchObject({
+        background: true,
+      });
+
+      caller.abort();
+      expect(runs[0]?.options.signal?.aborted).toBe(false);
+      runs[0]!.finish(completed("first reply"));
+      await waitForStartedTasks(runs, 2);
+      expect(runs[1]?.options.signal?.aborted).toBe(false);
+      runs[1]!.finish(completed("second reply"));
+      await expect(within(lifecycle.wait(2), "the queued member's reply")).resolves.toMatchObject({
+        status: "completed",
+        output: "second reply",
+      });
+    });
+  },
+);
 
 describe("session shutdown", () => {
   it("waits for a run whose cancellation cleanup is still finishing", { timeout: 30_000 }, async () => {

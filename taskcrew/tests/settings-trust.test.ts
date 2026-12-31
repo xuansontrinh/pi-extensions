@@ -4,7 +4,7 @@ import { chmod, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { loadConfig } from "../src/config.js";
+import { DEFAULT_CONFIG, loadConfig } from "../src/config.js";
 import {
   becomeOtherUser,
   closeSettings,
@@ -27,9 +27,8 @@ const run = promisify(execFile);
 const windows = process.platform === "win32";
 const settings = { maxConcurrency: 2, history: { enabled: true, retentionDays: 1 } };
 const settingsWithDefaults = {
+  ...DEFAULT_CONFIG,
   ...settings,
-  maxBatchSize: 8,
-  board: { mode: "compact", maxTasks: "auto", order: "active" },
 };
 
 afterEach(() => vi.restoreAllMocks());
@@ -129,7 +128,16 @@ describe("the history settings", () => {
 
     expect({ text, isError }).toEqual({ text: replyTo("Review auth"), isError: false });
     expect(home.childSessions().map(({ file }) => file)).toEqual([expired]);
-    expect(notices.map(({ notifyType, message }) => [notifyType, message])).toEqual([
+    const refusal = notices.find(({ message }) => /managed commands|taskcrew_command/i.test(message ?? ""));
+    if (spoil === letOthersWrite) {
+      expect(refusal).toMatchObject({
+        notifyType: "warning",
+        message: expect.stringContaining(settingsOf(home.agentDir)),
+      });
+    }
+    expect(
+      notices.filter((notice) => notice !== refusal).map(({ notifyType, message }) => [notifyType, message]),
+    ).toEqual([
       ["warning", expect.stringMatching(/^TaskCrew: could not check for expired history: .*settings\.json/)],
       ["warning", expect.stringMatching(/^TaskCrew: .* without saving their history: .*settings\.json/)],
     ]);

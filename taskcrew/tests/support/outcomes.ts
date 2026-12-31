@@ -19,7 +19,7 @@ export const noticesIn = (group: string) => group.match(UNAVAILABLE) ?? [];
 
 /** The rows of a group whose only call has unverified outcomes. */
 export const groupWithoutStatuses = (text: string, ...replies: string[]) => [
-  "TaskCrew: 1 call without statuses",
+  "TASKCREW  Results · 1 call without statuses",
   "",
   "Result of the call (individual task statuses are unavailable)",
   text,

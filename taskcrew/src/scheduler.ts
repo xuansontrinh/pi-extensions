@@ -30,10 +30,7 @@ export function createScheduler({ maxConcurrency }: { maxConcurrency: number }):
 
     schedule<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
       return new Promise<T>((resolve, reject) => {
-        if (signal?.aborted) {
-          reject(new Error("Cancelled before it started."));
-          return;
-        }
+        signal?.throwIfAborted();
         const waiting: Waiting = {
           start() {
             signal?.removeEventListener("abort", waiting.cancel);
@@ -44,7 +41,7 @@ export function createScheduler({ maxConcurrency }: { maxConcurrency: number }):
           },
           cancel() {
             queue.splice(queue.indexOf(waiting), 1);
-            reject(new Error("Cancelled before it started."));
+            reject(signal?.reason);
           },
         };
         signal?.addEventListener("abort", waiting.cancel, { once: true });

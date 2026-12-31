@@ -371,6 +371,15 @@ describe("Windows process ownership", () => {
 describe("Windows launch", () => {
   const launched = (command: string, args: string[]) => ownedLaunch(command, args, marker);
 
+  it("reserves launcher stderr and acknowledges managed commands only after a successful resume", () => {
+    const script = decoded(ownedLaunch("bash", [], marker, "", true).args);
+    expect(script).toContain('startup.error = ready == "" ? GetStdHandle(-12) : startup.output;');
+    expect(script).toMatch(
+      /Check\(ResumeThread\(started.thread\) == 1, "ResumeThread"\);\s+Console.Error.WriteLine\(ready\);/,
+    );
+    expect(script).toContain("TerminateProcess(started.process, 1)");
+  });
+
   it("joins the job before it starts the command, so no descendant can start outside it", () => {
     const script = decoded(launched("pi", []).args);
 

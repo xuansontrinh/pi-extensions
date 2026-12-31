@@ -34,7 +34,7 @@ import {
 } from "../src/transcript.js";
 import type { ThinkingLevel } from "../src/types.js";
 import { verifyCall } from "../src/verification.js";
-import { inspectFirstTask } from "./support/activity.js";
+import { dispatchRuns, inspectFirstTask } from "./support/activity.js";
 import { completed, failed, waitForStartedTasks } from "./support/delegation.js";
 import {
   answerTo,
@@ -218,11 +218,10 @@ describe("the live area", { timeout: 20_000 }, () => {
     const tools = ["read_file", "search_everything", "bash"].map((name) => ({ name, state: "running" as const }));
     const long = taskView({ agent: "authorization-reviewer", title: "Invoices in every currency we bill", tools });
 
-    const shown = board([long], { rows: 2, width: 40 }).join("\n");
+    const shown = board([long], { rows: 3, width: 40 });
 
-    expect(shown).toMatch(SHOWN_AS.running);
-    expect(shown).toContain("▶ read_");
-    expect(shown).toContain("Invoic");
+    expect(shown[1]).toMatch(/▶ Running +Crew authoriz… — I…/);
+    expect(shown[2]).toContain("▶ read_file");
   });
 
   const similarTasks = ["auth", "billing", "cache", "docs"].map((part) => `Review changes in ${part}`);
@@ -236,10 +235,10 @@ describe("the live area", { timeout: 20_000 }, () => {
     const finished = { status: "completed" as const };
     return views.map((current) => {
       const turn = views.map((task) => ({ ...task, ...(task === current ? { tools } : finished) }));
-      const shown = board(turn, { rows: 2, width }).join("\n");
-      const label = /^▶(?: Running)? +(\S.*?) +▶ p/m;
-      expect(shown).toMatch(label);
-      return label.exec(shown)![1]!;
+      const [, row] = board(turn, { rows: 2, width });
+      expect(row).toMatch(/^#\d+ ▶(?: Running)? +Crew /);
+      if (width === 100) expect(row).toContain("▶ powershell");
+      return row!.split("▶ powershell")[0]!.trimEnd();
     });
   };
 
@@ -267,16 +266,18 @@ describe("the live area", { timeout: 20_000 }, () => {
 
   it("names the running one of four similar tasks on a small screen as each of them finishes", async () => {
     const pi = await openPiRunning([{ tasks: similarTasks.map(scout) }], { size: SMALL, started: 4 });
+    dispatchRuns(pi);
     for (const task of similarTasks) await pi.report(task, "grep");
 
     for (const [index, task] of [...similarTasks.entries()].toReversed()) {
-      expect(rowsOf(task, (await pi.panes()).live, index + 1)).toMatch(/(running|▶)[^]*grep/);
+      expect(rowsOf(task, (await pi.panes()).live, index + 1)).toMatch(/▶ Running +Crew scout/);
       await pi.finish(task);
     }
   });
 
   it("lists a failed task until the conversation shows its result", async () => {
     const pi = await openPiRunning(overlappingCalls);
+    dispatchRuns(pi);
 
     await pi.finish("Review cache", failed("Model overloaded"));
     expect(statusesIn((await pi.panes()).live)).toEqual(["running", "running", "failed"]);
@@ -287,6 +288,7 @@ describe("the live area", { timeout: 20_000 }, () => {
 
   it("makes room for a prompt of several lines, so that progress and results keep the scrollback", async () => {
     const pi = await openPiRunning(overlappingCalls, { size: SMALL });
+    dispatchRuns(pi);
     await pi.note(...Array.from({ length: 20 }, (_, index) => `Earlier line ${index}`));
     expect(pi.screen()).toMatch(SHOWN_AS.running);
 
@@ -302,6 +304,7 @@ describe("the live area", { timeout: 20_000 }, () => {
   it("returns without clearing the scrollback once a popup that covered a small screen gets shorter", async () => {
     const pi = await openPiRunning(overlappingCalls, { size: SMALL });
     pi.hideSpinner();
+    dispatchRuns(pi);
     await pi.note(...Array.from({ length: 20 }, (_, index) => `Earlier line ${index}`));
     pi.press("/");
     await pi.settle();
@@ -313,7 +316,7 @@ describe("the live area", { timeout: 20_000 }, () => {
     }
     await pi.report("Review cache", "grep");
 
-    expect(rowsOf("Review cache", pi.screen())).toMatch(/▶[^]*grep/);
+    expect(rowsOf("Review cache", pi.screen())).toMatch(/▶ Running +Crew scout +\d+s/);
     expect(pi.screen()).toContain("→ taskcrew");
     expect(pi.scrollbackClears()).toBe(0);
   });
@@ -380,7 +383,7 @@ describe("the results of a saved session", { timeout: 20_000 }, () => {
 
     const resumed = await resume();
 
-    const parts = ["Added while running", "TaskCrew: 1 completed · 2 cancelled", answerTo("Review cache")];
+    const parts = ["Added while running", "TASKCREW Results · 1 completed · 2 cancelled", answerTo("Review cache")];
     expect(sequence(resumed.history(), parts)).toEqual(parts);
   });
 
@@ -455,7 +458,7 @@ describe("a result that another extension", { timeout: 20_000 }, () => {
     });
 
   function expectOutcomes(group: string) {
-    expect(group).toMatch(/^TaskCrew: 2 completed · 1 failed/);
+    expect(group).toMatch(/^TASKCREW  Results · 2 completed · 1 failed/);
     expectRows(group, [SHOWN_AS.completed, SHOWN_AS.failed, SHOWN_AS.completed]);
   }
 
@@ -491,7 +494,7 @@ describe("a result that another extension", { timeout: 20_000 }, () => {
     await pi.finish("Review billing");
     await pi.parentReplied();
 
-    expect(await expectOneGroup(pi, ["Two findings"])).toMatch(/^TaskCrew: 1 completed · 1 failed/);
+    expect(await expectOneGroup(pi, ["Two findings"])).toMatch(/^TASKCREW  Results · 1 completed · 1 failed/);
   });
 
   const interruptions: [string, (session: Session) => Promise<Pi>][] = [
@@ -514,7 +517,7 @@ describe("a result that another extension", { timeout: 20_000 }, () => {
     await pi.replaceRows();
 
     const group = await expectOneGroup(pi, ["Two findings"]);
-    expect(group).toMatch(/^TaskCrew: 1 completed · 1 failed/);
+    expect(group).toMatch(/^TASKCREW  Results · 1 completed · 1 failed/);
     expectRows(group, [SHOWN_AS.completed, SHOWN_AS.failed]);
   });
 
@@ -526,7 +529,7 @@ describe("a result that another extension", { timeout: 20_000 }, () => {
 
     for (const open of [async () => pi, resume]) {
       const [, blocked = ""] = await shownGroups(await open());
-      expect(blocked).toMatch(/^TaskCrew: 1 failed/);
+      expect(blocked).toMatch(/^TASKCREW  Results · 1 failed/);
       expect(blocked).toContain("Blocked by policy");
       expect(blocked).not.toContain("Review auth");
     }
@@ -580,7 +583,7 @@ describe("a result that another extension", { timeout: 20_000 }, () => {
       await resumed.toggleExpansion();
 
       const group = await expectOneGroup(resumed, replies);
-      expect(group).toMatch(/^TaskCrew: 1 call without statuses/);
+      expect(group).toMatch(/^TASKCREW  Results · 1 call without statuses/);
       expect(group).toContain("individual task statuses are unavailable");
       expect(group).not.toMatch(/^[✓✗] scout/m);
     },
@@ -668,7 +671,7 @@ describe("a result that another extension", { timeout: 20_000 }, () => {
 
     for (const open of [async () => pi, resume]) {
       const shown = await open();
-      expect(await expectOneGroup(shown, preview, whole)).toMatch(/^TaskCrew: 1 call without statuses/);
+      expect(await expectOneGroup(shown, preview, whole)).toMatch(/^TASKCREW  Results · 1 call without statuses/);
       await shown.toggleExpansion();
       await expectOneGroup(shown, whole);
       await shown.replaceRows();
@@ -823,7 +826,7 @@ describe("the saved outcomes of a call", () => {
     turn.saveRecord(0, mode, outcomes, resultOf("same-id", text));
     turn.saveResult(text);
 
-    expect(turn.group()[0]).toBe("TaskCrew: 1 call without statuses");
+    expect(turn.group()[0]).toBe("TASKCREW  Results · 1 call without statuses");
   });
 
   it.each([
@@ -846,7 +849,7 @@ describe("the saved outcomes of a call", () => {
     turn.saveRecord(0, mode, outcomes, resultOf("same-id", "Done"));
     turn.saveResult("Done", describeCall("single", [ended(auth)], resultOf("same-id", "Done")));
 
-    expect(turn.group()[0]).toBe("TaskCrew: 1 call without statuses");
+    expect(turn.group()[0]).toBe("TASKCREW  Results · 1 call without statuses");
   });
 
   it("are not used when an intact record says completed of a task whose error the result holds", () => {
@@ -878,7 +881,7 @@ describe("the saved outcomes of a call", () => {
     }
 
     const [heading, ...rows] = turn.group();
-    expect(heading).toBe("TaskCrew: 2 calls without statuses");
+    expect(heading).toBe("TASKCREW  Results · 2 calls without statuses");
     expect(rows.filter((row) => row === "Done")).toHaveLength(2);
     expect(rows.join("\n")).not.toContain("$");
   });
@@ -896,7 +899,7 @@ describe("the saved outcomes of a call", () => {
       turn.saveResult();
     }
 
-    expect(turn.group()[0]).toBe("TaskCrew: 2 calls without statuses");
+    expect(turn.group()[0]).toBe("TASKCREW  Results · 2 calls without statuses");
   });
 
   it.each([
@@ -907,7 +910,7 @@ describe("the saved outcomes of a call", () => {
     turn.saveRecord(0, "parallel", ran, resultOf("same-id", REPLIES));
     turn.saveResult(REPLIES, describeCall("parallel", ran, resultOf("same-id", REPLIES)));
 
-    expect(turn.group()[0]).toBe("TaskCrew: 2 completed");
+    expect(turn.group()[0]).toBe("TASKCREW  Results · 2 completed");
   });
 
   it.each<[string, unknown]>([
@@ -923,7 +926,7 @@ describe("the saved outcomes of a call", () => {
     turn.saveResult();
 
     const [heading, ...rows] = turn.group();
-    expect(heading).toBe("TaskCrew: 1 completed · 1 call without statuses");
+    expect(heading).toBe("TASKCREW  Results · 1 completed · 1 call without statuses");
     expect(rows.filter((row) => row === "Done")).toHaveLength(2);
   });
 
@@ -1015,7 +1018,7 @@ describe("the saved outcomes of a call", () => {
       turn.saveResult();
 
       const group = turn.group();
-      expect(group[0]).toBe("TaskCrew: 1 completed");
+      expect(group[0]).toBe("TASKCREW  Results · 1 completed");
       expect(group.join("\n")).toContain("$123.0000");
     },
   );
@@ -1052,7 +1055,7 @@ describe("the saved outcomes of a call", () => {
     turn.saveResult("Done", describeCall("single", [costly], done), false, change);
 
     const group = turn.group();
-    expect(group[0]).toBe("TaskCrew: 1 completed");
+    expect(group[0]).toBe("TASKCREW  Results · 1 completed");
     expect(group.join("\n")).toContain("$123.0000");
     expect(group.join("\n")).not.toContain("Stale");
   });
@@ -1066,7 +1069,7 @@ describe("the saved outcomes of a call", () => {
         renderGroup([verifyCall(changed, { records: [details], hasOwnDetails: true, request })], { expanded: true });
 
       const [heading, ...rows] = groupOf(auth);
-      expect(heading).toBe("TaskCrew: 1 completed");
+      expect(heading).toBe("TASKCREW  Results · 1 completed");
       expect(rows.join("\n")).toContain("$123.0000");
       expect(rows.filter((row) => row === "Done")).toHaveLength(1);
       expect(groupOf(billing)).toEqual(groupWithoutStatuses("Done"));
@@ -1111,7 +1114,7 @@ describe("the saved outcomes of a call", () => {
 
           expect(groupOf()).toEqual(groupWithoutStatuses(text));
           const [heading, ...rows] = groupOf(describeCall(mode, tasks, result));
-          expect(heading).toBe(`TaskCrew: ${tasks.length} completed`);
+          expect(heading).toBe(`TASKCREW  Results · ${tasks.length} completed`);
           expect(rows.join("\n")).toContain("$123.0000");
         },
       );
@@ -1145,7 +1148,7 @@ describe("the saved outcomes of a call", () => {
       ["an error", error, ["single", [failure], failedResult], "1 failed"],
     ])("are shown as with a readable flag if only %s fits their record", (_which, text, record, count) => {
       const readable = groupOf(text, [record], auth, record[2].isError);
-      expect(readable[0]).toBe(`TaskCrew: ${count}`);
+      expect(readable[0]).toBe(`TASKCREW  Results · ${count}`);
       expect(readable.join("\n")).toContain("$123.0000");
 
       expect(groupOf(text, [record])).toEqual(readable);
@@ -1258,7 +1261,7 @@ describe("the saved outcomes of a call", () => {
     it.each(unreadablePaths)("are shown if the record and the request agree, without %s", (path) => {
       const group = groupWithout(path);
 
-      expect(group[0]).toBe("TaskCrew: 2 completed");
+      expect(group[0]).toBe("TASKCREW  Results · 2 completed");
       expect(group).toEqual(groupWithout());
     });
 
@@ -1346,7 +1349,7 @@ describe("the saved outcomes of a call", () => {
     }
 
     const [heading, ...rows] = turn.group();
-    expect(heading).toBe("TaskCrew: 1 completed · 1 call without statuses");
+    expect(heading).toBe("TASKCREW  Results · 1 completed · 1 call without statuses");
     expect(rows.slice(0, 3)).toEqual(groupWithoutStatuses("Auth is fine").slice(1));
     expect(rows.filter((row) => texts.includes(row))).toEqual(texts);
   });
@@ -1357,7 +1360,7 @@ describe("the saved outcomes of a call", () => {
     turn.saveResult("Done", { tasks: Array(20_000).fill(null) });
 
     const start = performance.now();
-    expect(turn.group()[0]).toBe("TaskCrew: 1 completed");
+    expect(turn.group()[0]).toBe("TASKCREW  Results · 1 completed");
     expect(performance.now() - start).toBeLessThan(1000);
   });
 
@@ -1407,7 +1410,7 @@ describe("the saved outcomes of a call", () => {
     turn.saveResult(text, reply(output), isError, change);
 
     const [heading, ...rows] = turn.group();
-    expect(heading).toBe(`TaskCrew: ${count}`);
+    expect(heading).toBe(`TASKCREW  Results · ${count}`);
     expect(rows.filter((row) => /^Auth is|Stale/.test(row))).toEqual(shown);
   });
 
@@ -1437,7 +1440,7 @@ describe("the saved outcomes of a call", () => {
 
     it("are confirmed by these although the call asked for another task", () => {
       expect(groupOf({ tasks: [auth, scout("Review docs")] }, ran)).toEqual({
-        heading: "TaskCrew: 2 completed",
+        heading: "TASKCREW  Results · 2 completed",
         shown: ["$1", "acme/slow", "Auth is fine", "$2", "acme/quick", "Billing is fine"],
       });
     });
@@ -1446,7 +1449,7 @@ describe("the saved outcomes of a call", () => {
       const contradicting = [withChoice(ran[0]!, "acme/quick", 99), withChoice(ran[1]!, "acme/slow", 99)];
 
       expect(groupOf(batch, contradicting)).toEqual({
-        heading: "TaskCrew: 1 call without statuses",
+        heading: "TASKCREW  Results · 1 call without statuses",
         shown: ["Auth is fine", "Billing is fine"],
       });
     });
@@ -1538,7 +1541,7 @@ describe("the saved outcomes of a call", () => {
       ];
       const rows = groupAfter(["", { tasks: [auth, billing, auth, billing] }, "parallel", tasks, tooLong, []]);
 
-      expect(rows[0]).toBe("TaskCrew: 1 completed · 2 failed · 1 cancelled");
+      expect(rows[0]).toBe("TASKCREW  Results · 1 completed · 2 failed · 1 cancelled");
       const labeled = ["Partial reply of a task", partial.output];
       expectOnceInOrder(rows, ["END REPORT", "Error: Overloaded", ...labeled, ...labeled, "Error: Overloaded"]);
     });
@@ -1606,7 +1609,7 @@ describe("the saved outcomes of a call", () => {
     ])("of %s, without an error that was saved for a completed task", (...testCase) => {
       const [heading, ...rows] = groupAfter(testCase);
 
-      expect(heading).toBe(`TaskCrew: ${testCase[5].length} completed`);
+      expect(heading).toBe(`TASKCREW  Results · ${testCase[5].length} completed`);
       expectOnceInOrder(rows, testCase[5]);
       expect(rows.join("\n")).not.toContain("Stale");
       expect(groupAfter(testCase, { request: otherRequest }).join("\n")).not.toContain("Stale");
@@ -1631,7 +1634,7 @@ describe("the saved outcomes of a call", () => {
       (...testCase) => {
         const [heading, ...rows] = groupAfter(testCase, { request: otherRequest });
 
-        expect(heading).toBe("TaskCrew: 1 call without statuses");
+        expect(heading).toBe("TASKCREW  Results · 1 call without statuses");
         expect(rows.join("\n")).toContain("individual task statuses are unavailable");
         expectOnceInOrder(rows, testCase[5]);
         expect(rows.join("\n")).not.toMatch(/\$|scout|completed|failed/);
@@ -1748,7 +1751,7 @@ describe("the saved outcomes of a call", () => {
         Object.assign((turn.session.getLeafEntry() as { message: object }).message, { content });
 
         const [heading, _separator, _status, ...shown] = turn.group();
-        expect(heading).toBe("TaskCrew: 1 failed");
+        expect(heading).toBe("TASKCREW  Results · 1 failed");
         expect(shown).toEqual(texts.flatMap((text) => text.split("\n")));
       }
     });
@@ -1790,7 +1793,7 @@ describe("the saved outcomes of a call", () => {
     for (let call = 0; call < 3; call++) turn.saveResult();
 
     const [heading, ...rows] = turn.group();
-    expect(heading).toBe("TaskCrew: 1 completed · 2 calls without statuses");
+    expect(heading).toBe("TASKCREW  Results · 1 completed · 2 calls without statuses");
     expect(rows.filter((row) => row.includes("individual task statuses are unavailable"))).toHaveLength(2);
   });
 });

@@ -80,7 +80,7 @@ describe("a subagent call and a call of another tool that share an ID in one tur
 
     const { extensions } = pi.runtime.services.resourceLoader.getExtensions();
     const { tools, toolRenderers = [] } = extensions.find((extension) => extension.tools.has("subagent"))!;
-    expect([...tools.keys()]).toEqual(["subagent"]);
+    expect(tools.has("read")).toBe(false);
     const native = {};
     for (const resolve of toolRenderers) expect(resolve("read", () => native)).toBe(native);
   });

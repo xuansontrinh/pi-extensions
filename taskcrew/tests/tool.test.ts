@@ -43,12 +43,12 @@ async function startedExtension(home: Home, ctx: ToolContext = toolContext(home.
 const resolvedSettings = () => vi.mocked(runAgent).mock.calls.map(([options]) => options.resolved);
 
 describe("subagent tool registration", () => {
-  it("registers one native tool named subagent", async () => {
+  it("registers the TaskCrew tools without overriding native tools", async () => {
     await homeWithAgents([]);
 
     const { tools } = await loadExtension();
 
-    expect(tools.map((tool) => tool.name)).toEqual(["subagent"]);
+    expect(tools.map((tool) => tool.name).sort()).toEqual(["subagent", "taskcrew_command", "taskcrew_output"]);
   });
 
   it("offers model and thinkingLevel on a single task and on each parallel task, without a thinking alias", async () => {

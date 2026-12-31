@@ -2,7 +2,7 @@ import { expect, it } from "vitest";
 import { createInspector } from "../src/inspector.js";
 import { ENTER, inspectTasks, openTaskList, progressOf, toolEnd, toolStart } from "./support/activity.js";
 import { KEYS, NOW, plain, taskView } from "./support/inspection.js";
-import { styleOf } from "./support/layout.js";
+import { namingTheme, styleOf, terminalLayouts } from "./support/layout.js";
 
 const TAB = "\t";
 const numbersIn = (screen: string) => screen.match(/#\d+/g) ?? [];
@@ -12,8 +12,52 @@ it("starts with the newest task of the current run", () => {
   const list = openTaskList(["2", "3"]).press();
 
   expect(numbersIn(list)).toEqual(["#3", "#2"]);
-  expect(selectedIn(list)).toMatch(/^› #3 +▶ Running +Stale entries\b/);
+  expect(selectedIn(list)).toMatch(/^› #3 +▶ Running +Crew scout — Stale entries\b/);
 });
+
+it.each(terminalLayouts)(
+  "shows the active batch in the list and inspector at $width columns in $palette",
+  ({ width, theme }) => {
+    let active = [1, 2];
+    let moved = false;
+    const inspector = createInspector({
+      now: () => NOW,
+      height: 24,
+      theme,
+      onClose: () => {},
+      moveTargets: () => (moved ? [] : active),
+      activeBatch: () => active,
+      onMove: () => (moved = true),
+      onCancel: () => {},
+      onSettings: () => {},
+    });
+    inspector.update(taskView({ id: "1" }));
+    inspector.update(taskView({ id: "2", status: "queued" }));
+    inspector.openList();
+    const screen = () => plain(inspector.render(width));
+    for (const [key, selected] of [
+      ["", 2],
+      [KEYS.down, 1],
+      [ENTER, 1],
+    ] as const) {
+      if (key) inspector.handleInput(key);
+      const rows = inspector.render(width);
+      const shown = plain(rows);
+      expect(shown).toMatch(/^Batch #1, #2\nB Background batch \(2\)/m);
+      expect(shown).toContain(`X Cancel #${selected}`);
+      expect(shown.includes("S Settings")).toBe(key !== ENTER);
+      if (theme === namingTheme) expect(styleOf("Batch #1, #2", rows.join("\n"))?.color).toBe("muted");
+    }
+    inspector.handleInput("b");
+    expect(screen()).toContain("Batch #1, #2");
+    expect(screen()).not.toContain("B Background");
+    active = [1];
+    inspector.update(taskView({ id: "2", status: "completed" }));
+    expect(screen()).not.toContain("Batch #");
+    inspector.handleInput("x");
+    expect(screen()).toContain("Any partial output will be kept.");
+  },
+);
 
 it("starts with the whole session if the current run is not known", () => {
   expect(numbersIn(openTaskList([]).press())).toEqual(["#3", "#2", "#1"]);
@@ -60,7 +104,8 @@ it("puts its name and the titles in bold", () => {
 
   expect(styleOf("TASKCREW", list)).toMatchObject({ bold: true, color: "accent" });
   for (const title of ["Stale entries", "Token expiry"]) expect(styleOf(title, list)?.bold).toBe(true);
-  expect(styleOf("scout", list)?.bold).toBe(false);
+  expect(styleOf("Crew ", list)).toMatchObject({ bold: false, color: "muted" });
+  expect(styleOf("scout", list)).toMatchObject({ bold: true, color: "accent" });
 });
 
 it("opens the inspector on the selected task, where the right arrow leads to older ones", () => {

@@ -241,8 +241,8 @@ describe("the task list of a resumed session", slow, () => {
 
     async function expectOutcomes(shown: Pi) {
       const rows = (await openList(shown)).split("\n");
-      expect(rows.find((row) => row.includes("#1"))).toMatch(/✓ Completed +Token expiry\b/);
-      expect(rows.find((row) => row.includes("#2"))).toMatch(/✗ Failed +scout\b/);
+      expect(rows.find((row) => row.includes("#1"))).toMatch(/✓ Completed +Crew scout — Token expiry\b/);
+      expect(rows.find((row) => row.includes("#2"))).toMatch(/✗ Failed +Crew scout\b/);
       await closeView(shown);
     }
     await expectOutcomes(pi);

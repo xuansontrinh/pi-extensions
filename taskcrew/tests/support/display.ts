@@ -2,11 +2,8 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type Message } from "@earendil-works/pi-ai";
 import {
-  createAgentSessionFromServices,
   createAgentSessionRuntime,
-  createAgentSessionServices,
   InteractiveMode,
-  ModelRuntime,
   SessionManager,
   SettingsManager,
   type ExtensionAPI,
@@ -20,9 +17,10 @@ import taskcrew from "../../index.js";
 import type { RunResult } from "../../src/runner.js";
 import { completed, holdRuns, waitForStartedTasks, type Home } from "./delegation.js";
 import { KEYS, scoutHome } from "./inspection.js";
+import { createOfflineSession, LARGE, terminalDefaults } from "./offline-pi.js";
 import { patient } from "./readiness.js";
 
-export const LARGE = { columns: 100, rows: 30 };
+export { createOfflineSession, LARGE };
 /** Can cut previews short, so results are read there while expanded. */
 export const SMALL = { columns: 40, rows: 10 };
 export const EXPAND = "\x0f";
@@ -34,7 +32,7 @@ type Call = Parameters<typeof fauxToolCall>[1] & { id?: string };
 
 const TOKEN = /\x1b\[([0-9;?]*)[ -/]*([@-~])|\x1b[\]_P^][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[^[]|[\r\n]|[^\x1b\r\n]+/g;
 
-function memoryTerminal(initial: Size) {
+export function memoryTerminal(initial: Size) {
   const size = { ...initial };
   const blank = (count: number) => Array<string>(count).fill("");
   let rows = blank(size.rows);
@@ -76,6 +74,7 @@ function memoryTerminal(initial: Size) {
   }
 
   const terminal: Terminal = {
+    ...terminalDefaults,
     start(input, resized) {
       onInput = input;
       onResize = resized;
@@ -97,18 +96,6 @@ function memoryTerminal(initial: Size) {
     get rows() {
       return size.rows;
     },
-    kittyProtocolActive: false,
-    stop() {},
-    async drainInput() {},
-    moveBy() {},
-    hideCursor() {},
-    showCursor() {},
-    clearLine() {},
-    clearFromCursor() {},
-    clearScreen() {},
-    setTitle() {},
-    setProgress() {},
-    setProgramStatus() {},
   };
 
   return {
@@ -133,31 +120,6 @@ interface PiOptions {
   tuiMode?: TuiMode;
   sessionManager?: SessionManager;
   extensions?: ExtensionFactory[];
-}
-
-interface OfflineOptions {
-  cwd: string;
-  agentDir: string;
-  sessionManager: SessionManager;
-  /** Pi loads no others. */
-  extensions: ExtensionFactory[];
-  settingsManager?: SettingsManager;
-}
-
-/** Creates a session of Pi whose only model is the scripted one, so that it needs no network. */
-export async function createOfflineSession(
-  { provider, getModel }: Pick<ReturnType<typeof fauxProvider>, "provider" | "getModel">,
-  { extensions, ...options }: OfflineOptions,
-) {
-  const modelRuntime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
-  modelRuntime.registerNativeProvider(provider);
-  const services = await createAgentSessionServices({
-    ...options,
-    modelRuntime,
-    resourceLoaderOptions: { noExtensions: true, extensionFactories: extensions },
-  });
-  const created = await createAgentSessionFromServices({ ...options, services, model: getModel() });
-  return { ...created, services, diagnostics: services.diagnostics };
 }
 
 /** Counts across openings because a resumed session still shows the marks saved before. */
@@ -299,27 +261,6 @@ export async function openPi(
 }
 
 export type Pi = Awaited<ReturnType<typeof openPi>>;
-
-/** The marker of the selected setting, its label and its value. */
-export const SETTINGS_ROW =
-  /^([❯ ]) +(Board mode|Visible tasks|Show first|Max \w+(?: size)?|Save child sessions|Retention \(days\)) +(\S.*)$/;
-
-export const rowsIn = (pi: Pick<Pi, "screen">) =>
-  pi
-    .screen()
-    .split("\n")
-    .flatMap((line) => {
-      const [, marker, label, value] = SETTINGS_ROW.exec(line) ?? [];
-      if (!label || !value) return [];
-      const columns = [line.indexOf(label), line.length - value.length];
-      return [{ label, value, columns, isSelected: marker === "❯" }];
-    });
-
-export const selectedIn = (pi: Pick<Pi, "screen">) =>
-  rowsIn(pi).flatMap(({ label, isSelected }) => (isSelected ? [label] : []));
-
-export const waitForSettingsSelection = (pi: Pick<Pi, "screen">) =>
-  vi.waitFor(() => expect(selectedIn(pi), "the selected setting").toHaveLength(1), patient);
 
 export const waitForSettingsFeedback = (
   pi: Pick<Pi, "screen">,

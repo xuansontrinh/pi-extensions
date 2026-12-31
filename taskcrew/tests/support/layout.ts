@@ -1,7 +1,7 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import { renderLive, type TaskView } from "../../src/renderer.js";
-import { NOW, plain } from "./inspection.js";
+import { NOW, plain, plainTheme } from "./inspection.js";
 
 interface Style {
   bold: boolean;
@@ -21,6 +21,11 @@ export const namingTheme = {
   bg: (color: string, text: string) => `\x1b[48;5;${codeOf(color)}m${text}\x1b[49m`,
   bold: (text: string) => `\x1b[1m${text}\x1b[22m`,
 } as unknown as Theme;
+
+export const terminalLayouts = [60, 110].flatMap((width) => [
+  { width, palette: "color", theme: namingTheme },
+  { width, palette: "monochrome", theme: plainTheme },
+]);
 
 const nameOf = (codes: string) => names[Number(codes.match(/^[34]8;5;(\d+)$/)?.[1])] ?? codes;
 
@@ -64,17 +69,15 @@ export function boardRows(views: readonly TaskView[], options: BoardOptions = {}
 
 export const headerOf = (rows: string[]) => rows.find((row) => !isRule(row)) ?? "";
 
-const TASK_ROW = /^(?:[› ] #\S+ +)?[▶✗○✓⊘] /;
-/** The second row of a task can start with the symbol of a tool, but never names a status. */
-const ACTIVITY_ROW = /^[▶✗✓] (?!(?:Running|Failed|Completed)\b).* \d+ calls?$/;
-const AFTER_TASKS = /^(?:─+|\s*\+?\d+ (?:more|of)\b.*|.*\bEsc Back\b.*|)$/;
+const TASK_ROW = /^(?:[› ] )?#\S+ +[▶✗○✓⊘?] /;
+const AFTER_TASKS = /^(?:─+|\s*\+?\d+ (?:more|of)\b.*|.*\bEsc Back\b.*|.*\/taskcrew Tasks|)$/;
 
 /** The one or two rows of each task on the board or in the list. */
 export function taskBlocks(rows: string[]) {
   const blocks: string[][] = [];
   let isOpen = false;
   for (const row of rows) {
-    if (TASK_ROW.test(row) && !ACTIVITY_ROW.test(row)) {
+    if (TASK_ROW.test(row)) {
       blocks.push([row]);
       isOpen = true;
     } else {

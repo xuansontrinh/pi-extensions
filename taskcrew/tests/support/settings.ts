@@ -1,6 +1,7 @@
 import { chmod, realpath, rename, symlink } from "node:fs/promises";
 import { join } from "node:path";
-import { onTestFinished } from "vitest";
+import { expect, onTestFinished, vi } from "vitest";
+import { patient } from "./readiness.js";
 import { makeTempDir, writeFileIn } from "./temp-dir.js";
 
 /** Text is written as it is, because it need not be valid JSON. */
@@ -12,6 +13,26 @@ export async function settingsHome(settings: object | string) {
   const agentDir = await makeTempDir();
   return { agentDir, file: await writeSettings(agentDir, settings) };
 }
+
+export const SETTINGS_ROW =
+  /^([❯ ]) +(Board mode|Visible tasks|Show first|Max concurrent crew members|Max batch size|Managed commands|Auto-background commands|Background shortcut|Save child sessions|Retention \(days\)) +(\S.*)$/;
+
+export const rowsIn = (pi: { screen(): string }) =>
+  pi
+    .screen()
+    .split("\n")
+    .flatMap((line) => {
+      const [, marker, label, value] = SETTINGS_ROW.exec(line) ?? [];
+      if (!label || !value) return [];
+      return [{ label, value, columns: [line.indexOf(label), line.length - value.length], isSelected: marker === "❯" }];
+    });
+
+export const selectedIn = (pi: { screen(): string }) =>
+  rowsIn(pi)
+    .filter(({ isSelected }) => isSelected)
+    .map(({ label }) => label);
+export const waitForSettingsSelection = (pi: { screen(): string }) =>
+  vi.waitFor(() => expect(selectedIn(pi), "the selected setting").toHaveLength(1), patient);
 
 export const settingsLockPath = async (file: string): Promise<string> => `${await realpath(file)}.lock`;
 

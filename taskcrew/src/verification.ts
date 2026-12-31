@@ -32,6 +32,14 @@ type Returned = Pick<CallResult, "content" | "isError">;
 type Outcomes = Pick<CallDetails, "mode" | "tasks">;
 
 export const FINAL_STATUSES: TaskStatus[] = ["completed", "failed", "cancelled"];
+export const REPLY_WITHHELD = "The conversation does not tell reliably what this task replied.";
+
+/** A calling tool can change the reply without saving the original in Pi's transcript. */
+export const withholdReply = ({ error: _error, ...task }: TaskView): TaskView => ({
+  ...task,
+  output: task.status === "cancelled" ? "" : REPLY_WITHHELD,
+});
+
 const USAGE_FIELDS: (keyof Usage)[] = ["input", "output", "cacheRead", "cacheWrite", "cost", "turns"];
 
 /** How the content of a call starts if its only task did not complete. */
@@ -111,6 +119,72 @@ const isDigest = (value: unknown): value is string => typeof value === "string" 
 const isOptionalLevel = (level: any) => [undefined, ...THINKING_LEVELS].includes(level);
 
 export const isTaskNumber = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) > 0;
+
+export interface Dispatch {
+  numbers: number[];
+  background?: boolean;
+  command?: string;
+}
+
+export function commandHeading(text: string) {
+  const match = /^Command #(\d+) (completed|failed|cancelled)(?: \(([^()\n]*)\))?\.(?=\n|$)/.exec(text);
+  if (!match) return;
+  const [, number, status, meta = ""] = match;
+  const code = meta.match(/\bexit code (\d+)$/)?.[1];
+  return { number: Number(number), status, meta, exitCode: code === undefined ? undefined : Number(code) };
+}
+
+export function commandResultOf(
+  { content, details }: Pick<CallResult, "content"> & { details: unknown },
+  dispatch: Dispatch | undefined,
+) {
+  if (dispatch?.numbers.length !== 1) return;
+  const number = valueIn(details, "task");
+  const status = valueIn(details, "status") as TaskStatus;
+  if (!isTaskNumber(number) || dispatch.numbers[0] !== number || !FINAL_STATUSES.includes(status)) return;
+  const text = textOf(content);
+  const heading = commandHeading(text);
+  const exitCode = valueIn(details, "exitCode");
+  if (heading && (heading.number !== number || heading.status !== status)) return;
+  if (heading?.exitCode !== undefined && exitCode !== undefined && heading.exitCode !== exitCode) return;
+  if (status === "completed" && (exitCode ?? heading?.exitCode ?? 0) !== 0) return;
+  return { number, name: dispatch.command, status, text };
+}
+
+export interface BackgroundReceipt {
+  numbers: number[];
+  moved: boolean | undefined;
+}
+
+export function backgroundReceiptOf(
+  { content, details }: Pick<CallResult, "content"> & { details: unknown },
+  dispatch: Dispatch | undefined,
+): BackgroundReceipt | undefined {
+  if (valueIn(details, "background") !== true) return;
+  const numbers = receiptNumbers(content, dispatch);
+  if (!numbers) return;
+  return { numbers, moved: dispatch?.background === undefined ? undefined : !dispatch.background };
+}
+
+export function receiptNumbers(content: CallResult["content"], dispatch: Dispatch | undefined): number[] | undefined {
+  const [block] = content;
+  if (content.length !== 1 || block?.type !== "text") return;
+  const text = block.text;
+  if (typeof text !== "string") return;
+  const receipt: unknown = tryRead(() => JSON.parse(text));
+  if (!isRecord(receipt) || receipt.background !== true || Object.keys(receipt).length !== 2) return;
+  const tasks = listIn(receipt, "tasks");
+  if (!tasks?.length) return;
+  const numbers: number[] = [];
+  for (const task of tasks) {
+    if (!isRecord(task) || Object.keys(task).length !== 2 || !isTaskNumber(task.number)) return;
+    if (task.status !== "running" && task.status !== "queued" && !FINAL_STATUSES.includes(task.status)) return;
+    numbers.push(task.number);
+  }
+  if (dispatch && (dispatch.numbers.length !== numbers.length || numbers.some((n, i) => n !== dispatch.numbers[i])))
+    return;
+  return numbers;
+}
 
 const hasIdentity = ({ agent, task, title, model, thinkingLevel, number }: Record<string, unknown>) =>
   [agent, task].every((text) => typeof text === "string") &&
@@ -374,6 +448,13 @@ export function verifyCall(
   if (!replies || !isAgreed("content", "replies")) return { ...returned, details: undefined };
   const isSingle = [...records, details].every((saved) => valueIn(saved, "mode") === "single");
   return { ...returned, details: undefined, replies: unreturnedReplies(record, replies, returned, isSingle) };
+}
+
+/** A completion has no tool result whose replacement could be shown instead of its original reply. */
+export function verifiedCompletion(details: CallDetails, returned: Returned): TaskResult[] | undefined {
+  if (hasOwnContent(details, returned) && fitsContent(details, returned)) {
+    return finalizedCall({ ...returned, details }).tasks;
+  }
 }
 
 /** The tasks with the reply and error that are known to be their own, and the text that belongs to no single task. */

@@ -24,7 +24,7 @@ describe("loading through Pi", () => {
 
     const { extension } = await loadFromPi(home);
 
-    expect([...extension.tools.keys()]).toEqual(["subagent"]);
+    expect(extension.tools.has("subagent")).toBe(true);
     const manifest = JSON.parse(await readFile(join(extensionRoot, "package.json"), "utf8")) as {
       scripts: Record<string, string>;
     };

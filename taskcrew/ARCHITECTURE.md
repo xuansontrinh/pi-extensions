@@ -7,9 +7,9 @@ This map is for contributors. For installation and use, see [README.md](README.m
 
 The extension coordinates execution and draws terminal UI. The calling skill (for example Loopwright) owns everything
 else: it supplies the agent definitions, writes the prompts, sequences the work, makes decisions, keeps state and reads
-the replies. The extension returns a reply untouched, never interprets it and never chooses the next task.
+the replies. The extension never interprets a reply or chooses the next task.
 
-Out of this version: bundled roles or templates, workflow policy, background agents, messaging between agents, steering
+Out of this version: bundled roles or templates, workflow policy, messaging between agents, steering
 or taking over a task, and Loopwright hook integration.
 
 ## Modules
@@ -18,10 +18,12 @@ or taking over a task, and Loopwright hook integration.
 flowchart TD
   pi["Pi (host)"] --> index["index.ts: tool, /taskcrew command, shutdown"]
   index --> tool["src/tool.ts: validate, resolve, admit, report"]
-  index --> inspector["src/inspector.ts: read-only task list and inspector"]
+  index --> inspector["src/inspector.ts: task list, inspector and controls"]
   index --> settings["src/settings.ts: settings view"]
   index --> renderer["src/renderer.ts: labels, live area and result lines"]
-  index --> transcript["src/transcript.ts: saved results of each turn"]
+  index --> transcript["src/transcript.ts: saved results and completion evidence"]
+  index --> completion["src/completion.ts: branch-local notification and model projection"]
+  completion --> transcript
   index --> config["src/config.ts: taskcrew/settings.json"]
   settings --> config
   index --> cleanup["src/history-cleanup.ts: expired sessions, when Pi starts"]
@@ -32,15 +34,23 @@ flowchart TD
   tool --> agents["src/agents.ts: discovery and project trust"]
   tool --> resolve["src/resolve.ts: model, thinking level, tools"]
   tool --> scheduler["src/scheduler.ts: concurrency and FIFO queue"]
-  tool --> board["task board in tool.ts: latest state per task"]
+  tool --> lifecycle["src/lifecycle.ts: session lifecycle and caller receipts"]
+  lifecycle --> board["task board: latest state per task"]
   scheduler --> runner["src/runner.ts: one child Pi process"]
   runner --> extensions["src/extensions.ts: declared extension sources"]
   runner --> events["src/events.ts: JSON event parser"]
   runner --> state["src/execution-state.ts: attempts and final reply"]
   state --> activity["src/activity.ts: what a tool call does"]
   reader --> state
-  runner --> ownership["src/process-ownership.ts: which processes belong to the run"]
-  runner --> tree["src/process-tree.ts: stop the child and its commands"]
+  index --> command["src/command.ts: managed tool availability, authorization and output access"]
+  command --> lifecycle
+  command --> commandrunner["src/command-runner.ts: non-interactive local execution"]
+  commandrunner --> output["src/command-output.ts: bounded recent output and excerpts"]
+  output --> logs["src/command-logs.ts: private temporary overflow logs"]
+  commandrunner --> processrunner["src/process-runner.ts: shared owned launch and cleanup"]
+  runner --> processrunner
+  processrunner --> ownership["src/process-ownership.ts: which processes belong to the run"]
+  processrunner --> tree["src/process-tree.ts: stop the child and its commands"]
   ownership --> lease["src/windows-scratch-lease.ts: a run's scratch directory"]
   index --> scratch["src/windows-scratch.ts: recovery when Pi starts"]
   scratch --> steps["src/windows-scratch-steps.ts: list, retire and remove"]
@@ -69,9 +79,9 @@ flowchart TD
 | `src/windows-scratch.ts`       | Recovers the directories of killed Pi processes within a time limit; counts what it could not handle.                 |
 | `src/windows-scratch-steps.ts` | The file operations of that recovery: list the area, prove a run is over and retire it, remove it.                    |
 | `src/renderer.ts`              | Turns calls and task state into safe terminal lines; draws the live area above the editor.                            |
-| `src/transcript.ts`            | Finds the saved subagent results of each parent turn, their records, and the turns not yet grouped.                   |
+| `src/transcript.ts`            | Finds saved crew and command results in call order, their records, and turns not yet grouped.                         |
 | `src/verification.ts`          | Defines what a call saves; verifies outcomes, replies and their labels, each on its own evidence.                     |
-| `src/inspector.ts`             | Read-only task list, and the view of one task with its activity, instructions and output.                             |
+| `src/inspector.ts`             | Browses tasks, shows details and requests a move or cancellation through the lifecycle.                               |
 | `src/activity.ts`              | Describes recognized tool calls and commands from what is observed, without running or guessing anything.             |
 | `src/config.ts`                | Defines, loads, checks and saves the settings.                                                                        |
 | `src/settings.ts`              | Shows the settings and turns each key press into one saved change.                                                    |
@@ -121,11 +131,28 @@ sequenceDiagram
   advertises support via the [capability query](README.md#require-pi-extensions).
 - **Scheduling.** The limits come from `taskcrew/settings.json`, never from the parent model. `execute` in
   [src/tool.ts](src/tool.ts) admits calls in submission order, including after one that leaves early.
-- **Settings.** [Settings](README.md#settings) has the contract. A session loads the file once, when it is first needed.
+- **Task lifecycle.** [`src/lifecycle.ts`](src/lifecycle.ts) owns the running tasks and their deadlines for a session.
+  A start or move to the background changes the caller's response to a receipt without restarting the task or replacing
+  its final result. Only crew members go through the FIFO scheduler. Managed commands and crew members share process
+  ownership and cleanup, not each other's permissions.
+- **Managed tools.** Pi owns tool selection and restoration, call and result hooks, and prompt construction. Both tools
+  use `prepareLoadout` in [`src/command.ts`](src/command.ts) to hide their declarations when unavailable. Pi builds the
+  standard rules from visible tools' `promptGuidelines`. Hidden tools can still be callable, so each execution checks
+  the active tools, trusted opt-in and local protections independently. See [Managed commands](README.md#managed-commands)
+  for policy and visibility limits, and the [availability](tests/command-availability.test.ts) and
+  [restoration](tests/command-availability-regression.test.ts) tests.
+- **Settings.** [Settings](README.md#settings) has the contract. Managed tools, startup history cleanup, first crew use
+  and the settings view read the file independently. Each uses `verifySettings` in [`src/history.ts`](src/history.ts).
+  The first trust refusal on read or save blocks both managed tools for the session and triggers one warning, even if
+  parsing also fails. See [settings distrust tests](tests/settings-distrust.test.ts).
   After a change in the settings view, `index.ts` hands the saved configuration to the same tool, scheduler and board, so
   that no queue is replaced. `saveConfig` checks and changes the file as it is by then, and replaces it only once the new
   one is complete. A lock file next to it keeps other Pi processes from saving between the last comparison and the
   replacement. Links lead to the same place as before, and the access rights stay.
+- **Managed command confirmation.** Regular mode already shows settings in a Pi overlay. In fullscreen, the confirmation
+  uses its own Pi overlay so widgets sharing the editor slot cannot clip the warnings. Pi handles placement, focus and
+  input routing. [`src/settings.ts`](src/settings.ts) requires room for the question, both warnings and both choices
+  before accepting Enable. See [settings layout tests](tests/background-settings.test.ts).
 - **History.** [History and privacy](README.md#history-and-privacy) has the contract. The child Pi writes its own native
   session, and the parent only notes in a `.record` file next to it which processes use it and when the task ended. Cleanup
   needs this record, and keeps the session if anything is uncertain. It leaves an empty `.expired` file, the only proof
@@ -153,7 +180,9 @@ sequenceDiagram
 - **Transcript.** The conversation holds a fixed label for each call and one group of results per parent turn; progress
   goes to a widget above the editor. `index.ts` adds the group in Pi's `turn_end`; [src/transcript.ts](src/transcript.ts)
   finds what belongs in it, live and restored, and [src/renderer.ts](src/renderer.ts) draws it.
-- **Outcomes.** `index.ts` records how each call ended, apart from its result, and marks both with the call's place: the
+  Command rows use Pi's saved result, not live output, so a result hook's replacement survives grouping and resume.
+  The dispatch record ties the task number to the call and verifies the proposed command before reuse on resume.
+- **Crew outcomes.** `index.ts` records how each call ended, apart from its result, and marks both with the call's place: the
   saved parent reply and the position among its calls. [src/transcript.ts](src/transcript.ts) finds the records of a
   result by it, [src/verification.ts](src/verification.ts) decides what they and the result prove, and
   [src/renderer.ts](src/renderer.ts) draws that without looking at saved data itself. There is one saved format, defined
@@ -165,6 +194,19 @@ sequenceDiagram
   those, with what the parent asked for. Replies are checked apart from the statuses, so one over the size limit can be
   shown without a status. [Results in the conversation](README.md#results-in-the-conversation) has the guarantee and its
   limit.
+- **Background completions.** Pi owns scheduling of model turns, rendering native views and writing the session tree.
+  [src/completion.ts](src/completion.ts) groups direct results and gives Pi the terminal-safe message with `sendMessage`
+  only after checking idleness and the active branch. A separate Pi custom entry records the status and the digest of
+  the expected display content. This keeps status verifiable if the saved message is replaced or loses its evidence
+  reference. History-enabled crew calls also reuse `CallOutcomes` to verify replies from the saved text.
+  Only `context_with_system` can substitute in-memory originals for matching messages on the active branch, after
+  Pi's conversation filters. Native summaries bypass that projection. See [Background completions](README.md#background-completions)
+  and the offline Pi checks in [`tests/background-completion.test.ts`](tests/background-completion.test.ts),
+  [`tests/background-session.test.ts`](tests/background-session.test.ts) and [`tests/background-display.test.ts`](tests/background-display.test.ts).
+- **Deferred delivery.** To use Pi's command-only `waitForIdle`, [`index.ts`](index.ts) queues an internal wake with
+  `sendUserMessage`. Pi's public API provides no way to cancel a queued wake. See
+  [Background completions](README.md#background-completions) for the limits of the command handler and `input` hook
+  after reload.
 - **Native rows.** Pi alone draws the rows of other tools.
   [Results in the conversation](README.md#results-in-the-conversation) has the limit that follows, of which the group only
   warns.
@@ -185,11 +227,9 @@ sequenceDiagram
   retired lease is refused by whoever opens it later. So age, process IDs and the parent's exit play
   no part. A listing or removal keeps a file open in every directory it goes through, the area included, so that no link
   can take the place of one. [Temporary files on Windows](README.md#temporary-files-on-windows) has the contract.
-- **Inspector.** `tool.ts` keeps the latest bounded view of each task, keyed by task. `/taskcrew` renders those views, and
-  those of tasks with saved history on the current branch. Rendering also refreshes the replies in them, in memory only,
-  from the verified replies that Pi saved. It never touches execution, so opening, switching and closing cannot start,
-  change or interrupt a task. What is inspected stays in the terminal: nothing of it enters the parent's conversation or a
-  model request.
+- **Inspector.** `/taskcrew` renders the latest bounded task views and saved history on the current branch. Rendering
+  can refresh replies from verified saved results; it doesn't affect execution. Explicit background and cancellation
+  actions go through the lifecycle. Opening a task doesn't enter its output into the conversation or a model request.
 
 ## Where to look
 
@@ -199,11 +239,14 @@ sequenceDiagram
   results form a group, `src/verification.ts` for what counts as certain, `src/inspector.ts` for the list and inspector.
 - Add a setting: `src/types.ts` and `src/config.ts` for its values and default, then `src/settings.ts` to show it.
 - Change how a child's events count: `src/events.ts`, then `src/execution-state.ts`.
-- Change cleanup: `src/process-ownership.ts` and `src/process-tree.ts`, with `src/runner.ts` for the shared deadline.
+- Change cleanup: `src/process-ownership.ts` and `src/process-tree.ts`, with `src/process-runner.ts` for the shared deadline.
   For what a killed Pi leaves on Windows: `src/windows-scratch.ts`.
+- Tune command output: [`COMMAND_OUTPUT_LIMITS` in `src/command-output.ts`](src/command-output.ts#L5), with overflow,
+  paging and cleanup coverage in [`tests/background-shell.test.ts`](tests/background-shell.test.ts) and grouped excerpts
+  in [`tests/background-completion.test.ts`](tests/background-completion.test.ts). See [Output limits and retention](README.md#output-limits-and-retention).
 - Tests mirror the modules in `tests/`; `tests/support/` holds the stand-in Pi process and shared setup.
-- `assets/` holds the README's recording and screenshots of the real Pi. Take them again when the views change, with a
-  demo project and nothing personal in them.
+- `assets/` holds the README's recording and screenshots of the real Pi. See [the capture procedure](assets/CAPTURE.md)
+  for the host setup, demo project and manual comparison.
 
 ## Develop
 

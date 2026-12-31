@@ -17,7 +17,21 @@ export interface BoardSettings {
   order: (typeof BOARD_ORDERS)[number];
 }
 
+export const isLive = ({ status }: { status: string }) => status === "queued" || status === "running";
+
+export const COMMAND_TOOL = "taskcrew_command";
+
+export interface CommandSettings {
+  enabled: boolean;
+  autoBackgroundSeconds: "off" | number;
+}
+
+export const BACKGROUND_SHORTCUTS = ["alt+down", "ctrl+alt+b", "off"] as const;
+export type BackgroundShortcut = (typeof BACKGROUND_SHORTCUTS)[number];
+
 export interface SubagentConfig {
+  commands: CommandSettings;
+  backgroundShortcut: BackgroundShortcut;
   maxConcurrency: number;
   maxBatchSize: number;
   history: {
@@ -60,6 +74,8 @@ export interface Usage {
   cost: number;
   turns: number;
 }
+
+export const emptyUsage: Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 };
 
 export interface ToolActivity {
   name: string;

@@ -267,17 +267,20 @@ describe("the settings panel", () => {
     height?: number;
     width?: number;
     bindings?: KeybindingsConfig;
+    unavailable?: string;
   }
 
-  function openPanel(agentDir: string, { height = 30, width = 100, bindings = {} }: PanelOptions = {}) {
+  function openPanel(agentDir: string, { height = 30, width = 100, bindings = {}, unavailable }: PanelOptions = {}) {
     const saved: SubagentConfig[] = [];
     const onClose = vi.fn();
     const panel = openSettings({
       agentDir,
       height: () => height,
+      width: () => width,
       theme: NO_COLORS,
       keybindings: new KeybindingsManager(TUI_KEYBINDINGS, bindings),
       onSaved: async (config) => void saved.push(config),
+      unavailableReason: () => unavailable,
       onChange: () => undefined,
       onClose,
       onLateRefusal: () => undefined,
@@ -287,11 +290,58 @@ describe("the settings panel", () => {
       saved,
       onClose,
       rows,
+      resize: (columns: number) => (width = columns),
       screen: () => rows().join("\n"),
       press: (...keys: string[]) => keys.forEach((key) => panel.handleInput(key)),
       loaded: () => vi.waitFor(() => expect(rows().join("\n")).toContain("❯"), patient),
     };
   }
+
+  it.each([60, 110])("keeps both command warnings visible in eight rows at %i columns", async (width) => {
+    const { loaded, press, screen, saved } = openPanel(await makeTempDir(), {
+      width,
+      height: 8,
+      unavailable: "No Bash",
+    });
+    await loaded();
+    press(...Array<string>(5).fill(KEYS.down), ENTER, KEYS.down, ENTER);
+    const dialog = screen().replace(/\s+/g, " ");
+    expect(dialog).toContain("Enable managed commands?");
+    expect(dialog).toContain(
+      "In compatible sessions, TaskCrew can run local commands without asking you to approve each one.",
+    );
+    expect(dialog).toContain("Rules that protect only Pi’s Bash tool may not apply.");
+    expect(dialog).toContain("› Cancel");
+    press(KEYS.down, ENTER);
+    await vi.waitFor(() => expect(saved[0]?.commands.enabled).toBe(true), patient);
+  });
+
+  it("refuses Enable between a width reduction and the next render", async () => {
+    const { loaded, press, screen, resize, saved } = openPanel(await makeTempDir(), { width: 110, height: 8 });
+    await loaded();
+    press(...Array<string>(5).fill(KEYS.down), ENTER, KEYS.down, ENTER);
+    expect(screen()).toContain("› Cancel");
+    press(KEYS.down);
+    expect(screen()).toContain("› Enable");
+    resize(20);
+    press(ENTER);
+    expect(screen()).toContain("Resize");
+    resize(110);
+    expect(screen()).toContain("› Cancel");
+    expect(saved).toEqual([]);
+  });
+
+  it("cannot confirm commands when the complete warnings do not fit", async () => {
+    const { loaded, press, screen, saved } = openPanel(await makeTempDir(), { width: 60, height: 5 });
+    await loaded();
+    press(...Array<string>(5).fill(KEYS.down), ENTER, KEYS.down, ENTER);
+    expect(screen()).toContain("Resize");
+    press(KEYS.down, ENTER);
+    expect(screen()).toContain("Resize");
+    press(KEYS.escape);
+    expect(screen()).toMatch(/Managed commands +Off/);
+    expect(saved).toEqual([]);
+  });
 
   it("says that it reads the file until it has, and can be left meanwhile", async () => {
     const { screen, press, onClose, loaded } = openPanel(await makeTempDir());
@@ -318,7 +368,7 @@ describe("the settings panel", () => {
     await loaded();
 
     press(KEYS.down, KEYS.down, KEYS.down, ENTER, "\x7f", "1", "2", ENTER, ENTER);
-    expect(screen()).toMatch(/Max concurrency +\[12 /);
+    expect(screen()).toMatch(/Max concurrent crew members +\[12 /);
     press(ENTER);
 
     await vi.waitFor(() => expect(saved.map(({ maxConcurrency }) => maxConcurrency)).toEqual([12, 12]), patient);

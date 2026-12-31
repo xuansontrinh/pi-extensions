@@ -117,6 +117,15 @@ describe("the key hints", () => {
     expect(press().split("\n").at(-1)).toMatch(/^ *Read-only$/);
   });
 
+  it.each([60, 110])("show the way back to activity while reading instructions at %i columns", (width) => {
+    const { press } = open({}, { width });
+    expect(press(ENTER)).toContain("P Instructions");
+    const instructions = hintsIn(press("p"));
+    expect(instructions).toContain("P Activity");
+    expect(instructions).not.toMatch(/Select|Details|History|Instructions/);
+    expect(press("p")).toContain("P Instructions");
+  });
+
   it("do not name H next to the earlier actions if it does something else", () => {
     expect(open().press(ENTER)).toContain(" H Show 2 earlier ▾");
     expect(open({ "tui.select.cancel": "h" }).press(ENTER)).toMatch(/─ Show 2 earlier ▾/);

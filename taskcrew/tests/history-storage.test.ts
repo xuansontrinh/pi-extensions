@@ -286,10 +286,10 @@ describe("a problem with the history storage", slow, () => {
     for (const task of ["First review", "Second review"]) {
       const parent = await start();
       await expectInspectable(home, parent, task);
-      // One from the cleanup at startup, and one from the call.
       expect(parent.notify.mock.calls).toEqual([
-        [historyWarning, "warning"],
-        [historyWarning, "warning"],
+        [expect.stringContaining("managed commands are unavailable for this session"), "warning"],
+        [expect.stringContaining("could not check for expired history"), "warning"],
+        [expect.stringContaining("without saving their history"), "warning"],
       ]);
       expect(home.childSessions().map(({ file }) => file)).toEqual([expired]);
     }

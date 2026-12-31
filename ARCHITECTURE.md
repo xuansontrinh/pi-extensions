@@ -13,6 +13,7 @@ flowchart TD
   taskcrew --> subdocs["README.md, ARCHITECTURE.md"]
   taskcrew --> src["src/ and index.ts"]
   taskcrew --> tests["tests/"]
+  taskcrew --> assets["assets/: recorded terminal examples"]
 ```
 
 ## Boundaries

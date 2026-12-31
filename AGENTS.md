@@ -3,10 +3,12 @@
 - Keep each extension in its own top-level directory, alongside its documentation and tests.
 - Keep the root README and glossary about the collection. Update the README when adding an extension or changing its availability.
 - Check the extension API against the installed Pi documentation and examples before changing an integration.
+- Before implementing a feature, identify what Pi owns and what the extension owns. Prefer Pi’s existing APIs over a second layer that manages the same state or behavior. If overlap is unavoidable, document why and which side has the final say.
 - When composing Pi extensions that modify the system prompt, check hook ordering. An extension returning `systemPrompt` can override later changes to `systemPromptOptions`. Verify that the final model request contains all intended instructions.
 - Build general-purpose Pi extensions that work with Pi and the host system’s conventions. Protect the data each extension manages, but leave user-managed configuration to the user. Don’t add workarounds for every possible misconfiguration.
 - Distinguish failures reproduced with synthetic inputs from those observed in normal use. For Pi or provider defects, prefer a targeted warning, documentation and an upstream report over changing unrelated tools. Require evidence of real-world impact and explicit approval before adding a broader workaround.
 - Before adding or locking tests, check nearby suites and shared test helpers for equivalent setup and assertions. Reuse them where possible, and flag duplication in locked files rather than editing them.
+- Keep inherited execution restrictions intact in helpers and their child processes. If a check requires an unrestricted Pi session, report it for the main session to run on the host instead of clearing the restriction.
 - When changing a Pi interface, compare real terminal screenshots with the agreed design at narrow and wide sizes. Refresh affected README screenshots and animations using non-sensitive examples from the running extension.
 - When testing asynchronous Pi interfaces, wait for the expected state or an explicit event with a bounded timeout. Avoid fixed delays that can pass locally but fail on slower systems.
 - When a test starts asynchronous work that may outlive an assertion, observe rejections immediately and register cleanup before the first assertion. On failure, cancel or release owned work and await settlement before removing temporary directories. Preserve the original failure without hiding unexpected errors.

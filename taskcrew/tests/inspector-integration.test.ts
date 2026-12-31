@@ -20,7 +20,7 @@ async function inspectFirstReview() {
   return { ...session, inspector, list };
 }
 
-describe("the read-only inspector in the interactive parent", { timeout: 20_000 }, () => {
+describe("the inspector in the interactive parent", { timeout: 20_000 }, () => {
   it("has TASKCREW in the heading of its list", async () => {
     const { list } = await inspectFirstReview();
 
@@ -72,8 +72,13 @@ describe("the read-only inspector in the interactive parent", { timeout: 20_000 
 
   it("closes on Escape without cancelling, steering or restarting any task", async () => {
     const { children, cancel, call, inspector } = await inspectFirstReview();
-    inspector.press(KEYS.right, KEYS.left, KEYS.down, "x", KEYS.escape);
+    inspector.press(KEYS.right, KEYS.left, KEYS.down, "x");
+    expect(inspector.screen()).toMatch(/^Cancel #2\b/m);
+    inspector.press(KEYS.escape);
+    expect(inspector.screen()).not.toMatch(/^Cancel #2\b/m);
     expect(inspector.closed()).toBe(false);
+    inspector.press(KEYS.escape);
+    expect(inspector.screen()).toContain("Newest first");
 
     inspector.press(KEYS.escape);
 

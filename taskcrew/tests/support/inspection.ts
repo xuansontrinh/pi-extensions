@@ -134,8 +134,10 @@ const renderContext = (cwd: string, isPartial: boolean, expanded: boolean) => ({
 });
 
 export async function loadFromPi({ cwd, agentDir }: Home) {
-  const { extensions, errors } = await discoverAndLoadExtensions([extensionRoot], cwd, agentDir);
+  const { extensions, errors, runtime } = await discoverAndLoadExtensions([extensionRoot], cwd, agentDir);
   expect(errors).toEqual([]);
+  // Tests that dispatch session hooks directly have no agent loadout to reconcile.
+  runtime.getActiveTools = () => [];
   const extension = extensions[0];
   if (!extension) throw new Error("Pi loaded no extension from index.ts.");
   const definition = extension.tools.get("subagent")?.definition;
