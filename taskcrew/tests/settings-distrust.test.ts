@@ -17,7 +17,6 @@ import {
   JSON_AGENT,
   ownDirOf,
   recordOf,
-  replyTo,
   settingsOf,
   writtenSession,
 } from "./support/history.js";
@@ -60,10 +59,8 @@ it("runs tasks without saving them, with a warning, if a file takes the place of
   const home = await historyHome();
   const obstacle = await writeFileIn(home.agentDir, "taskcrew", "Not a directory");
 
-  const { text, isError, notices, completion } = await home.delegateOnce({ agent: JSON_AGENT, task: "Review auth" });
+  const notices = await home.delegateBackgroundOnce({ agent: JSON_AGENT, task: "Review auth" });
 
-  expect({ receipt: JSON.parse(text), isError }).toMatchObject({ receipt: { background: true }, isError: false });
-  expect(completion).toContain(replyTo("Review auth"));
   expect(home.childSessions()).toEqual([]);
   expect(notices.at(-1)!.message).toMatch(/without saving their history: .*taskcrew is not a directory/);
   expect(readFileSync(obstacle, "utf8")).toBe("Not a directory");
@@ -78,10 +75,8 @@ it.runIf(canDenyAccess)(
     await writeFile(recordOf(expired), jsonl({ pid: 1 }, { completedAt: Date.now() - 4 * DAY_MS }));
     await denyAccess(ownDirOf(home.agentDir));
 
-    const { text, isError, notices, completion } = await home.delegateOnce({ agent: JSON_AGENT, task: "Review auth" });
+    const notices = await home.delegateBackgroundOnce({ agent: JSON_AGENT, task: "Review auth" });
 
-    expect({ receipt: JSON.parse(text), isError }).toMatchObject({ receipt: { background: true }, isError: false });
-    expect(completion).toContain(replyTo("Review auth"));
     expect(notices.at(-1)).toMatchObject({
       notifyType: "warning",
       message: expect.stringMatching(/^TaskCrew: .* without saving their history: .*taskcrew/),

@@ -2,8 +2,6 @@ import { getCurrentSystemPrompt, getCurrentTools, type TranscriptContext } from 
 import { expect } from "vitest";
 import { requestText } from "./background-conversation.js";
 
-export const ALT_DOWN = "\x1b[1;3B";
-
 const guidance = {
   "automatic delivery":
     /\bautomat(?:ic|ically)\b[^.!?]{0,90}\b(?:deliver|send|report|receiv|arriv|notif)\w*\b|\b(?:deliver|sent|send|report|receiv|arriv|notif)\w*\b[^.!?]{0,90}\bautomatically\b/i,
@@ -42,6 +40,23 @@ export function advanceInstructions(request: TranscriptContext, tool: string) {
   const declaration = getCurrentTools(request.messages).find(({ name }) => name === tool);
   expect(declaration, `${tool} in the outgoing Pi tool declarations`).toBeDefined();
   return `${declaration!.description}\n${getCurrentSystemPrompt(request.messages)}`;
+}
+
+export function expectAdvanceBackgroundGuidance(request: TranscriptContext, tool: string) {
+  const instructions = advanceInstructions(request, tool);
+  expectBackgroundGuidance(instructions, `advance ${tool} instructions`);
+  const directBackgroundScope =
+    /\b(?:for (?:a )?|only )direct (?:background (?:\w+ ){0,2}(?:calls?|commands?)|(?:\w+ ){0,2}(?:calls?|commands?) (?:started )?in the background)\b(?![ ,]+(?:and|or)\b)/i;
+  const deliveryPromises = instructions
+    .split(/\n|[.!?]\s+/)
+    .filter((sentence) => guidance["automatic delivery"].test(sentence));
+  expect.soft(deliveryPromises, `${tool} must state an advance delivery promise`).not.toHaveLength(0);
+  expect
+    .soft(
+      deliveryPromises.filter((sentence) => !directBackgroundScope.test(sentence)),
+      `${tool} advance delivery promises must be limited to direct background calls`,
+    )
+    .toEqual([]);
 }
 
 export function addedRequestText(before: TranscriptContext, after: TranscriptContext) {

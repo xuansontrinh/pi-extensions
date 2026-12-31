@@ -172,9 +172,12 @@ function singleText(content: CallResult["content"]) {
 }
 
 export const matchesBackgroundReceipt = (result: Returned & { details?: unknown }, originalText: string) =>
-  result.isError === false &&
-  valueIn(valueIn(result, "details"), "background") === true &&
-  singleText(result.content) === originalText;
+  tryRead(
+    () =>
+      result.isError === false &&
+      valueIn(result.details, "background") === true &&
+      singleText(result.content) === originalText,
+  ) ?? false;
 
 export function receiptNumbers(content: CallResult["content"], dispatch: Dispatch | undefined): number[] | undefined {
   const text = singleText(content);

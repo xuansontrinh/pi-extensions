@@ -822,7 +822,10 @@ export default function subagentExtension(
     completions.remindAfter(
       startedCalls.flatMap(({ acknowledgement, place, toolName, toolCallId }) => {
         const result = toolResults[place.position];
-        return acknowledgement && result?.toolName === toolName && result.toolCallId === toolCallId
+        return acknowledgement &&
+          result &&
+          valueIn(result, "toolName") === toolName &&
+          valueIn(result, "toolCallId") === toolCallId
           ? [{ ...acknowledgement, result }]
           : [];
       }),

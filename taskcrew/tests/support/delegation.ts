@@ -1,6 +1,6 @@
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
-import { createEventBus, SessionManager } from "@earendil-works/pi-coding-agent";
+import { createEventBus, SessionManager, type ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { expect, onTestFinished, vi } from "vitest";
 import extension from "../../index.js";
 import { DEFAULT_CONFIG } from "../../src/config.js";
@@ -53,6 +53,20 @@ export interface HeldRun {
 }
 
 export { completed, failed } from "./run-results.js";
+
+export const reviewCartTool = "review_cart";
+export const nestedCrew: ExtensionFactory = (api) => {
+  api.registerTool({
+    name: reviewCartTool,
+    label: "Review cart",
+    description: "Delegate a cart review.",
+    parameters: { type: "object" },
+    async execute(_id, input, signal, _update, ctx) {
+      const { result, isError } = await ctx.executeTool("subagent", input, signal ? { signal } : undefined);
+      return { ...result, isError };
+    },
+  });
+};
 
 /** Test files must mock "../src/runner.js" so that no child process starts. */
 export function answerRuns(answer: (options: RunOptions) => RunResult): void {

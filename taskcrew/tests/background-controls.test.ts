@@ -30,7 +30,6 @@ import { withPendingWork } from "./support/temp-dir.js";
 
 vi.mock("../src/runner.js");
 
-const ALT_DOWN = "\x1b[1;3B";
 const first = "Review cart";
 const second = "Review totals";
 const batch = { tasks: [first, second].map(scout) };
@@ -105,7 +104,7 @@ it.each(["crew trust", "Pi extension decision", "unrelated tool"] as const)(
       await vi.waitFor(async () => expect(await readFile(join(home.cwd, "running"), "utf8")).toBe("ready"), patient);
       expect(confirm).toHaveBeenCalledTimes(blocker === "unrelated tool" ? 0 : 1);
 
-      pi.press(ALT_DOWN);
+      pi.press(KEYS.altDown);
 
       const receipts = await Promise.all([pi.result("crew"), pi.result("work")]);
       const numbers = receipts.map((receipt) => expectReceipt(receipt));

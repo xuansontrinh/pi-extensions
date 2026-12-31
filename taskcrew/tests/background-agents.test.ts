@@ -132,8 +132,20 @@ it.each([
       );
       await waitForStartedTasks(runs, 1);
       tool.configure({ ...config, subagentExecution: "background" });
-      const receipt = track(callTool(tool, background, ctx, caller.signal), () => caller.abort());
+      const receipt = callTool(tool, background, ctx, caller.signal);
       const numbers = replies.map((_, index) => foregroundCount + index + 1);
+      const finished = vi.fn();
+      const finals = track(
+        receipt.then(async () => {
+          const results = await within(
+            Promise.all(numbers.map((number) => lifecycle.wait(number))),
+            "the background replies",
+          );
+          finished();
+          return results;
+        }),
+        () => lifecycle.shutdown(),
+      );
       expect(
         JSON.parse(textOf(await within(receipt, "an acknowledgement while the foreground still owns the slot"))),
       ).toEqual({
@@ -141,16 +153,6 @@ it.each([
         tasks: numbers.map((number) => ({ number, status: "queued" })),
       });
       expect(returned).not.toHaveBeenCalled();
-      const finished = vi.fn();
-      const finals = track(
-        within(Promise.all(numbers.map((number) => lifecycle.wait(number))), "the background replies").then(
-          (results) => {
-            finished();
-            return results;
-          },
-        ),
-        () => lifecycle.shutdown(),
-      );
       await nextTurn();
       expect(finished).not.toHaveBeenCalled();
 

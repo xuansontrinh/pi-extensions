@@ -289,9 +289,12 @@ export function createCompletionDelivery(
             message.role === "toolResult" &&
             acknowledgements.some(
               ({ origin, text, result }) =>
-                message.toolName === result.toolName &&
-                message.toolCallId === result.toolCallId &&
-                message.timestamp === result.timestamp &&
+                tryRead(
+                  () =>
+                    message.toolName === result.toolName &&
+                    message.toolCallId === result.toolCallId &&
+                    message.timestamp === result.timestamp,
+                ) &&
                 matchesBackgroundReceipt(message, text) &&
                 onTaskOrigin(origin, sessionManager),
             ),

@@ -11,7 +11,7 @@ import { closeView, numbersIn, openList, openTask, press } from "./support/histo
 import { KEYS } from "./support/inspection.js";
 import { liveAndResumed } from "./support/outcomes.js";
 import { resultFor, saveChild } from "./support/saved-child.js";
-import { writeFileIn } from "./support/temp-dir.js";
+import { writeSettings } from "./support/settings.js";
 
 vi.mock("../src/runner.js");
 
@@ -31,12 +31,7 @@ const delegatingRead: ExtensionFactory = (pi) =>
     },
   });
 
-const saveHistory = () =>
-  writeFileIn(
-    getAgentDir(),
-    "taskcrew/settings.json",
-    JSON.stringify({ history: { enabled: true }, subagentExecution: "foreground" }),
-  );
+const saveHistory = () => writeSettings(getAgentDir(), { history: { enabled: true }, subagentExecution: "foreground" });
 
 const NOTE = "I will look at the callers next.";
 const REDACTED = "Redacted by another extension.";
@@ -131,7 +126,7 @@ it.each(outcomes)(
   async (status, result) => {
     const { pi } = await openSavedPi({ extensions: [delegatingRead] });
     const settings = { maxBatchSize: 101, maxConcurrency: 101, history: { enabled: true } };
-    await writeFileIn(getAgentDir(), "taskcrew/settings.json", JSON.stringify(settings));
+    await writeSettings(getAgentDir(), settings);
     const others = Array.from({ length: 100 }, (_, index) => `Check part ${index + 1}`);
     await pi.delegate([{ path: ["Review auth", ...others].join(",") }], 101);
     const session = await pi.runs[0]!.options.history!.startSession();

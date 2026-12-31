@@ -183,6 +183,8 @@ async function processOwner() {
   };
 }
 
+type CrewAssignment = { agent: string; task: string };
+
 interface RpcRecord {
   type: string;
   id?: string;
@@ -311,6 +313,13 @@ export async function historyHome(settings?: Record<string, unknown>) {
           : undefined;
       await parent.close();
       return { ...result, completion, notices: parent.notices() };
+    },
+
+    async delegateBackgroundOnce(call: CrewAssignment | { tasks: CrewAssignment[] }) {
+      const { text, isError, completion, notices } = await this.delegateOnce(call);
+      expect({ receipt: JSON.parse(text), isError }).toMatchObject({ receipt: { background: true }, isError: false });
+      for (const { task } of "tasks" in call ? call.tasks : [call]) expect(completion).toContain(replyTo(task));
+      return notices;
     },
 
     async restart() {

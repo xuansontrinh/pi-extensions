@@ -4,11 +4,11 @@ import { fauxToolCall, getCurrentTools } from "@earendil-works/pi-ai";
 import { expect, it, vi } from "vitest";
 import {
   addedRequestText,
-  advanceInstructions,
-  ALT_DOWN,
+  expectAdvanceBackgroundGuidance,
   expectBackgroundGuidance,
   providerToolResult,
 } from "./support/background-guidance.js";
+import { KEYS } from "./support/inspection.js";
 import { suiteTimeout } from "./support/ownership.js";
 import { patient } from "./support/readiness.js";
 import { expectReceipt, heldCommand, shellHome, shellSession } from "./support/shell-session.js";
@@ -45,7 +45,7 @@ it.each(["explicit background", "Alt+Down", "configured delay"] as const)(
       if (path === "Alt+Down") {
         await vi.waitFor(() => (pi.results.length ? undefined : stat(started)), patient);
         expect(pi.results, "a foreground command should still be waiting for Alt+Down").toEqual([]);
-        pi.press(ALT_DOWN);
+        pi.press(KEYS.altDown);
       }
       const result = await pi.result("command");
       expectReceipt(result, 1);
@@ -54,7 +54,7 @@ it.each(["explicit background", "Alt+Down", "configured delay"] as const)(
       const [before, after] = pi.requests;
       expect(providerToolResult(after!, "command").content).toEqual([{ type: "text", text: result.text }]);
       expect(getCurrentTools(after!.messages)).toEqual(getCurrentTools(before!.messages));
-      expectBackgroundGuidance(advanceInstructions(before!, managed), "advance managed command instructions");
+      expectAdvanceBackgroundGuidance(before!, managed);
       expectBackgroundGuidance(addedRequestText(before!, after!), "post-acknowledgement managed command reminder");
     });
   },

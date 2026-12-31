@@ -15,7 +15,6 @@ import {
   openToEveryone,
   ownDirOf,
   recordOf,
-  replyTo,
   settingsOf,
   writtenSession,
 } from "./support/history.js";
@@ -124,10 +123,8 @@ describe("the history settings", () => {
     const { file: expired } = await writtenSession(home.agentDir);
     await writeFile(recordOf(expired), jsonl({ pid: 1 }, { completedAt: Date.now() - 4 * DAY_MS }));
 
-    const { text, isError, notices, completion } = await home.delegateOnce({ agent: JSON_AGENT, task: "Review auth" });
+    const notices = await home.delegateBackgroundOnce({ agent: JSON_AGENT, task: "Review auth" });
 
-    expect({ receipt: JSON.parse(text), isError }).toMatchObject({ receipt: { background: true }, isError: false });
-    expect(completion).toContain(replyTo("Review auth"));
     expect(home.childSessions().map(({ file }) => file)).toEqual([expired]);
     const refusal = notices.find(({ message }) => /managed commands|taskcrew_command/i.test(message ?? ""));
     if (spoil === letOthersWrite) {

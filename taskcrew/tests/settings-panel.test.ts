@@ -3,20 +3,18 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { chmod, link, mkdir, readdir, rm, stat, symlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
-import { KeybindingsManager, TUI_KEYBINDINGS, visibleWidth, type KeybindingsConfig } from "@earendil-works/pi-tui";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import { describe, expect, it, vi } from "vitest";
 import { DEFAULT_CONFIG, loadConfig, saveConfig, type SettingsChange } from "../src/config.js";
 import { powershellPath } from "../src/process-ownership.js";
-import { NO_COLORS } from "../src/renderer.js";
-import { openSettings } from "../src/settings.js";
-import type { SubagentConfig } from "../src/types.js";
 import { ENTER } from "./support/activity.js";
 import { closeSettings, openToEveryone, ownDirOf, settingsOf } from "./support/history.js";
-import { KEYS, patient, plain } from "./support/inspection.js";
+import { KEYS, patient } from "./support/inspection.js";
 import {
   canDenyAccess,
   denyAccess,
   linkSettings,
+  openPanel,
   settingsHome,
   settingsLockPath,
   writeSettings,
@@ -263,40 +261,6 @@ describe("saveConfig", () => {
 });
 
 describe("the settings panel", () => {
-  interface PanelOptions {
-    height?: number;
-    width?: number;
-    bindings?: KeybindingsConfig;
-    unavailable?: string;
-  }
-
-  function openPanel(agentDir: string, { height = 30, width = 100, bindings = {}, unavailable }: PanelOptions = {}) {
-    const saved: SubagentConfig[] = [];
-    const onClose = vi.fn();
-    const panel = openSettings({
-      agentDir,
-      height: () => height,
-      width: () => width,
-      theme: NO_COLORS,
-      keybindings: new KeybindingsManager(TUI_KEYBINDINGS, bindings),
-      onSaved: async (config) => void saved.push(config),
-      unavailableReason: () => unavailable,
-      onChange: () => undefined,
-      onClose,
-      onLateRefusal: () => undefined,
-    });
-    const rows = () => plain(panel.render(width)).split("\n");
-    return {
-      saved,
-      onClose,
-      rows,
-      resize: (columns: number) => (width = columns),
-      screen: () => rows().join("\n"),
-      press: (...keys: string[]) => keys.forEach((key) => panel.handleInput(key)),
-      loaded: () => vi.waitFor(() => expect(rows().join("\n")).toContain("❯"), patient),
-    };
-  }
-
   it("keeps both execution choices usable in eight rows without saving the current choice again", async () => {
     const { agentDir } = await settingsHome({ subagentExecution: "foreground" });
     const { loaded, press, screen, saved } = openPanel(agentDir, { width: 60, height: 8 });

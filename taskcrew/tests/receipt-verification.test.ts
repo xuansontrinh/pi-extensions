@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import { matchesBackgroundReceipt } from "../src/verification.js";
+import { withUnreadable } from "./support/outcomes.js";
 
 const text = JSON.stringify({ background: true, tasks: [{ number: 12, status: "running" }] });
 const block = { type: "text", text };
@@ -17,3 +18,10 @@ it.each([
 ])("does not verify a background receipt that %s", (_reason, overrides) => {
   expect(matchesBackgroundReceipt({ ...receipt, ...overrides }, text)).toBe(false);
 });
+
+it.each(["isError", "details", "details.background", "content", "content.0.type", "content.0.text"])(
+  "does not verify a background receipt with unreadable %s",
+  (path) => {
+    expect(matchesBackgroundReceipt(withUnreadable(receipt, path), text)).toBe(false);
+  },
+);

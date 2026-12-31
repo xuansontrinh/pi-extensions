@@ -1,8 +1,8 @@
 import { fauxToolCall } from "@earendil-works/pi-ai";
 import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { expect, it, vi } from "vitest";
-import { advanceInstructions, ALT_DOWN } from "./support/background-guidance.js";
-import { completed, holdRuns, waitForStartedTasks } from "./support/delegation.js";
+import { advanceInstructions } from "./support/background-guidance.js";
+import { completed, holdRuns, nestedCrew, reviewCartTool, waitForStartedTasks } from "./support/delegation.js";
 import { finalReviewReplies, KEYS, reviewTasks, scoutHome } from "./support/inspection.js";
 import { suiteTimeout } from "./support/ownership.js";
 import { patient } from "./support/readiness.js";
@@ -12,19 +12,6 @@ import { within } from "./support/task-lifecycle.js";
 import { withPendingWork } from "./support/temp-dir.js";
 
 vi.mock("../src/runner.js");
-
-const nestedCrew: ExtensionFactory = (api) => {
-  api.registerTool({
-    name: "review_cart",
-    label: "Review cart",
-    description: "Delegate a cart review.",
-    parameters: { type: "object" },
-    async execute(_id, input, signal, _update, ctx) {
-      const { result, isError } = await ctx.executeTool("subagent", input, signal ? { signal } : undefined);
-      return { ...result, isError };
-    },
-  });
-};
 
 type Execution = "background" | "foreground";
 
@@ -51,7 +38,7 @@ async function expectCrewCall(
   const call = { ...params, ...(background === undefined ? {} : { background }) };
   const expectedMode = (nested ? background === true : preference === "background") ? "background" : "foreground";
   await withPendingWork(async (track) => {
-    const turn = track(pi.prompt(fauxToolCall(nested ? "review_cart" : "subagent", call, { id: "review" })), pi.close);
+    const turn = track(pi.prompt(fauxToolCall(nested ? reviewCartTool : "subagent", call, { id: "review" })), pi.close);
     await waitForStartedTasks(runs, replies.length);
     for (const run of runs) run.options.onStart?.();
     const members = replies.map((_, index) => pi.lifecycle.inspect(index + 1));
@@ -152,7 +139,7 @@ it.each([
       expect(pi.lifecycle.inspect(1)).toMatchObject({ mode: "foreground", status: "running" });
       expect(pi.results).toHaveLength(0);
 
-      if (surface === "Alt+Down") pi.press(ALT_DOWN);
+      if (surface === "Alt+Down") pi.press(KEYS.altDown);
       else {
         const inspector = track(pi.session.prompt("/taskcrew"), pi.close);
         await vi.waitFor(() => expect(pi.screen()).toMatch(/\bB Background #1\b/), patient);

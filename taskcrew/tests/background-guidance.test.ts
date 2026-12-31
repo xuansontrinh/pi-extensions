@@ -1,17 +1,25 @@
 import { join } from "node:path";
 import { fauxToolCall } from "@earendil-works/pi-ai";
-import { SessionManager, type ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { expect, it, vi } from "vitest";
 import {
   addedRequestText,
-  advanceInstructions,
-  ALT_DOWN,
+  expectAdvanceBackgroundGuidance,
   expectBackgroundGuidance,
   expectNoBackgroundReminder,
   providerToolResult,
 } from "./support/background-guidance.js";
-import { completed, globalAgentsDir, holdRuns, waitForStartedTasks, writeAgent } from "./support/delegation.js";
+import {
+  completed,
+  globalAgentsDir,
+  holdRuns,
+  nestedCrew,
+  reviewCartTool,
+  waitForStartedTasks,
+  writeAgent,
+} from "./support/delegation.js";
 import { rewriteResults, scout } from "./support/display.js";
+import { KEYS } from "./support/inspection.js";
 import { suiteTimeout } from "./support/ownership.js";
 import { shellHome, shellSession } from "./support/shell-session.js";
 import { within } from "./support/task-lifecycle.js";
@@ -43,13 +51,13 @@ it.each(["started in the background", "moved with Alt+Down"] as const)(
       runs[0]!.options.onStart?.();
       if (!background) {
         expect(pi.results).toHaveLength(0);
-        pi.press(ALT_DOWN);
+        pi.press(KEYS.altDown);
       }
       await within(turn, "the parent reply after the crew acknowledgement");
       expect(runs[0]!.finished).toBe(false);
       const [before, after] = pi.requests;
       expect(providerToolResult(after!, "crew").content).toEqual(receipt([{ number: 1, status: "running" }]));
-      expectBackgroundGuidance(advanceInstructions(before!, "subagent"), "advance crew instructions");
+      expectAdvanceBackgroundGuidance(before!, "subagent");
       expectBackgroundGuidance(addedRequestText(before!, after!), "post-acknowledgement crew reminder");
     });
   },
@@ -74,7 +82,7 @@ it(
       await waitForStartedTasks(runs, 2);
       runs[1]!.options.onStart?.();
       expect(pi.results).toHaveLength(0);
-      pi.press(ALT_DOWN);
+      pi.press(KEYS.altDown);
       await within(turn, "the parent reply while the batch is still running");
 
       const acknowledgement = receipt([
@@ -92,19 +100,6 @@ it(
   },
 );
 
-const nestedCrew: ExtensionFactory = (api) => {
-  api.registerTool({
-    name: "review_cart",
-    label: "Review cart",
-    description: "Delegate a cart review.",
-    parameters: { type: "object" },
-    async execute(_id, _input, _signal, _update, ctx) {
-      const { result, isError } = await ctx.executeTool("subagent", { ...assignment, background: true });
-      return { ...result, isError };
-    },
-  });
-};
-
 it.each(["nested", "rewritten", "foreground"] as const)(
   "does not add a direct-delivery reminder for a %s result that looks like an acknowledgement",
   suiteTimeout,
@@ -121,10 +116,8 @@ it.each(["nested", "rewritten", "foreground"] as const)(
     const runs = holdRuns();
     await pi.prompt();
     await withPendingWork(async (track) => {
-      const call =
-        kind === "nested"
-          ? fauxToolCall("review_cart", {}, { id: "review" })
-          : fauxToolCall("subagent", { ...assignment, background }, { id: "review" });
+      const tool = kind === "nested" ? reviewCartTool : "subagent";
+      const call = fauxToolCall(tool, { ...assignment, background }, { id: "review" });
       const turn = track(pi.prompt(call), pi.close);
       await waitForStartedTasks(runs, 1);
       if (!background) runs[0]!.finish(completed(acknowledgement[0].text));

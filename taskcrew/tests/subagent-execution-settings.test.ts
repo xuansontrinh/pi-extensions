@@ -1,16 +1,15 @@
 import { readFile } from "node:fs/promises";
 import { fauxToolCall } from "@earendil-works/pi-ai";
-import { KeybindingsManager, TUI_KEYBINDINGS, visibleWidth } from "@earendil-works/pi-tui";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import { expect, it, vi } from "vitest";
-import { openSettings } from "../src/settings.js";
 import { ENTER } from "./support/activity.js";
 import { completed, holdRuns, waitForStartedTasks, type HeldRun } from "./support/delegation.js";
 import { scout, waitForSettingsFeedback } from "./support/display.js";
-import { KEYS, plain, scoutHome } from "./support/inspection.js";
+import { KEYS, scoutHome } from "./support/inspection.js";
 import { styleOf, terminalLayouts } from "./support/layout.js";
 import { suiteTimeout } from "./support/ownership.js";
 import { patient } from "./support/readiness.js";
-import { settingsHome, waitForSettingsSelection, writeSettings } from "./support/settings.js";
+import { openPanel, settingsHome, waitForSettingsSelection, writeSettings } from "./support/settings.js";
 import { expectReceipt, selectSetting, shellSession } from "./support/shell-session.js";
 import { within, type Track } from "./support/task-lifecycle.js";
 import { withPendingWork } from "./support/temp-dir.js";
@@ -29,21 +28,7 @@ it.each(terminalLayouts)(
   async ({ width, palette, theme }) => {
     const { agentDir, file } = await settingsHome({ maxBatchSize: 8 });
     const before = await readFile(file, "utf8");
-    const onSaved = vi.fn(async () => {});
-    const onClose = vi.fn();
-    const panel = openSettings({
-      agentDir,
-      height: () => 44,
-      width: () => width,
-      theme,
-      keybindings: new KeybindingsManager(TUI_KEYBINDINGS, {}),
-      onSaved,
-      unavailableReason: () => undefined,
-      onChange: () => undefined,
-      onClose,
-      onLateRefusal: () => undefined,
-    });
-    const view = { screen: () => plain(panel.render(width)), press: (key: string) => panel.handleInput(key) };
+    const view = openPanel(agentDir, { height: 44, width, theme });
     await waitForSettingsSelection(view);
 
     expect(view.screen()).toMatch(
@@ -62,7 +47,7 @@ it.each(terminalLayouts)(
     ]);
     expect(opened.replace(/\s+/g, " ")).toContain(help);
     expect(opened).toMatch(/(?:↑|Up).*?(?:↓|Down).*?Enter Choose.*?Esc\S* Cancel/);
-    const rendered = panel.render(width);
+    const rendered = view.renderedRows();
     expect(rendered.every((row) => visibleWidth(row) <= width)).toBe(true);
     if (palette === "color") expect(styleOf("✓", rendered.join("\n"))?.background).toBeDefined();
 
@@ -75,15 +60,15 @@ it.each(terminalLayouts)(
     view.press(KEYS.escape);
     expect(view.screen()).toMatch(valueRow("Background"));
     expect(view.screen()).not.toMatch(foregroundChoice);
-    expect(onClose).not.toHaveBeenCalled();
-    expect(onSaved).not.toHaveBeenCalled();
+    expect(view.onClose).not.toHaveBeenCalled();
+    expect(view.saved).toEqual([]);
     expect(await readFile(file, "utf8")).toBe(before);
 
     view.press(ENTER);
     view.press(KEYS.down);
     view.press(ENTER);
     await vi.waitFor(
-      () => expect(onSaved).toHaveBeenCalledWith(expect.objectContaining({ subagentExecution: "foreground" })),
+      () => expect(view.saved).toContainEqual(expect.objectContaining({ subagentExecution: "foreground" })),
       patient,
     );
     expect(view.screen()).toMatch(valueRow("Foreground"));

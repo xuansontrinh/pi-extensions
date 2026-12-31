@@ -22,6 +22,7 @@ export const SECRET_THOUGHT = "PRIVATE-THOUGHT";
 export const KEYS = {
   up: "\x1b[A",
   down: "\x1b[B",
+  altDown: "\x1b[1;3B",
   right: "\x1b[C",
   left: "\x1b[D",
   pageUp: "\x1b[5~",

@@ -58,7 +58,7 @@ it("does not repeat the background move when Kitty reports Alt+Down release", su
     await waitForStartedTasks(runs, 1);
     runs[0]!.options.onStart?.();
     await vi.waitFor(() => expect(pi.screen()).toContain("Background all"), patient);
-    pi.press("\x1b[1;3B");
+    pi.press(KEYS.altDown);
     pi.press("\x1b[1;3:3B");
     await within(turn, "moving the running review");
     await vi.waitFor(() => expect(pi.screen()).toContain("Moved to background · #1"), patient);
