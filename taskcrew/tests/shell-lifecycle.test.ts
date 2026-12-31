@@ -68,7 +68,7 @@ it.each(["true", 1, null, {}, "on"])("does not coerce %j to managed command enab
   );
 });
 
-it("reads trusted On with no delay and can save the delay independently", async () => {
+it("reads trusted On with no delay and can save the delay independently", suiteTimeout, async () => {
   const home = await shellHome();
   await expect(readConfig(home)).resolves.toMatchObject({ commands: { enabled: true, autoBackgroundSeconds: "off" } });
   await saveConfig({ ...home, change: { commands: { autoBackgroundSeconds: 30 } } });

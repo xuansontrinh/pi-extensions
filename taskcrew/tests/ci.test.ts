@@ -22,7 +22,7 @@ interface Job {
   "timeout-minutes"?: number;
   permissions?: Record<string, string> | string;
   defaults?: { run?: { "working-directory"?: string } };
-  strategy?: { matrix?: { os?: string[]; include?: { os?: string }[] } };
+  strategy?: { matrix?: { os?: string[]; include?: { os?: string; shard?: string }[] } };
   steps?: Step[];
 }
 
@@ -227,7 +227,21 @@ describe("TaskCrew GitHub Actions workflow", () => {
         (platform) => {
           expect(runSteps(event, platform, /\bnpm\b.*\bci\b/)).not.toHaveLength(0);
           expect(runSteps(event, platform, /\bnpm\b.*\brun typecheck\b/)).not.toHaveLength(0);
-          expect(runSteps(event, platform, fullTest)).not.toHaveLength(0);
+          if (platform === "Linux") {
+            expect(runSteps(event, platform, fullTest)).not.toHaveLength(0);
+          } else {
+            const windows = jobs
+              .filter((job) => selected(job.if, event))
+              .flatMap((job) => job.strategy?.matrix?.include ?? [])
+              .filter(({ os }) => os?.startsWith("windows"));
+            const count = windows.length;
+            expect(count).toBeGreaterThan(1);
+            expect(windows.map(({ shard }) => shard).sort()).toEqual(
+              Array.from({ length: count }, (_, i) => `${i + 1}/${count}`).sort(),
+            );
+            const sharded = /^npm --prefix taskcrew test -- --shard=\$\{\{ matrix\.shard \}\} --maxWorkers=2$/;
+            expect(runSteps(event, platform, sharded)).toHaveLength(count);
+          }
         },
       );
 

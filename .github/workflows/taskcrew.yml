@@ -40,13 +40,19 @@ concurrency:
 jobs:
   test:
     if: github.event_name != 'workflow_dispatch' || !inputs.windows_diagnostics
-    name: test (${{ matrix.os }})
+    name: test (${{ matrix.os }}${{ matrix.shard && format(', {0}', matrix.shard) || '' }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+          # Spread PowerShell and child-process tests across runners rather than competing on one host.
+          - { os: windows-latest, shard: 1/4 }
+          - { os: windows-latest, shard: 2/4 }
+          - { os: windows-latest, shard: 3/4 }
+          - { os: windows-latest, shard: 4/4 }
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -56,7 +62,10 @@ jobs:
           cache-dependency-path: taskcrew/package-lock.json
       - run: npm --prefix taskcrew ci
       - run: npm --prefix taskcrew run typecheck
-      - run: npm --prefix taskcrew test
+      - if: runner.os == 'Linux'
+        run: npm --prefix taskcrew test
+      - if: runner.os == 'Windows'
+        run: npm --prefix taskcrew test -- --shard=${{ matrix.shard }} --maxWorkers=2
 
   format:
     if: github.event_name != 'workflow_dispatch' || !inputs.windows_diagnostics

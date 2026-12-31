@@ -10,6 +10,7 @@ import { powershellPath } from "../src/process-ownership.js";
 import { ENTER } from "./support/activity.js";
 import { closeSettings, openToEveryone, ownDirOf, settingsOf } from "./support/history.js";
 import { KEYS, patient } from "./support/inspection.js";
+import { suiteTimeout } from "./support/ownership.js";
 import {
   canDenyAccess,
   denyAccess,
@@ -260,7 +261,7 @@ describe("saveConfig", () => {
   });
 });
 
-describe("the settings panel", () => {
+describe("the settings panel", suiteTimeout, () => {
   it("keeps both execution choices usable in eight rows without saving the current choice again", async () => {
     const { agentDir } = await settingsHome({ subagentExecution: "foreground" });
     const { loaded, press, screen, saved } = openPanel(agentDir, { width: 60, height: 8 });
@@ -270,7 +271,10 @@ describe("the settings panel", () => {
     press(ENTER, ENTER, KEYS.up);
     expect(screen()).toMatch(/› Background/);
     press(ENTER);
-    await vi.waitFor(() => expect(saved.map(({ subagentExecution }) => subagentExecution)).toEqual(["background"]));
+    await vi.waitFor(
+      () => expect(saved.map(({ subagentExecution }) => subagentExecution)).toEqual(["background"]),
+      patient,
+    );
     expect(savedIn(agentDir)).toEqual({ subagentExecution: "background" });
   });
 
