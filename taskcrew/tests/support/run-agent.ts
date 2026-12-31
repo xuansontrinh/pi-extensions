@@ -34,8 +34,20 @@ export const fakeHistorySession = () => ({
   complete: vi.fn(async () => {}),
 });
 
+function startTrackedRun(standIn: Pick<StandIn, "dir" | "pi">, overrides: Omit<Partial<RunOptions>, "signal"> = {}) {
+  const controller = new AbortController();
+  const running = runAgent(runOptions(standIn, { ...overrides, signal: controller.signal }));
+  // A test timeout can interrupt startup before the child records its pid. Drain the run before removing its directory.
+  void running.catch(() => undefined);
+  onTestFinished(async () => {
+    controller.abort();
+    await running;
+  });
+  return { running, abort: () => controller.abort() };
+}
+
 export async function runToEnd(steps: Step[]) {
-  return runAgent(runOptions(await standInPi(steps)));
+  return startTrackedRun(await standInPi(steps)).running;
 }
 
 /** Starts a run whose child has a `ready` step, and returns once the child has reached it. */
@@ -43,15 +55,9 @@ export async function startUntilReady(
   standIn: Pick<StandIn, "dir" | "pi" | "readyFile">,
   overrides: Omit<Partial<RunOptions>, "signal"> = {},
 ) {
-  const controller = new AbortController();
-  const running = runAgent(runOptions(standIn, { ...overrides, signal: controller.signal }));
-  // Only the runner knows a child that has not recorded its pid yet, so wait until it has stopped that child.
-  onTestFinished(async () => {
-    controller.abort();
-    await running;
-  });
+  const run = startTrackedRun(standIn, overrides);
   await vi.waitFor(() => expect(existsSync(standIn.readyFile)).toBe(true), { timeout: 10_000, interval: 5 });
-  return { running, abort: () => controller.abort() };
+  return run;
 }
 
 export async function cancelOnceReady(standIn: StandIn) {

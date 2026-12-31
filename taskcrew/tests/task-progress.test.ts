@@ -1934,7 +1934,7 @@ it.each([
   ["a new ID", "call-1", "call-2"],
   ["the ID of a finished call", "call-1", "call-1"],
 ])("shows in the row of a call with %s that never ran why it did not", async (_name, finished, id) => {
-  const home = await scoutHome();
+  const home = await scoutHome({ subagentExecution: "foreground" });
   const sessionManager = SessionManager.inMemory(home.cwd);
   sessionManager.appendMessage({ role: "user", content: "Delegate the work.", timestamp: NOW });
   sessionManager.appendMessage(

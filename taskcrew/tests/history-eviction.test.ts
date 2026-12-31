@@ -19,7 +19,12 @@ const withoutPosition = (screen: string) => screen.replace(/ +Task \d+ of \d+/, 
 
 async function openWithRoom({ history }: { history: boolean }) {
   const { pi, resume } = await openSavedPi({ extensions: [redactFirst] });
-  const settings = { maxBatchSize: 100, maxConcurrency: 101, history: { enabled: history } };
+  const settings = {
+    maxBatchSize: 100,
+    maxConcurrency: 101,
+    history: { enabled: history },
+    subagentExecution: "foreground",
+  };
   await writeFileIn(getAgentDir(), "taskcrew/settings.json", JSON.stringify(settings));
   return { pi, resume };
 }

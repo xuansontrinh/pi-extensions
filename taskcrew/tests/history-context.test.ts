@@ -11,6 +11,7 @@ import { filesContaining } from "./support/files-containing.js";
 import { historyDirOf } from "./support/history.js";
 import { KEYS } from "./support/inspection.js";
 import { localPi, localReply, messageText, type ModelRequest } from "./support/local-pi.js";
+import { writeSettings } from "./support/settings.js";
 import { writeFileIn } from "./support/temp-dir.js";
 
 vi.mock("../src/runner.js");
@@ -75,7 +76,7 @@ it("saving and inspecting child history changes no model request, neither live n
 
   /** Returns every request of a conversation that goes on after the delegation and once more after a resume. */
   async function converse({ inspected }: { inspected: boolean }) {
-    await writeFileIn(agentDir, "taskcrew/settings.json", JSON.stringify({ history: { enabled: inspected } }));
+    await writeSettings(agentDir, { history: { enabled: inspected }, subagentExecution: "foreground" });
     const sessionManager = SessionManager.create(dir, join(agentDir, "sessions"));
     const pi = await open(sessionManager);
     await pi.runtime.session.prompt(DELEGATE);

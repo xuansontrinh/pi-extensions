@@ -24,7 +24,7 @@ import { withPendingWork } from "./support/temp-dir.js";
 vi.mock("../src/runner.js");
 
 async function configuredSession(maxConcurrency: number) {
-  const home = await delegationHome({ maxConcurrency });
+  const home = await delegationHome({ maxConcurrency, subagentExecution: "foreground" });
   await writeAgent(globalAgentsDir(home), "scout");
   const ctx = toolContext(home.cwd);
   const extension = await loadExtension();
@@ -155,7 +155,7 @@ it(
       }),
     ).rejects.toBe(failure);
 
-    expect(settingsAtSettlement).toEqual({ maxConcurrency: 1 });
+    expect(settingsAtSettlement).toEqual({ maxConcurrency: 1, subagentExecution: "foreground" });
     expect(runs[0]?.options.signal?.aborted).toBe(true);
     expect(startedTasks(runs)).toEqual(["running"]);
   },

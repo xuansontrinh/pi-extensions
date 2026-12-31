@@ -15,7 +15,6 @@ import {
 } from "./support/display.js";
 import { KEYS, scoutHome } from "./support/inspection.js";
 import { statusIn } from "./support/outcomes.js";
-import { writeFileIn } from "./support/temp-dir.js";
 
 vi.mock("../src/runner.js");
 
@@ -91,8 +90,7 @@ describe("live progress", { timeout: 20_000 }, () => {
   });
 
   it("follows each call from queued to running to finished", async () => {
-    const home = await scoutHome();
-    await writeFileIn(home.agentDir, "taskcrew/settings.json", JSON.stringify({ maxConcurrency: 1 }));
+    const home = await scoutHome({ maxConcurrency: 1, subagentExecution: "foreground" });
     const pi = await openPi(home);
     await pi.delegate([scout("Review auth"), scout("Review billing")], 1);
     dispatchRuns(pi);

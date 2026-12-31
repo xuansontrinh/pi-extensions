@@ -13,7 +13,7 @@ import {
   type createCommandOutput,
 } from "./command-output.js";
 import { completionText, crewMetrics } from "./renderer.js";
-import type { ToolResult } from "./tool.js";
+import { BACKGROUND_GUIDANCE, type ToolResult } from "./tool.js";
 import {
   COMPLETION_ENTRY,
   COMPLETION_MESSAGE,
@@ -30,7 +30,15 @@ import {
   type CrewCompletionEvidence,
   type TaskOrigin,
 } from "./transcript.js";
-import { describeCall, digestOf, failureHeading, outcomesOf, REPLY_WITHHELD, tryRead } from "./verification.js";
+import {
+  describeCall,
+  digestOf,
+  failureHeading,
+  matchesBackgroundReceipt,
+  outcomesOf,
+  REPLY_WITHHELD,
+  tryRead,
+} from "./verification.js";
 
 interface CrewCompletion {
   kind: "agent";
@@ -147,6 +155,12 @@ interface PendingCompletion {
   completion: Completion;
 }
 
+interface Acknowledgement {
+  origin: TaskOrigin;
+  text: string;
+  result: Extract<ContextEvent["messages"][number], { role: "toolResult" }>;
+}
+
 export function sessionIdle(ctx: ExtensionContext): boolean | undefined {
   try {
     return ctx.isIdle();
@@ -167,6 +181,7 @@ export function createCompletionDelivery(
   requestWake: (wake: (ctx: ExtensionCommandContext) => Promise<void>) => void,
 ) {
   let pending: PendingCompletion[] = [];
+  let acknowledgements: Acknowledgement[] = [];
   let timer: ReturnType<typeof setTimeout> | undefined;
   let closed = signal.aborted;
   const originals = new Map<string, { sessionId: string; content: ReturnType<typeof completionMessage>["original"] }>();
@@ -175,6 +190,7 @@ export function createCompletionDelivery(
     closed = true;
     clearTimeout(timer);
     pending = [];
+    acknowledgements = [];
     originals.clear();
   }
   signal.addEventListener("abort", close, { once: true });
@@ -228,7 +244,10 @@ export function createCompletionDelivery(
       if (idleState(ctx) !== undefined) requestWake(flush);
     }, GROUP_DELAY_MS);
   }
-  pi.on("agent_settled", schedule);
+  pi.on("agent_settled", (event, ctx) => {
+    acknowledgements = [];
+    schedule(event, ctx);
+  });
   pi.on("session_tree", schedule);
   pi.on("session_compact", schedule);
   pi.on("session_compact_failed", schedule);
@@ -257,8 +276,45 @@ export function createCompletionDelivery(
   }
 
   pi.on("context_with_system", ({ messages }, { sessionManager }) => {
-    if (closed || !messages.some((message) => message.role === "custom")) return;
-    const projected = messages.map(projectCompletions(sessionManager.getBranch(), sessionManager.getSessionId()));
+    if (closed) return;
+    const projected = messages.some((message) => message.role === "custom")
+      ? messages.map(projectCompletions(sessionManager.getBranch(), sessionManager.getSessionId()))
+      : messages;
+    if (acknowledgements.length > 0) {
+      const latestReply = messages.findLastIndex((message) => message.role === "assistant");
+      const acknowledged = messages
+        .slice(latestReply + 1)
+        .some(
+          (message) =>
+            message.role === "toolResult" &&
+            acknowledgements.some(
+              ({ origin, text, result }) =>
+                tryRead(
+                  () =>
+                    message.toolName === result.toolName &&
+                    message.toolCallId === result.toolCallId &&
+                    message.timestamp === result.timestamp,
+                ) &&
+                matchesBackgroundReceipt(message, text) &&
+                onTaskOrigin(origin, sessionManager),
+            ),
+        );
+      if (acknowledged) {
+        // A forced system prompt would replace a system-message reminder after this hook.
+        return {
+          messages: [
+            ...projected,
+            {
+              role: "custom",
+              customType: "taskcrew-background-reminder",
+              content: `TaskCrew background acknowledgement: ${BACKGROUND_GUIDANCE}`,
+              display: false,
+              timestamp: Date.now(),
+            },
+          ],
+        };
+      }
+    }
     if (projected.some((message, index) => message !== messages[index])) return { messages: projected };
   });
 
@@ -301,6 +357,9 @@ export function createCompletionDelivery(
   });
 
   return {
+    remindAfter(receipts: Acknowledgement[]) {
+      if (!closed) acknowledgements = receipts.filter(({ result, text }) => matchesBackgroundReceipt(result, text));
+    },
     deliver(ctx: ExtensionContext, origin: TaskOrigin, completion: Completion) {
       if (closed) return;
       pending.push({ origin, completion });

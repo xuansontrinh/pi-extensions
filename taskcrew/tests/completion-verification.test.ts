@@ -1,6 +1,11 @@
 import { join } from "node:path";
-import { fauxAssistantMessage, fauxToolCall, type TranscriptContext } from "@earendil-works/pi-ai";
-import { SessionManager, type ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import {
+  fauxAssistantMessage,
+  fauxToolCall,
+  getCurrentSystemPrompt,
+  type TranscriptContext,
+} from "@earendil-works/pi-ai";
+import { SessionManager, type ContextEvent, type ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { expect, it, onTestFinished, vi } from "vitest";
 import * as processOwnership from "../src/process-ownership.js";
 import { COMPLETION_MESSAGE, describeNumbers, NUMBERS_ENTRY, savedTasks } from "../src/transcript.js";
@@ -16,6 +21,12 @@ import {
   waitForCompletion,
 } from "./support/background-conversation.js";
 import {
+  addedRequestText,
+  expectBackgroundGuidance,
+  expectNoBackgroundReminder,
+  providerToolResult,
+} from "./support/background-guidance.js";
+import {
   completed,
   delegationHome,
   failed,
@@ -26,6 +37,7 @@ import {
 } from "./support/delegation.js";
 import { PARENT_REPLY, scout } from "./support/display.js";
 import { KEYS, scoutHome } from "./support/inspection.js";
+import { withUnreadable } from "./support/outcomes.js";
 import { suiteTimeout } from "./support/ownership.js";
 import { patient } from "./support/readiness.js";
 import { saveChild } from "./support/saved-child.js";
@@ -34,6 +46,113 @@ import { within } from "./support/task-lifecycle.js";
 import { withPendingWork, writeFileIn } from "./support/temp-dir.js";
 
 vi.mock("../src/runner.js");
+
+it.each(["intact", "changed by a context hook"] as const)(
+  "checks requests with a forced system prompt when the acknowledgement is %s",
+  suiteTimeout,
+  async (receipt) => {
+    const systemPrompt = "Use the project glossary.";
+    const instructions: ExtensionFactory = (pi) => {
+      pi.on("before_agent_start", () => ({ systemPrompt }));
+      if (receipt !== "intact") {
+        pi.on("context", ({ messages }) => ({
+          messages: messages.map((message) =>
+            message.role === "toolResult" && message.toolName === "subagent"
+              ? {
+                  ...message,
+                  content: [{ type: "text", text: '{"background":true,"tasks":[{"number":1,"status":"completed"}]}' }],
+                }
+              : message,
+          ),
+        }));
+      }
+    };
+    const pi = await shellSession(await scoutHome(), { after: [instructions] });
+    const runs = holdRuns();
+    await pi.prompt();
+    await withPendingWork(async (track) => {
+      const call = fauxToolCall("subagent", { ...scout("Check independently."), background: true }, { id: "review" });
+      await track(pi.prompt(call), pi.close);
+      await waitForStartedTasks(runs, 1);
+      const [before, after] = pi.requests;
+      expect(getCurrentSystemPrompt(after!.messages)).toBe(systemPrompt);
+      const added = addedRequestText(before!, after!);
+      if (receipt === "intact") {
+        expectBackgroundGuidance(added, "reminder with a forced system prompt");
+      } else {
+        expect(providerToolResult(after!, "review").content).toMatchObject([
+          { text: expect.stringContaining('"completed"') },
+        ]);
+        expectNoBackgroundReminder(added);
+      }
+
+      await track(pi.prompt(), pi.close);
+      expectNoBackgroundReminder(addedRequestText(before!, pi.requests.at(-1)!));
+    });
+  },
+);
+
+it.each([
+  ["turn_end", "toolCallId"],
+  ["turn_end", "isError"],
+  ["context_with_system", "timestamp"],
+  ["context_with_system", "content"],
+] as const)(
+  "continues without a reminder when %s sees a background acknowledgement with unreadable %s",
+  suiteTimeout,
+  async (hook, path) => {
+    type Message = ContextEvent["messages"][number];
+    const originals = new WeakMap<Message, Message>();
+    let restoreResult: (() => void) | undefined;
+    const damage: ExtensionFactory = (pi) => {
+      if (hook === "turn_end") {
+        pi.on(hook, ({ toolResults }) => {
+          const result = toolResults[0];
+          if (!result) return;
+          toolResults[0] = withUnreadable(result, path);
+          restoreResult = () => (toolResults[0] = result);
+        });
+      } else {
+        pi.on(hook, ({ messages }) => ({
+          messages: messages.map((message) => {
+            if (message.role !== "toolResult") return message;
+            const changed = withUnreadable(message, path);
+            originals.set(changed, message);
+            return changed;
+          }),
+        }));
+      }
+    };
+    const restore: ExtensionFactory = (pi) => {
+      pi.on("turn_end", () => {
+        restoreResult?.();
+        restoreResult = undefined;
+      });
+      pi.on("context_with_system", ({ messages }) => ({
+        messages: messages.map((message) => originals.get(message) ?? message),
+      }));
+    };
+    const pi = await shellSession(await scoutHome({ subagentExecution: "background" }), {
+      mode: "rpc",
+      before: [damage],
+      after: [restore],
+    });
+    const onError = vi.fn();
+    await pi.session.bindExtensions({ onError });
+    holdRuns();
+    await pi.prompt();
+    await withPendingWork(async (track) => {
+      const call = fauxToolCall("subagent", scout("Check independently."), { id: "review" });
+      await within(track(pi.prompt(call), pi.close), "the request after the synthetic acknowledgement");
+      const [before, after] = pi.requests;
+      expect(providerToolResult(after!, "review").content).toMatchObject([
+        { text: expect.stringContaining('"background":true') },
+      ]);
+      expectNoBackgroundReminder(addedRequestText(before!, after!));
+      expect(onError).not.toHaveBeenCalled();
+    });
+  },
+);
 
 it(
   "decodes safe saved batch replies but withholds them after filtering, edits or task number conflicts",

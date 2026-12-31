@@ -31,7 +31,7 @@ import { withPendingWork, writeFileIn } from "./support/temp-dir.js";
 vi.mock("../src/runner.js");
 
 async function session(config?: Partial<SubagentConfig>) {
-  const home = await delegationHome(config);
+  const home = await delegationHome({ subagentExecution: "foreground", ...config });
   await writeAgent(globalAgentsDir(home), "scout");
   await writeProjectAgent(home, "local");
   const extension = await loadExtension();
@@ -447,7 +447,10 @@ describe("a call waiting for project agent approval", () => {
 it.each(["started", "moved"] as const)(
   "keeps a %s background batch running when its caller is interrupted",
   async (departure) => {
-    const home = await delegationHome({ maxConcurrency: 1 });
+    const home = await delegationHome({
+      maxConcurrency: 1,
+      subagentExecution: departure === "started" ? "background" : "foreground",
+    });
     await writeAgent(globalAgentsDir(home), "scout");
     const { tool, ctx, lifecycle } = await managedCrewSession(home);
     const caller = new AbortController();

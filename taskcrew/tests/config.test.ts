@@ -28,6 +28,7 @@ describe("loadConfig", () => {
       expect(await loadConfig({ agentDir })).toEqual({
         maxConcurrency: 4,
         maxBatchSize: 8,
+        subagentExecution: "background",
         history: { enabled: false, retentionDays: 14 },
         board: { mode: "compact", maxTasks: "auto", order: "active" },
         commands: { enabled: false, autoBackgroundSeconds: "off" },

@@ -19,16 +19,27 @@ export const exitsDuringCleanup: Step[] = [
  * only `.exe` files, so there the tool is a copy of node and the preload, loaded through NODE_OPTIONS, ignores every
  * other node process.
  */
-export async function stubTerminationTool(outcome: "succeeds" | "fails", finishedFile: string): Promise<void> {
+export async function stubTerminationTool(
+  outcome: "succeeds" | "fails",
+  finishedFile: string,
+  afterExitFile?: string,
+): Promise<void> {
   const windows = process.platform === "win32";
   const dir = await makeTempDir();
   const preload = await writeFileIn(
     dir,
     "slow-termination-tool.mjs",
-    `import { writeFileSync } from "node:fs";
+    `import { existsSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 if (${windows ? 'basename(process.execPath).toLowerCase() === "taskkill.exe"' : "true"}) {
-  await new Promise((resolve) => setTimeout(resolve, 1000));
+  const afterExit = ${JSON.stringify(afterExitFile)};
+  if (afterExit) {
+    const deadline = AbortSignal.timeout(2000);
+    while (!existsSync(afterExit)) await delay(10, undefined, { signal: deadline });
+  } else {
+    await delay(1000);
+  }
   writeFileSync(${JSON.stringify(finishedFile)}, "");
   process.exit(${outcome === "succeeds" ? 0 : 1});
 }

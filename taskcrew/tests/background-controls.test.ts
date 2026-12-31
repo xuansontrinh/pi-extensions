@@ -17,20 +17,26 @@ import { gate, scout } from "./support/display.js";
 import { KEYS } from "./support/inspection.js";
 import { suiteTimeout } from "./support/ownership.js";
 import { patient } from "./support/readiness.js";
-import { approvalDialog, expectReceipt, heldCommand, shellHome, shellSession } from "./support/shell-session.js";
+import {
+  approvalDialog,
+  expectReceipt,
+  heldCommand,
+  managedCommands,
+  shellHome,
+  shellSession,
+} from "./support/shell-session.js";
 import { within } from "./support/task-lifecycle.js";
 import { withPendingWork } from "./support/temp-dir.js";
 
 vi.mock("../src/runner.js");
 
-const ALT_DOWN = "\x1b[1;3B";
 const first = "Review cart";
 const second = "Review totals";
 const batch = { tasks: [first, second].map(scout) };
 const selectedTask = (screen: string) => /^ *[›❯] +(#\d+)\b/m.exec(screen)?.[1];
 
-async function crewPi() {
-  const home = await shellHome({});
+async function crewPi(subagentExecution: "background" | "foreground" = "background") {
+  const home = await shellHome({ subagentExecution });
   await writeAgent(globalAgentsDir(home), "scout");
   return shellSession(home);
 }
@@ -39,7 +45,7 @@ it.each(["crew trust", "Pi extension decision", "unrelated tool"] as const)(
   "moves eligible crew and command calls with Alt+Down and reports a remaining %s blocker",
   suiteTimeout,
   async (blocker) => {
-    const home = await shellHome();
+    const home = await shellHome({ ...managedCommands, subagentExecution: "foreground" });
     await writeAgent(globalAgentsDir(home), "scout");
     if (blocker === "crew trust") await writeProjectAgent(home, "local");
     const pending = gate();
@@ -98,7 +104,7 @@ it.each(["crew trust", "Pi extension decision", "unrelated tool"] as const)(
       await vi.waitFor(async () => expect(await readFile(join(home.cwd, "running"), "utf8")).toBe("ready"), patient);
       expect(confirm).toHaveBeenCalledTimes(blocker === "unrelated tool" ? 0 : 1);
 
-      pi.press(ALT_DOWN);
+      pi.press(KEYS.altDown);
 
       const receipts = await Promise.all([pi.result("crew"), pi.result("work")]);
       const numbers = receipts.map((receipt) => expectReceipt(receipt));
@@ -124,7 +130,7 @@ it.each(["list", "inspector"] as const)(
   "shows batch scope for B and cancels just the confirmed member from the %s",
   suiteTimeout,
   async (surface) => {
-    const pi = await crewPi();
+    const pi = await crewPi("foreground");
     const runs = holdRuns();
     await withPendingWork(async (track) => {
       const turn = track(pi.prompt(fauxToolCall("subagent", batch, { id: "batch" })), () => pi.session.abort());

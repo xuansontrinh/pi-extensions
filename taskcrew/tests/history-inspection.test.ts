@@ -12,7 +12,7 @@ import { answerTo, openSavedPi, scout, sharingId, type Pi } from "./support/disp
 import { closeView, numbersIn, openList, openTask, press } from "./support/history-view.js";
 import { DAY_MS, historyDirOf, ownDirOf, recordOf } from "./support/history.js";
 import { KEYS, patient, SECRET_THOUGHT } from "./support/inspection.js";
-import { writeFileIn } from "./support/temp-dir.js";
+import { writeSettings } from "./support/settings.js";
 
 vi.mock("../src/runner.js");
 
@@ -33,7 +33,7 @@ afterEach(() => {
 });
 
 const saveHistory = (enabled: boolean) =>
-  writeFileIn(getAgentDir(), "taskcrew/settings.json", JSON.stringify({ history: { enabled } }));
+  writeSettings(getAgentDir(), { history: { enabled }, subagentExecution: "foreground" });
 
 /** The screen has room for a long activity log. */
 async function openWithHistory() {

@@ -166,7 +166,7 @@ it("starts the task clock only after admission to the shared package cache", asy
   });
   const tool = createSubagentTool({
     agentDir: home.agentDir,
-    config: DEFAULT_CONFIG,
+    config: { ...DEFAULT_CONFIG, subagentExecution: "foreground" },
     scheduler: createScheduler({ maxConcurrency: 2 }),
   });
   const result = tool.execute(

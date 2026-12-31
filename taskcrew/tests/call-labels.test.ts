@@ -304,7 +304,7 @@ it.each([false, true])(
 );
 
 it("acknowledges the whole moved batch in its original order", suiteTimeout, async () => {
-  const pi = await shellSession(await scoutHome());
+  const pi = await shellSession(await scoutHome({ subagentExecution: "foreground" }));
   const runs = holdRuns();
   await withPendingWork(async (track) => {
     const tasks = [scout("Review cart"), scout("Review totals")];
@@ -350,7 +350,7 @@ it("the updates that Pi passes on name the tool that a task uses, but not the fi
   expect(JSON.stringify(updates)).not.toContain("login.ts");
 });
 
-it("a task keeps its number for good if Pi is killed while the task runs", async () => {
+it("a task keeps its number for good if Pi is killed while the task runs", suiteTimeout, async () => {
   const { pi, file, resume } = await openSavedPi();
   await pi.delegate([scout("Review auth")]);
   const saved = await readFile(file);
@@ -365,6 +365,5 @@ it("a task keeps its number for good if Pi is killed while the task runs", async
   expect(await labels(resumed)).toEqual(["Crew member scout #1", "Preparing crew member scout #2"]);
 
   resumed.command("/taskcrew");
-  await resumed.settle();
-  expect(resumed.screen()).toContain("Task 1 of 1 · #2");
+  await vi.waitFor(() => expect(resumed.screen()).toContain("Task 1 of 1 · #2"), patient);
 });

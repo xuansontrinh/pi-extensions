@@ -29,11 +29,14 @@ export interface CommandSettings {
 export const BACKGROUND_SHORTCUTS = ["alt+down", "ctrl+alt+b", "off"] as const;
 export type BackgroundShortcut = (typeof BACKGROUND_SHORTCUTS)[number];
 
+export const SUBAGENT_EXECUTIONS = ["background", "foreground"] as const;
+
 export interface SubagentConfig {
   commands: CommandSettings;
   backgroundShortcut: BackgroundShortcut;
   maxConcurrency: number;
   maxBatchSize: number;
+  subagentExecution: (typeof SUBAGENT_EXECUTIONS)[number];
   history: {
     /** Whether the children of a persistent parent save their sessions. */
     enabled: boolean;

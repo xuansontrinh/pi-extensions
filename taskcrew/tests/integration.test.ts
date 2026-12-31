@@ -48,7 +48,7 @@ describe("loading through Pi", () => {
 
 describe("delegating to an externally supplied role", () => {
   async function delegate(reply: string) {
-    const home = await delegationHome();
+    const home = await delegationHome({ subagentExecution: "foreground" });
     await writeAgent(globalAgentsDir(home), "quokka-surveyor");
     const children = await liveChildren({ reply, released: true });
     const pi = await loadFromPi(home);

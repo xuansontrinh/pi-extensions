@@ -27,7 +27,7 @@ const answers = tasks.map(answerTo);
 const lines = Array.from({ length: 80 }, (_, index) => `Earlier line ${index + 10}`);
 
 async function delegateMidConversation(size: typeof LARGE) {
-  const pi = await openPi(await scoutHome(), { size });
+  const pi = await openPi(await scoutHome({ subagentExecution: "foreground" }), { size });
   await pi.note(...lines.slice(0, 40));
   await pi.delegate([{ tasks: tasks.slice(0, 2).map(scout) }, ...tasks.slice(2).map(scout)], 4);
   dispatchRuns(pi);
@@ -51,7 +51,7 @@ async function expectGroupedAnswers(pi: Pi) {
 
 describe("terminal scrollback in regular mode", { timeout: 20_000 }, () => {
   it("keeps a late dispatch out of scrollback until a taller viewport redraws the original row", async () => {
-    const pi = await openPi(await scoutHome(), { size: SMALL });
+    const pi = await openPi(await scoutHome({ subagentExecution: "foreground" }), { size: SMALL });
     pi.hideSpinner();
     await pi.delegate([scout("Review auth")]);
     await pi.note(...lines.slice(0, 10));

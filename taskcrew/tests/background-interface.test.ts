@@ -27,6 +27,7 @@ import {
   confirmManagedCommands,
   expectReceipt,
   heldCommand,
+  managedCommands,
   shellHome,
   shellSession,
 } from "./support/shell-session.js";
@@ -341,7 +342,7 @@ it.each(dimensions)(
   "keeps running tasks on the board and list across real turns and displays one compact mixed completion at $width columns in $palette",
   suiteTimeout,
   async (size) => {
-    const home = await shellHome();
+    const home = await shellHome({ ...managedCommands, subagentExecution: "foreground" });
     await writeAgent(globalAgentsDir(home), "scout");
     const observed = observeConversation();
     const pi = await displayPi(home, size, [observed.extension]);
@@ -357,11 +358,7 @@ it.each(dimensions)(
       const turn = track(
         pi.prompt(
           fauxToolCall("subagent", { ...scout("Review cart."), title: "Review cart" }),
-          fauxToolCall(
-            "subagent",
-            { ...scout("Review totals."), title: "Review totals", background: true },
-            { id: "totals" },
-          ),
+          fauxToolCall("subagent", { ...scout("Review totals."), title: "Review totals" }, { id: "totals" }),
           fauxToolCall(
             "taskcrew_command",
             { command: work.command, timeout: 75, background: true },
@@ -375,14 +372,15 @@ it.each(dimensions)(
       );
       await waitForStartedTasks(runs, 2);
       for (const run of runs) run.options.onStart?.();
-      const totals = await pi.result("totals");
-      expect(totals.isError, totals.text).toBe(false);
-      const acknowledgement = JSON.parse(totals.text);
-      expect(acknowledgement).toMatchObject({
-        background: true,
-        tasks: [{ number: expect.any(Number), status: expect.stringMatching(/^(queued|running)$/) }],
-      });
-      const crewNumber: number = acknowledgement.tasks[0].number;
+      const move = track(pi.session.prompt("/taskcrew"), pi.close);
+      await vi.waitFor(() => expect(pi.screen()).toMatch(/^← Conversation\b/m));
+      const selectedTotals = /^ *[›❯] +#\d+\b[^\n]*Review totals/m;
+      if (!selectedTotals.test(pi.screen())) pi.press(KEYS.down);
+      await vi.waitFor(() => expect(pi.screen()).toMatch(selectedTotals));
+      pi.press("b");
+      const crewNumber = expectReceipt(await pi.result("totals"));
+      pi.press(KEYS.escape);
+      await within(move, "returning after moving the totals review");
       const commandNumber = expectReceipt(await pi.result("checkout"));
       expect(crewNumber).not.toBe(commandNumber);
       const final = track(pi.lifecycle.wait(commandNumber), work.release);

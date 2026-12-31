@@ -127,7 +127,7 @@ describe("opting in to child history", slow, () => {
     }
     await writeFileIn(home.agentDir, "subagents.json", JSON.stringify(enabled));
 
-    expect(JSON.parse((await home.delegateOnce(batch("First"))).text)).toEqual(completedBatch("First"));
+    await home.delegateBackgroundOnce(batch("First"));
     expect(home.childSessions()).toEqual([]);
 
     await home.configure(enabled);

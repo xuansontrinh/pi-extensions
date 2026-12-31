@@ -125,6 +125,7 @@ interface StartedCall {
   hasResult: boolean;
   isBackground?: boolean;
   startedInBackground?: boolean;
+  acknowledgement?: { origin: TaskOrigin; text: string };
   /** Whether the inspector has the result that Pi saved. */
   isFinalized: boolean;
 }
@@ -298,6 +299,10 @@ export default function subagentExtension(
       if (args) dispatches.set(args, { numbers: [number], command: task.task, background: task.mode === "background" });
       currentRun = startedCalls;
       return call.place;
+    },
+    recordReceipt(input, origin, text) {
+      const call = callsByInput.get(input);
+      if (call) call.acknowledgement = { origin, text };
     },
     renderCall(args, theme, { state, argsComplete }) {
       return {
@@ -615,7 +620,10 @@ export default function subagentExtension(
         )
         .then((result) => {
           if (started) started.isRecorded = true;
-          if ("background" in result.details) return result;
+          if ("background" in result.details) {
+            if (started && origin) started.acknowledgement = { origin, text: result.content[0]!.text };
+            return result;
+          }
           // The conversation has no result of a call by another tool, but its tasks can have a saved history.
           if (started || historyIds.size > 0) {
             pi.appendEntry(OUTCOMES_ENTRY, describeOutcomes(started?.place, outcomesOf(result.details)));
@@ -810,7 +818,18 @@ export default function subagentExtension(
     pi.appendEntry(OUTCOMES_ENTRY, describeOutcomes(call.place, describeCall("none", [], message)));
   });
   // Pi has saved the results by then, and other extensions can no longer change them.
-  pi.on("turn_end", ({ entries }, ctx) => {
+  pi.on("turn_end", ({ entries, toolResults }, ctx) => {
+    completions.remindAfter(
+      startedCalls.flatMap(({ acknowledgement, place, toolName, toolCallId }) => {
+        const result = toolResults[place.position];
+        return acknowledgement &&
+          result &&
+          valueIn(result, "toolName") === toolName &&
+          valueIn(result, "toolCallId") === toolCallId
+          ? [{ ...acknowledgement, result }]
+          : [];
+      }),
+    );
     const subagentCalls = startedCalls.filter(({ isSubagent }) => isSubagent);
     startedCalls = [];
     if (subagentCalls.length > 0) {

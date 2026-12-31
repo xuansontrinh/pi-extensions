@@ -297,7 +297,7 @@ it(
       fork(fixture, [home.cwd, home.agentDir, command], { execArgv: [], env: { ...process.env, PI_OFFLINE: "1" } }),
     );
     const exited = once(parent, "exit");
-    const ready = once(parent, "message", { signal: AbortSignal.timeout(8000) });
+    const ready = once(parent, "message", { signal: AbortSignal.timeout(patient.timeout) });
     const [message] = await Promise.race([ready, exited]);
     expect(message, "the live Pi owner wrote the overflow log").toBe("log written");
     const logs = await logFiles(temp);

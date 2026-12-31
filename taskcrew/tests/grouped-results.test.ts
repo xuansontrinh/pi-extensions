@@ -26,7 +26,7 @@ import {
 import { suiteTimeout } from "./support/ownership.js";
 import { patient } from "./support/readiness.js";
 import { resultFor } from "./support/saved-child.js";
-import { shellHome, shellSession } from "./support/shell-session.js";
+import { managedCommands, shellHome, shellSession } from "./support/shell-session.js";
 
 vi.mock("../src/runner.js");
 
@@ -55,7 +55,7 @@ it.each(["Command #1 failed (100 ms, exit code 1).", "Command #2 completed.", "C
 );
 
 it("groups commands around a crew reply in call order without restoring filtered output", suiteTimeout, async () => {
-  const home = await shellHome();
+  const home = await shellHome({ ...managedCommands, subagentExecution: "foreground" });
   await writeAgent(globalAgentsDir(home), "scout");
   answerRuns(() => completed("Review ready"));
   const sessionManager = SessionManager.create(home.cwd, join(home.agentDir, "sessions"));

@@ -345,7 +345,7 @@ it(
   suiteTimeout,
   async () => {
     const home = await scoutHome();
-    await writeSettings(home.agentDir, { backgroundShortcut: "alt+down" });
+    await writeSettings(home.agentDir, { backgroundShortcut: "alt+down", subagentExecution: "foreground" });
     await writeFileIn(
       home.agentDir,
       "keybindings.json",
@@ -359,7 +359,7 @@ it(
       runs[0]!.options.onStart?.();
       for (const key of "Draft cart edits") pi.press(key);
       await vi.waitFor(() => expect(pi.screen()).toMatch(/^Draft cart edits$/m));
-      pi.press("\x1b[1;3B");
+      pi.press(KEYS.altDown);
       await vi.waitFor(() => expect(pi.screen()).toMatch(/^Draft cart edit$/m));
       expect(pi.screen()).not.toMatch(/Moved to background/i);
       expect(pi.lifecycle.inspect(1)).toMatchObject({ status: "running", mode: "foreground" });

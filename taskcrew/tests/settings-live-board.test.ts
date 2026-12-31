@@ -25,7 +25,11 @@ it.each(["ctrl+alt+b", "off", "conflict"])(
         "keybindings.json",
         JSON.stringify({ "tui.editor.deleteCharBackward": "alt+down" }),
       );
-    } else await writeSettings(home.agentDir, { backgroundShortcut: choice });
+    }
+    await writeSettings(home.agentDir, {
+      ...(choice !== "conflict" && { backgroundShortcut: choice }),
+      subagentExecution: "foreground",
+    });
     const pi = await shellSession(home);
     const runs = holdRuns();
     await withPendingWork(async (track) => {
@@ -47,14 +51,14 @@ it.each(["ctrl+alt+b", "off", "conflict"])(
 );
 
 it("does not repeat the background move when Kitty reports Alt+Down release", suiteTimeout, async () => {
-  const pi = await shellSession(await scoutHome());
+  const pi = await shellSession(await scoutHome({ subagentExecution: "foreground" }));
   const runs = holdRuns();
   await withPendingWork(async (track) => {
     const turn = track(pi.prompt(fauxToolCall("subagent", scout("Review totals"))), pi.close);
     await waitForStartedTasks(runs, 1);
     runs[0]!.options.onStart?.();
     await vi.waitFor(() => expect(pi.screen()).toContain("Background all"), patient);
-    pi.press("\x1b[1;3B");
+    pi.press(KEYS.altDown);
     pi.press("\x1b[1;3:3B");
     await within(turn, "moving the running review");
     await vi.waitFor(() => expect(pi.screen()).toContain("Moved to background · #1"), patient);
@@ -68,7 +72,7 @@ it.each(["regular", "fullscreen"] as const)(
   "shows settings alone from the task list and restores the board in %s chat",
   suiteTimeout,
   async (tuiMode) => {
-    const pi = await openPi(await scoutHome(), { tuiMode });
+    const pi = await openPi(await scoutHome({ subagentExecution: "foreground" }), { tuiMode });
     await withPendingWork(async (track) => {
       const started = track(pi.delegate([{ tasks: [scout("Review totals"), scout("Review cart")] }], 2), () => {});
       const turn = track(pi.parentReplied(), () => pi.runtime.session.abort());

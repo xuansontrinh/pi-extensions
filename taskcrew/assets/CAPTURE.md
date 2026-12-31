@@ -16,6 +16,18 @@ pi --agent-dir "$demo_agent_dir" --no-session --use-theme dark -e "$extensions_c
 
 `demo_agent_dir` and `extensions_checkout` are absolute paths to the dedicated profile and this checkout. Install the README's `scout` profile in that directory. Use the editor to opt in via `/taskcrew settings`; keep the original screenshots of Off, the Cancel-first dialog, and the saved value. For a clean unavailable example, start a separate read-only Pi terminal with `--tools read` using the saved On preference. Check that the delay is visible and inactive, then close that terminal. Use a compatible Pi session for everything below.
 
+## Crew member execution
+
+Open `/taskcrew settings`, select **Crew member execution** and press Enter. Capture Background checked, then choose
+Foreground and reopen the picker for the second capture. Compare both against `picker` and `foreground-picker` in
+`generated/review/`. Check that Esc cancels an unconfirmed change. The real panel uses the terminal's theme and Pi's
+actual keybindings, including Ctrl+C when bound.
+
+For the README recording, start a background batch whose two crew members read the demo `cart.ts`. Open the picker and
+choose Foreground while the batch is still running. Return to chat, open the task list and inspect a member, then return
+to chat for the automatic completion. The existing batch keeps its BG markers even though the saved choice changed.
+A scripted model can make these calls repeatable without sending demo data to a provider.
+
 ## Benign command fixture
 
 Create a `cart.ts` with a few lines of fictional checkout logic for the crew to read. In the same directory save `check.cjs`:

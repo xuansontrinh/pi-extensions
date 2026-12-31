@@ -183,6 +183,8 @@ async function processOwner() {
   };
 }
 
+type CrewAssignment = { agent: string; task: string };
+
 interface RpcRecord {
   type: string;
   id?: string;
@@ -202,15 +204,21 @@ export async function historyHome(settings?: Record<string, unknown>) {
       await holds.get(task);
       return replyTo(task);
     }
-    if (request.messages.at(-1)?.role === "tool") return localReply;
+    const prompt = promptOf(request);
+    if (
+      request.messages.at(-1)?.role === "tool" ||
+      /^TaskCrew (background acknowledgement:|automated background completion\.)/.test(prompt)
+    )
+      return localReply;
     // The parent's prompt is the call that its model makes.
-    return { name: "subagent", arguments: JSON.parse(promptOf(request)) };
+    return { name: "subagent", arguments: JSON.parse(prompt) };
   });
   const model = `model: ${options.resolved.model}`;
   await writeAgent(join(agentDir, "agents"), RPC_AGENT, [model]);
   const withoutInstructions = ["---", `name: ${JSON_AGENT}`, "description: Has no instructions", model, "---", ""];
   await writeFileIn(agentDir, `agents/${JSON_AGENT}.md`, withoutInstructions.join("\n"));
-  const configure = (changed: Record<string, unknown>) => writeSettings(agentDir, changed);
+  const configure = (changed: Record<string, unknown>) =>
+    writeSettings(agentDir, { subagentExecution: "foreground", ...changed });
   if (settings) await configure(settings);
 
   const clockFile = await writeFileIn(dir, "clock-offset", "0");
@@ -290,9 +298,28 @@ export async function historyHome(settings?: Record<string, unknown>) {
     /** Runs a new persistent parent for one call. */
     async delegateOnce(call: object) {
       const parent = await openParent();
+      const firstRequest = requests.length;
       const result = await parent.delegate(call);
+      const completion =
+        !result.isError && result.text.startsWith('{"background":true,')
+          ? await vi.waitFor(() => {
+              const notice = requests
+                .slice(firstRequest)
+                .map(promptOf)
+                .find((text) => text.includes("TaskCrew automated background completion."));
+              expect(notice).toBeDefined();
+              return notice!;
+            }, SETTLE_LIMIT)
+          : undefined;
       await parent.close();
-      return { ...result, notices: parent.notices() };
+      return { ...result, completion, notices: parent.notices() };
+    },
+
+    async delegateBackgroundOnce(call: CrewAssignment | { tasks: CrewAssignment[] }) {
+      const { text, isError, completion, notices } = await this.delegateOnce(call);
+      expect({ receipt: JSON.parse(text), isError }).toMatchObject({ receipt: { background: true }, isError: false });
+      for (const { task } of "tasks" in call ? call.tasks : [call]) expect(completion).toContain(replyTo(task));
+      return notices;
     },
 
     async restart() {

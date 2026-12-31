@@ -6,11 +6,19 @@ import { setTimeout as delay } from "node:timers/promises";
 import { isRecord } from "./events.js";
 import { ownDirectory, secureDirectory, stageReplacement, verifySettings } from "./history.js";
 import { errorCode } from "./process-ownership.js";
-import { BACKGROUND_SHORTCUTS, BOARD_LIMITS, BOARD_MODES, BOARD_ORDERS, type SubagentConfig } from "./types.js";
+import {
+  BACKGROUND_SHORTCUTS,
+  BOARD_LIMITS,
+  BOARD_MODES,
+  BOARD_ORDERS,
+  SUBAGENT_EXECUTIONS,
+  type SubagentConfig,
+} from "./types.js";
 
 export const DEFAULT_CONFIG: SubagentConfig = {
   maxConcurrency: 4,
   maxBatchSize: 8,
+  subagentExecution: "background",
   history: { enabled: false, retentionDays: 14 },
   board: { mode: "compact", maxTasks: "auto", order: "active" },
   commands: { enabled: false, autoBackgroundSeconds: "off" },
@@ -71,7 +79,7 @@ function toConfig(filePath: string, settings: Record<string, unknown>, problem: 
     throw refusal(setting, `one of ${choices.map((choice) => JSON.stringify(choice)).join(", ")}`, value);
   }
 
-  const { maxConcurrency, maxBatchSize, history, board, commands, backgroundShortcut } = {
+  const { maxConcurrency, maxBatchSize, subagentExecution, history, board, commands, backgroundShortcut } = {
     ...DEFAULT_CONFIG,
     ...settings,
   };
@@ -97,6 +105,7 @@ function toConfig(filePath: string, settings: Record<string, unknown>, problem: 
   return {
     maxConcurrency: positiveInteger("maxConcurrency", maxConcurrency),
     maxBatchSize: positiveInteger("maxBatchSize", maxBatchSize),
+    subagentExecution: oneOf("subagentExecution", SUBAGENT_EXECUTIONS, subagentExecution),
     backgroundShortcut: oneOf("backgroundShortcut", BACKGROUND_SHORTCUTS, backgroundShortcut),
     history: {
       enabled,

@@ -130,7 +130,9 @@ sequenceDiagram
   The child relies on Pi's startup diagnostics for factory failures; it does not probe runtime hooks. The parent
   advertises support via the [capability query](README.md#require-pi-extensions).
 - **Scheduling.** The limits come from `taskcrew/settings.json`, never from the parent model. `execute` in
-  [src/tool.ts](src/tool.ts) admits calls in submission order, including after one that leaves early.
+  [src/tool.ts](src/tool.ts) admits calls in submission order, including after one that leaves early. It captures the
+  configured execution mode at submission for direct crew calls, using Pi's nested-call routing in `index.ts` to
+  leave calls by other tools under their caller's control.
 - **Task lifecycle.** [`src/lifecycle.ts`](src/lifecycle.ts) owns the running tasks and their deadlines for a session.
   A start or move to the background changes the caller's response to a receipt without restarting the task or replacing
   its final result. Only crew members go through the FIFO scheduler. Managed commands and crew members share process
@@ -199,9 +201,12 @@ sequenceDiagram
   only after checking idleness and the active branch. A separate Pi custom entry records the status and the digest of
   the expected display content. This keeps status verifiable if the saved message is replaced or loses its evidence
   reference. History-enabled crew calls also reuse `CallOutcomes` to verify replies from the saved text.
-  Only `context_with_system` can substitute in-memory originals for matching messages on the active branch, after
-  Pi's conversation filters. Native summaries bypass that projection. See [Background completions](README.md#background-completions)
-  and the offline Pi checks in [`tests/background-completion.test.ts`](tests/background-completion.test.ts),
+  `context_with_system` substitutes in-memory originals for matching messages on the active branch, after Pi's
+  conversation filters. The same hook adds a request-only reminder if a direct acknowledgement matches the original
+  receipt both at the end of the turn and in the outgoing request. The acknowledgement stays a single JSON block and
+  the reminder never enters the session transcript. Native summaries bypass that projection. See
+  [Background completions](README.md#background-completions) and the offline Pi checks in
+  [`tests/background-completion.test.ts`](tests/background-completion.test.ts),
   [`tests/background-session.test.ts`](tests/background-session.test.ts) and [`tests/background-display.test.ts`](tests/background-display.test.ts).
 - **Deferred delivery.** To use Pi's command-only `waitForIdle`, [`index.ts`](index.ts) queues an internal wake with
   `sendUserMessage`. Pi's public API provides no way to cancel a queued wake. See
@@ -259,8 +264,16 @@ npm --prefix taskcrew run format:check
 npm --prefix taskcrew test
 ```
 
-Tests use a stand-in Pi process and need no credentials or model calls. Hosted CI tests on Ubuntu and Windows and checks
-formatting on Ubuntu; see `.github/workflows/taskcrew.yml`. Verify macOS changes locally.
+Tests use a stand-in Pi process and need no credentials or model calls. Hosted CI runs the full suite on Ubuntu and
+Windows and checks formatting on Ubuntu. Windows splits the suite across four runners with two Vitest workers each to
+limit contention during process startup. Windows CI allows 15 seconds per test unless the test sets its own deadline.
+To reproduce one part, use the fraction from the job name in `.github/workflows/taskcrew.yml`:
+
+```sh
+npm --prefix taskcrew test -- --shard=1/4 --maxWorkers=2 --testTimeout=15000
+```
+
+Verify macOS changes locally.
 
 ### Manual smoke tests
 

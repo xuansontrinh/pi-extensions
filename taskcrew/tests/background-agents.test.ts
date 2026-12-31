@@ -4,7 +4,10 @@ import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
 import { parseArgs, SessionManager } from "@earendil-works/pi-coding-agent";
 import { expect, it, onTestFinished, vi } from "vitest";
 import subagentExtension from "../index.js";
+import { DEFAULT_CONFIG } from "../src/config.js";
+import { createTaskLifecycle } from "../src/lifecycle.js";
 import { runAgent } from "../src/runner.js";
+import { createTaskBoard } from "../src/tool.js";
 import {
   answerRuns,
   callTool,
@@ -15,6 +18,7 @@ import {
   loadExtension,
   managedCrewSession,
   saveProjectTrust,
+  sessionTool,
   startedTasks,
   textOf,
   toolContext,
@@ -82,8 +86,8 @@ const foregroundBatchResult = foregroundBatch.tasks.map(({ agent, task }) => ({
   output: `${foregroundReply}${task}`,
 }));
 
-it("returns final replies in input order when background is explicitly false", async () => {
-  const { tool, ctx } = await managedCrewSession(await scoutHome());
+it("returns final replies in input order with Foreground selected", async () => {
+  const { tool, ctx } = await managedCrewSession(await scoutHome({ subagentExecution: "foreground" }));
   answerRuns(({ task }) => completed(`${foregroundReply}${task}`));
 
   const result = await callTool(tool, { ...foregroundBatch, background: false }, ctx);
@@ -113,9 +117,11 @@ it.each([
   suiteTimeout,
   async ({ foreground, foregroundReplies, expected, background, replies }) => {
     const foregroundCount = foregroundReplies.length;
-    const home = await delegationHome({ maxConcurrency: 1 });
-    await writeAgent(globalAgentsDir(home), "scout");
-    const { tool, ctx, lifecycle } = await managedCrewSession(home);
+    const home = await scoutHome();
+    const lifecycle = createTaskLifecycle({ board: createTaskBoard() });
+    const config = { ...DEFAULT_CONFIG, maxConcurrency: 1 };
+    const tool = sessionTool(home, { ...config, subagentExecution: "foreground" }, lifecycle);
+    const ctx = toolContext(home.cwd);
     const runs = holdRuns();
     const caller = new AbortController();
 
@@ -125,10 +131,21 @@ it.each([
         caller.abort(),
       );
       await waitForStartedTasks(runs, 1);
-      const receipt = track(callTool(tool, { ...background, background: true }, ctx, caller.signal), () =>
-        caller.abort(),
-      );
+      tool.configure({ ...config, subagentExecution: "background" });
+      const receipt = callTool(tool, background, ctx, caller.signal);
       const numbers = replies.map((_, index) => foregroundCount + index + 1);
+      const finished = vi.fn();
+      const finals = track(
+        receipt.then(async () => {
+          const results = await within(
+            Promise.all(numbers.map((number) => lifecycle.wait(number))),
+            "the background replies",
+          );
+          finished();
+          return results;
+        }),
+        () => lifecycle.shutdown(),
+      );
       expect(
         JSON.parse(textOf(await within(receipt, "an acknowledgement while the foreground still owns the slot"))),
       ).toEqual({
@@ -136,16 +153,6 @@ it.each([
         tasks: numbers.map((number) => ({ number, status: "queued" })),
       });
       expect(returned).not.toHaveBeenCalled();
-      const finished = vi.fn();
-      const finals = track(
-        within(Promise.all(numbers.map((number) => lifecycle.wait(number))), "the background replies").then(
-          (results) => {
-            finished();
-            return results;
-          },
-        ),
-        () => lifecycle.shutdown(),
-      );
       await nextTurn();
       expect(finished).not.toHaveBeenCalled();
 

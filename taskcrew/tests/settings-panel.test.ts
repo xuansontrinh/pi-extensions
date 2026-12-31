@@ -3,20 +3,19 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { chmod, link, mkdir, readdir, rm, stat, symlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
-import { KeybindingsManager, TUI_KEYBINDINGS, visibleWidth, type KeybindingsConfig } from "@earendil-works/pi-tui";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import { describe, expect, it, vi } from "vitest";
 import { DEFAULT_CONFIG, loadConfig, saveConfig, type SettingsChange } from "../src/config.js";
 import { powershellPath } from "../src/process-ownership.js";
-import { NO_COLORS } from "../src/renderer.js";
-import { openSettings } from "../src/settings.js";
-import type { SubagentConfig } from "../src/types.js";
 import { ENTER } from "./support/activity.js";
 import { closeSettings, openToEveryone, ownDirOf, settingsOf } from "./support/history.js";
-import { KEYS, patient, plain } from "./support/inspection.js";
+import { KEYS, patient } from "./support/inspection.js";
+import { suiteTimeout } from "./support/ownership.js";
 import {
   canDenyAccess,
   denyAccess,
   linkSettings,
+  openPanel,
   settingsHome,
   settingsLockPath,
   writeSettings,
@@ -262,40 +261,22 @@ describe("saveConfig", () => {
   });
 });
 
-describe("the settings panel", () => {
-  interface PanelOptions {
-    height?: number;
-    width?: number;
-    bindings?: KeybindingsConfig;
-    unavailable?: string;
-  }
-
-  function openPanel(agentDir: string, { height = 30, width = 100, bindings = {}, unavailable }: PanelOptions = {}) {
-    const saved: SubagentConfig[] = [];
-    const onClose = vi.fn();
-    const panel = openSettings({
-      agentDir,
-      height: () => height,
-      width: () => width,
-      theme: NO_COLORS,
-      keybindings: new KeybindingsManager(TUI_KEYBINDINGS, bindings),
-      onSaved: async (config) => void saved.push(config),
-      unavailableReason: () => unavailable,
-      onChange: () => undefined,
-      onClose,
-      onLateRefusal: () => undefined,
-    });
-    const rows = () => plain(panel.render(width)).split("\n");
-    return {
-      saved,
-      onClose,
-      rows,
-      resize: (columns: number) => (width = columns),
-      screen: () => rows().join("\n"),
-      press: (...keys: string[]) => keys.forEach((key) => panel.handleInput(key)),
-      loaded: () => vi.waitFor(() => expect(rows().join("\n")).toContain("❯"), patient),
-    };
-  }
+describe("the settings panel", suiteTimeout, () => {
+  it("keeps both execution choices usable in eight rows without saving the current choice again", async () => {
+    const { agentDir } = await settingsHome({ subagentExecution: "foreground" });
+    const { loaded, press, screen, saved } = openPanel(agentDir, { width: 60, height: 8 });
+    await loaded();
+    press(...Array<string>(5).fill(KEYS.down), ENTER);
+    expect(screen()).toMatch(/› Foreground ✓/);
+    press(ENTER, ENTER, KEYS.up);
+    expect(screen()).toMatch(/› Background/);
+    press(ENTER);
+    await vi.waitFor(
+      () => expect(saved.map(({ subagentExecution }) => subagentExecution)).toEqual(["background"]),
+      patient,
+    );
+    expect(savedIn(agentDir)).toEqual({ subagentExecution: "background" });
+  });
 
   it.each([60, 110])("keeps both command warnings visible in eight rows at %i columns", async (width) => {
     const { loaded, press, screen, saved } = openPanel(await makeTempDir(), {
@@ -304,7 +285,7 @@ describe("the settings panel", () => {
       unavailable: "No Bash",
     });
     await loaded();
-    press(...Array<string>(5).fill(KEYS.down), ENTER, KEYS.down, ENTER);
+    press(...Array<string>(6).fill(KEYS.down), ENTER, KEYS.down, ENTER);
     const dialog = screen().replace(/\s+/g, " ");
     expect(dialog).toContain("Enable managed commands?");
     expect(dialog).toContain(
@@ -319,7 +300,7 @@ describe("the settings panel", () => {
   it("refuses Enable between a width reduction and the next render", async () => {
     const { loaded, press, screen, resize, saved } = openPanel(await makeTempDir(), { width: 110, height: 8 });
     await loaded();
-    press(...Array<string>(5).fill(KEYS.down), ENTER, KEYS.down, ENTER);
+    press(...Array<string>(6).fill(KEYS.down), ENTER, KEYS.down, ENTER);
     expect(screen()).toContain("› Cancel");
     press(KEYS.down);
     expect(screen()).toContain("› Enable");
@@ -334,7 +315,7 @@ describe("the settings panel", () => {
   it("cannot confirm commands when the complete warnings do not fit", async () => {
     const { loaded, press, screen, saved } = openPanel(await makeTempDir(), { width: 60, height: 5 });
     await loaded();
-    press(...Array<string>(5).fill(KEYS.down), ENTER, KEYS.down, ENTER);
+    press(...Array<string>(6).fill(KEYS.down), ENTER, KEYS.down, ENTER);
     expect(screen()).toContain("Resize");
     press(KEYS.down, ENTER);
     expect(screen()).toContain("Resize");
