@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -23,15 +23,21 @@ describe("terminateProcessTree edge cases", () => {
     expect(child.exitCode ?? child.signalCode).not.toBeNull();
   });
 
-  // The real taskkill can fail with code 255 when the child is just exiting, so a slow stand-in fixes the order.
+  // Release the stand-in on exit rather than spending taskkill's deadline on a fixed delay.
   describe("when the child exits by itself before the termination tool finishes", suiteTimeout, () => {
     async function terminateExitingChild(outcome: "succeeds" | "fails") {
-      const toolFinished = join(await makeTempDir(), "termination-finished");
-      await stubTerminationTool(outcome, toolFinished);
+      const dir = await makeTempDir();
+      const toolFinished = join(dir, "termination-finished");
+      const childExited = join(dir, "child-exited");
+      await stubTerminationTool(outcome, toolFinished, childExited);
       const child = stopOnFinish(spawn(process.execPath, ["-e", ""], { detached, stdio: "ignore" }));
-      const exitedFirst = once(child, "exit").then(() => !existsSync(toolFinished));
-      const [termination] = await Promise.allSettled([terminateProcessTree(child)]);
-      expect(await exitedFirst).toBe(true);
+      const exitedFirst = once(child, "exit").then(([code]) => {
+        const first = !existsSync(toolFinished);
+        writeFileSync(childExited, "");
+        return code === 0 && first;
+      });
+      const [termination, exit] = await Promise.allSettled([terminateProcessTree(child), exitedFirst]);
+      expect(exit).toEqual({ status: "fulfilled", value: true });
       expect(existsSync(toolFinished)).toBe(true);
       return termination;
     }
