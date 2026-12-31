@@ -53,6 +53,11 @@ const taskProperties = {
   },
 };
 
+export const BACKGROUND_GUIDANCE =
+  "For direct background calls, TaskCrew automatically delivers final results and starts a follow-up turn when Pi is idle " +
+  "on the originating branch in the live session. Continue independent work or end the turn. Do not sleep, poll status, " +
+  "or repeatedly check files to wait. Wait for final results before starting dependent work.";
+
 export const SUBAGENT_TOOL = {
   name: "subagent",
   label: "Crew member",
@@ -60,10 +65,9 @@ export const SUBAGENT_TOOL = {
     "Delegate work to agents that each run in a separate Pi process with a fresh conversation. " +
     "Give either agent and task for one task, or tasks for a parallel batch. Preferably give each task a title. " +
     "A foreground batch returns a JSON array in input order, one object per task with agent and status, and output or error. " +
-    "A background acknowledgement lists task numbers and statuses, not final replies.",
-  promptGuidelines: [
-    "For prerequisite work, use subagent in the foreground and wait for the final replies before continuing; a background acknowledgement is not completion.",
-  ],
+    "A background acknowledgement lists task numbers and statuses, not final replies. " +
+    BACKGROUND_GUIDANCE,
+  promptGuidelines: ["For prerequisite work, use subagent in the foreground."],
   parameters: {
     type: "object",
     properties: {

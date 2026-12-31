@@ -199,9 +199,12 @@ sequenceDiagram
   only after checking idleness and the active branch. A separate Pi custom entry records the status and the digest of
   the expected display content. This keeps status verifiable if the saved message is replaced or loses its evidence
   reference. History-enabled crew calls also reuse `CallOutcomes` to verify replies from the saved text.
-  Only `context_with_system` can substitute in-memory originals for matching messages on the active branch, after
-  Pi's conversation filters. Native summaries bypass that projection. See [Background completions](README.md#background-completions)
-  and the offline Pi checks in [`tests/background-completion.test.ts`](tests/background-completion.test.ts),
+  `context_with_system` substitutes in-memory originals for matching messages on the active branch, after Pi's
+  conversation filters. The same hook adds a request-only reminder if a direct acknowledgement matches the original
+  receipt both at the end of the turn and in the outgoing request. The acknowledgement stays a single JSON block and
+  the reminder never enters the session transcript. Native summaries bypass that projection. See
+  [Background completions](README.md#background-completions) and the offline Pi checks in
+  [`tests/background-completion.test.ts`](tests/background-completion.test.ts),
   [`tests/background-session.test.ts`](tests/background-session.test.ts) and [`tests/background-display.test.ts`](tests/background-display.test.ts).
 - **Deferred delivery.** To use Pi's command-only `waitForIdle`, [`index.ts`](index.ts) queues an internal wake with
   `sendUserMessage`. Pi's public API provides no way to cancel a queued wake. See

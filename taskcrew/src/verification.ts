@@ -166,10 +166,18 @@ export function backgroundReceiptOf(
   return { numbers, moved: dispatch?.background === undefined ? undefined : !dispatch.background };
 }
 
-export function receiptNumbers(content: CallResult["content"], dispatch: Dispatch | undefined): number[] | undefined {
+function singleText(content: CallResult["content"]) {
   const [block] = content;
-  if (content.length !== 1 || block?.type !== "text") return;
-  const text = block.text;
+  if (content.length === 1 && block?.type === "text") return block.text;
+}
+
+export const matchesBackgroundReceipt = (result: Returned & { details?: unknown }, originalText: string) =>
+  result.isError === false &&
+  valueIn(valueIn(result, "details"), "background") === true &&
+  singleText(result.content) === originalText;
+
+export function receiptNumbers(content: CallResult["content"], dispatch: Dispatch | undefined): number[] | undefined {
+  const text = singleText(content);
   if (typeof text !== "string") return;
   const receipt: unknown = tryRead(() => JSON.parse(text));
   if (!isRecord(receipt) || receipt.background !== true || Object.keys(receipt).length !== 2) return;

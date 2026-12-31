@@ -31,7 +31,7 @@ import {
   type CallPlace,
   type TaskOrigin,
 } from "./transcript.js";
-import { warnUser } from "./tool.js";
+import { BACKGROUND_GUIDANCE, warnUser } from "./tool.js";
 import { COMMAND_TOOL, type SubagentConfig } from "./types.js";
 
 const OUTPUT_TOOL = "taskcrew_output";
@@ -131,6 +131,7 @@ export function registerManagedCommand(
   deliverCompletion: ReturnType<typeof createCompletionDelivery>["deliver"],
   display: {
     recordStart(input: object, number: number): CallPlace | undefined;
+    recordReceipt(input: object, origin: TaskOrigin, text: string): void;
     renderCall: NonNullable<ToolDefinition<typeof COMMAND_PARAMETERS, unknown>["renderCall"]>;
     renderResult: NonNullable<ToolDefinition<typeof COMMAND_PARAMETERS, unknown>["renderResult"]>;
   },
@@ -206,7 +207,8 @@ export function registerManagedCommand(
     name: COMMAND_TOOL,
     label: "Command",
     description:
-      "Run one authorized non-interactive local command with TaskCrew. Returns a final result or a background acknowledgement.",
+      "Run one authorized non-interactive local command with TaskCrew. Returns a final result or a background acknowledgement. " +
+      BACKGROUND_GUIDANCE,
     parameters: COMMAND_PARAMETERS,
     promptGuidelines: [GUIDANCE],
     prepareLoadout,
@@ -246,7 +248,9 @@ export function registerManagedCommand(
       const command = origins.get(number);
       const result = await response;
       if ("background" in result) {
+        const text = JSON.stringify(result);
         if (command?.direct) {
+          display.recordReceipt(args, command.origin, text);
           void final
             .then(({ status, durationMs, exitCode, error }) => {
               const summary = {
@@ -259,7 +263,7 @@ export function registerManagedCommand(
             })
             .catch(() => warnUser(ctx, "TaskCrew: could not report the background command outcome."));
         }
-        return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
+        return { content: [{ type: "text", text }], details: result };
       }
       const { status, exitCode, durationMs } = result;
       const excerpt = capture.excerpt(status === "completed");

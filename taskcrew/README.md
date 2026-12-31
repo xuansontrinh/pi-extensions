@@ -124,7 +124,8 @@ Ask Pi to start a TaskCrew task in the background, or press Alt+Down in chat to 
 Native Bash, other tools and pending approvals don't move. Moving a crew batch moves the whole call, including queued
 crew members. It doesn't restart the work or free a crew slot. The task list and inspector can move one call or cancel one
 task. Background work stays with the Pi session; Pi can ask you to stay or stop active background tasks before a session
-change. Reloading or exiting stops them.
+change. Reloading or exiting stops them. See [Background completions](#background-completions) for what happens after
+Pi receives the acknowledgement.
 
 ### Keyboard controls
 
@@ -260,8 +261,11 @@ can contain sensitive output outside Pi's tool-result filters.
 
 ## Background completions
 
-A background acknowledgement is not a final result. When a direct TaskCrew call settles, TaskCrew reports it once on
-its originating branch. Nearby results can share one notice. Pi responds when idle without interrupting an active reply.
+A background acknowledgement is not a final result. When a direct crew or managed command call settles, TaskCrew
+reports it once and starts a follow-up when Pi is idle on the originating branch in the live session. Nearby results can
+share one notice. TaskCrew tells the main agent to continue independent work or end its turn, not to sleep, poll status,
+or repeatedly check files while waiting. Work that depends on the result must wait for the final result.
+
 The notice is automated task data, not a user message or new authorization. For calls made through another tool, that
 tool decides what to share; TaskCrew does not send an independent notice.
 

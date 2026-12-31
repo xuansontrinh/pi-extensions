@@ -1,5 +1,10 @@
 import { join } from "node:path";
-import { fauxAssistantMessage, fauxToolCall, type TranscriptContext } from "@earendil-works/pi-ai";
+import {
+  fauxAssistantMessage,
+  fauxToolCall,
+  getCurrentSystemPrompt,
+  type TranscriptContext,
+} from "@earendil-works/pi-ai";
 import { SessionManager, type ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { expect, it, onTestFinished, vi } from "vitest";
 import * as processOwnership from "../src/process-ownership.js";
@@ -15,6 +20,12 @@ import {
   requestText,
   waitForCompletion,
 } from "./support/background-conversation.js";
+import {
+  addedRequestText,
+  expectBackgroundGuidance,
+  expectNoBackgroundReminder,
+  providerToolResult,
+} from "./support/background-guidance.js";
 import {
   completed,
   delegationHome,
@@ -34,6 +45,51 @@ import { within } from "./support/task-lifecycle.js";
 import { withPendingWork, writeFileIn } from "./support/temp-dir.js";
 
 vi.mock("../src/runner.js");
+
+it.each(["intact", "changed by a context hook"] as const)(
+  "checks requests with a forced system prompt when the acknowledgement is %s",
+  suiteTimeout,
+  async (receipt) => {
+    const systemPrompt = "Use the project glossary.";
+    const instructions: ExtensionFactory = (pi) => {
+      pi.on("before_agent_start", () => ({ systemPrompt }));
+      if (receipt !== "intact") {
+        pi.on("context", ({ messages }) => ({
+          messages: messages.map((message) =>
+            message.role === "toolResult" && message.toolName === "subagent"
+              ? {
+                  ...message,
+                  content: [{ type: "text", text: '{"background":true,"tasks":[{"number":1,"status":"completed"}]}' }],
+                }
+              : message,
+          ),
+        }));
+      }
+    };
+    const pi = await shellSession(await scoutHome(), { after: [instructions] });
+    const runs = holdRuns();
+    await pi.prompt();
+    await withPendingWork(async (track) => {
+      const call = fauxToolCall("subagent", { ...scout("Check independently."), background: true }, { id: "review" });
+      await track(pi.prompt(call), pi.close);
+      await waitForStartedTasks(runs, 1);
+      const [before, after] = pi.requests;
+      expect(getCurrentSystemPrompt(after!.messages)).toBe(systemPrompt);
+      const added = addedRequestText(before!, after!);
+      if (receipt === "intact") {
+        expectBackgroundGuidance(added, "reminder with a forced system prompt");
+      } else {
+        expect(providerToolResult(after!, "review").content).toMatchObject([
+          { text: expect.stringContaining('"completed"') },
+        ]);
+        expectNoBackgroundReminder(added);
+      }
+
+      await track(pi.prompt(), pi.close);
+      expectNoBackgroundReminder(addedRequestText(before!, pi.requests.at(-1)!));
+    });
+  },
+);
 
 it(
   "decodes safe saved batch replies but withholds them after filtering, edits or task number conflicts",
