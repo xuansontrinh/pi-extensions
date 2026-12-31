@@ -266,8 +266,14 @@ npm --prefix taskcrew test
 
 Tests use a stand-in Pi process and need no credentials or model calls. Hosted CI runs the full suite on Ubuntu and
 Windows and checks formatting on Ubuntu. Windows splits the suite across four runners with two Vitest workers each to
-limit contention during process startup. To reproduce one part, run `npm --prefix taskcrew test -- --shard=1/4 --maxWorkers=2`
-with the fraction from the job name in `.github/workflows/taskcrew.yml`. Verify macOS changes locally.
+limit contention during process startup. Windows CI allows 15 seconds per test unless the test sets its own deadline.
+To reproduce one part, use the fraction from the job name in `.github/workflows/taskcrew.yml`:
+
+```sh
+npm --prefix taskcrew test -- --shard=1/4 --maxWorkers=2 --testTimeout=15000
+```
+
+Verify macOS changes locally.
 
 ### Manual smoke tests
 

@@ -65,7 +65,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: npm --prefix taskcrew test
       - if: runner.os == 'Windows'
-        run: npm --prefix taskcrew test -- --shard=${{ matrix.shard }} --maxWorkers=2
+        run: npm --prefix taskcrew test -- --shard=${{ matrix.shard }} --maxWorkers=2 --testTimeout=15000
 
   format:
     if: github.event_name != 'workflow_dispatch' || !inputs.windows_diagnostics

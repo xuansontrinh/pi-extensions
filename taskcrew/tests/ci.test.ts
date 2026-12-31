@@ -239,7 +239,8 @@ describe("TaskCrew GitHub Actions workflow", () => {
             expect(windows.map(({ shard }) => shard).sort()).toEqual(
               Array.from({ length: count }, (_, i) => `${i + 1}/${count}`).sort(),
             );
-            const sharded = /^npm --prefix taskcrew test -- --shard=\$\{\{ matrix\.shard \}\} --maxWorkers=2$/;
+            const sharded =
+              /^npm --prefix taskcrew test -- --shard=\$\{\{ matrix\.shard \}\} --maxWorkers=2 --testTimeout=15000$/;
             expect(runSteps(event, platform, sharded)).toHaveLength(count);
           }
         },
