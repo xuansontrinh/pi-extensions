@@ -6,7 +6,7 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import * as config from "../src/config.js";
 import { ENTER } from "./support/activity.js";
 import { completed, holdRuns, waitForStartedTasks } from "./support/delegation.js";
-import { openPi, scout, type Pi } from "./support/display.js";
+import { openPi, scout, waitForSettingsFeedback, type Pi } from "./support/display.js";
 import { settingsOf } from "./support/history.js";
 import { KEYS, scoutHome } from "./support/inspection.js";
 import { suiteTimeout } from "./support/ownership.js";
@@ -300,43 +300,52 @@ it(
   suiteTimeout,
   async () => {
     const home = await scoutHome();
-    await writeSettings(home.agentDir, { commands: { enabled: true, autoBackgroundSeconds: "off" } });
+    const file = await writeSettings(home.agentDir, { commands: { enabled: true, autoBackgroundSeconds: "off" } });
+    const before = await readFile(file, "utf8");
     await withPanel(home, async (pi) => {
       await chooseSetting(pi, delay, "Custom(?:…|\\.\\.\\.)?");
-      await vi.waitFor(() => expect(pi.screen()).toMatch(/\bSeconds\b/i));
+      await waitForSettingsFeedback(pi, /\bSeconds\b/i);
       for (const value of ["0", "-1", "1.5", "17"]) {
         for (let press = 0; press < 8; press++) pi.press("\x7f");
         for (const key of value) pi.press(key);
         pi.press(ENTER);
         if (value !== "17") {
-          await vi.waitFor(() =>
-            expect(pi.screen()).toMatch(
-              /^ *[✗!][^\n]*positive (?:whole|integer)|positive (?:whole|integer)[^\n]*nothing (?:changed|was saved)/im,
-            ),
+          await waitForSettingsFeedback(
+            pi,
+            /^ *[✗!][^\n]*positive (?:whole|integer)|positive (?:whole|integer)[^\n]*nothing (?:changed|was saved)/im,
           );
-          expect((await config.readConfig(home)).commands.autoBackgroundSeconds).toBe("off");
+          expect(await readFile(file, "utf8")).toBe(before);
         }
       }
-      await vi.waitFor(async () => expect((await config.readConfig(home)).commands.autoBackgroundSeconds).toBe(17));
+      await waitForSettingsFeedback(pi, "✓ Saved", /Auto-background commands +17 seconds\b/);
+      expect((await config.readConfig(home)).commands.autoBackgroundSeconds).toBe(17);
     });
   },
 );
 
+it.each([
+  ["default", "Ctrl\\+Alt\\+B"],
+  ["ctrl+alt+b", "Off"],
+  ["off", "Alt\\+(?:↓|Down)"],
+] as const)("persists the selected shortcut after restart (from %s)", suiteTimeout, async (previous, value) => {
+  const home = await scoutHome();
+  if (previous !== "default") await writeSettings(home.agentDir, { backgroundShortcut: previous });
+  const row = new RegExp(`${shortcut} +${value}(?:\\s|$)`);
+  await withPanel(home, async (pi) => {
+    await chooseSetting(pi, shortcut, value);
+    await waitForSettingsFeedback(pi, "✓ Saved", row);
+  });
+  await withPanel(home, async (pi) => {
+    expect(pi.screen()).toMatch(row);
+  });
+});
+
 it(
-  "persists the selected shortcut after restart and leaves a conflicting Pi editor binding intact",
+  "leaves a conflicting Pi editor binding intact instead of moving a foreground task with Alt+Down",
   suiteTimeout,
   async () => {
     const home = await scoutHome();
-    for (const value of ["Ctrl\\+Alt\\+B", "Off", "Alt\\+(?:↓|Down)"]) {
-      const row = new RegExp(`${shortcut} +${value}(?:\\s|$)`);
-      await withPanel(home, async (pi) => {
-        await chooseSetting(pi, shortcut, value);
-        await vi.waitFor(() => expect(pi.screen()).toMatch(row));
-      });
-      await withPanel(home, async (pi) => {
-        expect(pi.screen()).toMatch(row);
-      });
-    }
+    await writeSettings(home.agentDir, { backgroundShortcut: "alt+down" });
     await writeFileIn(
       home.agentDir,
       "keybindings.json",

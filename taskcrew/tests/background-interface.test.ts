@@ -16,7 +16,7 @@ import { createInspector } from "../src/inspector.js";
 import { renderLive } from "../src/renderer.js";
 import { completionMessages, observeConversation, waitForCompletion } from "./support/background-conversation.js";
 import { completed, globalAgentsDir, holdRuns, waitForStartedTasks, writeAgent } from "./support/delegation.js";
-import { gate, PARENT_REPLY, scout } from "./support/display.js";
+import { gate, PARENT_REPLY, scout, waitForSettingsFeedback } from "./support/display.js";
 import { ENTER, inspectTasks } from "./support/activity.js";
 import { KEYS, NOW, plain, taskView } from "./support/inspection.js";
 import { namingTheme, styleOf } from "./support/layout.js";
@@ -185,15 +185,14 @@ it.each(dimensions)(
     const pi = await displayPi(await shellHome({}), size);
     await withPendingWork(async (track) => {
       track(pi.session.prompt("/taskcrew settings"), pi.close);
-      await vi.waitFor(() => expect(pi.screen()).toMatch(/TASKCREW +Settings\b/));
+      await waitForSettingsFeedback(pi, /TASKCREW +Settings\b/, /Max concurrent crew members +4\b/);
       const screen = pi.screen();
       expectFits(screen.split("\n"), size.width);
-      expect(screen).toMatch(/Max concurrent crew members +4\b/);
       expect(screen).toMatch(/Managed commands +Off\b/);
       expect(screen).toMatch(/Auto-background commands +Off\b/);
       expect(screen).toMatch(/\bEsc\S* Back\b/);
       await chooseSetting(pi, "Managed commands", "On");
-      await vi.waitFor(() => expect(pi.screen()).toContain("Enable managed commands?"));
+      await waitForSettingsFeedback(pi, "Enable managed commands?");
       expectFits(pi.screen().split("\n"), size.width);
       await confirmManagedCommands(pi, "Cancel");
     });
