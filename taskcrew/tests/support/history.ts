@@ -252,12 +252,13 @@ export async function historyHome(settings?: Record<string, unknown>) {
       await exited;
     }
     onTestFinished(close);
+    const runningChildren = () => owner.running().filter((pid) => pid !== child.pid);
     /** Ends Pi without any of its cleanup, and returns the children that it left. */
     async function kill() {
       const exited = once(child, "exit");
       child.kill("SIGKILL");
       await exited;
-      return { running: () => owner.running().filter((pid) => pid !== child.pid), stop: owner.stop };
+      return { running: runningChildren, stop: owner.stop };
     }
     const send = (command: object) => child.stdin.write(`${JSON.stringify(command)}\n`);
     send({ type: "get_state", id: "started" });
@@ -272,6 +273,7 @@ export async function historyHome(settings?: Record<string, unknown>) {
     return {
       close,
       kill,
+      runningChildren,
       notices: () => records.filter(({ method }) => method === "notify"),
       /** Lets the parent model make one call, and returns what it gets back. */
       delegate(call: object) {

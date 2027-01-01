@@ -18,6 +18,7 @@ import {
   cancelInput,
   controlTool,
   expectCancellationRequested,
+  expectNoTerminationClaim,
   startCrewBatch,
   startCrewTask,
 } from "./support/task-control.js";
@@ -161,6 +162,7 @@ it(
       const acknowledgement = results.find(({ isError }) => !isError);
       expect(acknowledgement, results.map(({ text }) => text).join("; ")).toBeDefined();
       expectCancellationRequested(acknowledgement!, task);
+      for (const { text } of results) expectNoTerminationClaim(text);
       expect(aborts).toHaveBeenCalledOnce();
       expect(settle).not.toHaveBeenCalled();
 
@@ -198,7 +200,8 @@ it.each(["before the call", "as the call starts"] as const)(
       };
       if (timing === "before the call") await finishTarget();
       expect((await modelRequest(pi)).tools).toContain(controlTool);
-      await pi.command(controlTool, cancelInput(target!.number), "completed-target");
+      const result = await pi.command(controlTool, cancelInput(target!.number), "completed-target");
+      expectNoTerminationClaim(result.text);
       expect(runs[0]!.finished).toBe(true);
       expect(runs.map(({ options }) => options.signal?.aborted)).toEqual([false, false]);
       expect(pi.lifecycle.inspect(sibling!.number)?.status).toBe("running");

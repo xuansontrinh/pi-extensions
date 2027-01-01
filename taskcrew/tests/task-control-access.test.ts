@@ -1,11 +1,19 @@
 import { join } from "node:path";
-import { SessionManager, type ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { expect, it, vi } from "vitest";
 import { holdRuns, nestedCrew, reviewCartTool, waitForStartedTasks } from "./support/delegation.js";
 import { scoutHome } from "./support/inspection.js";
 import { suiteTimeout } from "./support/ownership.js";
 import { modelRequest, shellSession } from "./support/shell-session.js";
-import { cancelInput, controlTool, expectCancellationRequested, startCrewTask } from "./support/task-control.js";
+import {
+  cancelInput,
+  controlTool,
+  expectCancellationRequested,
+  forkWithCrewLaunch,
+  nestedControl,
+  nestedControlName,
+  startCrewTask,
+} from "./support/task-control.js";
 import { holdTask, trackWithin, within } from "./support/task-lifecycle.js";
 import { withPendingWork } from "./support/temp-dir.js";
 
@@ -15,19 +23,6 @@ it.each(["nested caller", "nested launch"] as const)(
   "refuses control of a live crew member with a %s",
   suiteTimeout,
   async (origin) => {
-    const wrapper = "cancel_through_tool";
-    const nestedControl: ExtensionFactory = (api) => {
-      api.registerTool({
-        name: wrapper,
-        label: "Cancel through tool",
-        description: "Request cancellation through another tool.",
-        parameters: { type: "object" },
-        async execute(_id, input, _signal, _update, ctx) {
-          const { result, isError } = await ctx.executeTool(controlTool, input);
-          return { ...result, isError, details: { called: controlTool } };
-        },
-      });
-    };
     const pi = await shellSession(await scoutHome(), { after: [nestedCrew, nestedControl] });
     const runs = holdRuns();
     await withPendingWork(async (track) => {
@@ -39,7 +34,8 @@ it.each(["nested caller", "nested launch"] as const)(
       );
       await waitForStartedTasks(runs, 1);
       expect((await modelRequest(pi)).tools).toContain(controlTool);
-      const result = await pi.command(origin === "nested caller" ? wrapper : controlTool, cancelInput(task), "refused");
+      const tool = origin === "nested caller" ? nestedControlName : controlTool;
+      const result = await pi.command(tool, cancelInput(task), "refused");
       if (origin === "nested caller") expect(result.details).toMatchObject({ called: controlTool });
       expect(result.isError, result.text).toBe(true);
       expect(runs[0]!.options.signal?.aborted).toBe(false);
@@ -87,28 +83,40 @@ it("refuses cancellation on a sibling branch but allows it back on the launch br
   });
 });
 
-it("does not let a separate fork control a live task using its copied launch history", suiteTimeout, async () => {
-  const home = await scoutHome();
-  const manager = SessionManager.create(home.cwd, join(home.agentDir, "sessions"));
-  const original = await shellSession(home, { sessionManager: manager });
-  const runs = holdRuns();
-  await withPendingWork(async (track) => {
-    const task = await startCrewTask(original, track, "Review the checkout flow");
-    await waitForStartedTasks(runs, 1);
-    const forkManager = SessionManager.forkFrom(manager.getSessionFile()!, home.cwd, manager.getSessionDir());
-    expect(forkManager.getSessionId()).not.toBe(manager.getSessionId());
-    expect(forkManager.getBranch()).toContainEqual(
-      expect.objectContaining({
-        type: "message",
-        message: expect.objectContaining({ role: "toolResult", toolName: "subagent" }),
-      }),
-    );
-    const fork = await shellSession(home, { sessionManager: forkManager });
-    expect((await modelRequest(fork)).tools).toContain(controlTool);
-    const result = await fork.command(controlTool, cancelInput(task), "fork-control");
-    expect(result.isError, result.text).toBe(true);
-    expect(runs[0]!.options.signal?.aborted).toBe(false);
-    expect(original.lifecycle.inspect(task)?.status).toBe("running");
-    expect(runs).toHaveLength(1);
-  });
-});
+it.each(["an independent lifecycle", "the original live lifecycle"] as const)(
+  "refuses cancellation from a fork with copied launch history using %s",
+  suiteTimeout,
+  async (lifecycle) => {
+    const home = await scoutHome();
+    const manager = SessionManager.create(home.cwd, join(home.agentDir, "sessions"));
+    const original = await shellSession(home, { sessionManager: manager });
+    const runs = holdRuns();
+    await withPendingWork(async (track) => {
+      const task = await startCrewTask(original, track, "Review the checkout flow");
+      await waitForStartedTasks(runs, 1);
+      const forkManager = forkWithCrewLaunch(manager);
+      const originalFile = manager.getSessionFile()!;
+      const fork =
+        lifecycle === "an independent lifecycle" ? await shellSession(home, { sessionManager: forkManager }) : original;
+      try {
+        if (fork === original) {
+          // Switching just the manager's file keeps the task live, unlike switching Pi sessions.
+          manager.setSessionFile(forkManager.getSessionFile()!);
+          expect(manager.getSessionId()).toBe(forkManager.getSessionId());
+          expect(manager.getBranch()).toEqual(forkManager.getBranch());
+        }
+        expect((await modelRequest(fork)).tools).toContain(controlTool);
+        const result = await fork.command(controlTool, cancelInput(task), "fork-control");
+        expect(result.isError, result.text).toBe(true);
+        expect(runs[0]!.options.signal?.aborted).toBe(false);
+        expect(original.lifecycle.inspect(task)?.status).toBe("running");
+        expect(runs).toHaveLength(1);
+      } finally {
+        if (fork === original) manager.setSessionFile(originalFile);
+      }
+      if (fork === original) {
+        expectCancellationRequested(await original.command(controlTool, cancelInput(task), "original-control"), task);
+      }
+    });
+  },
+);

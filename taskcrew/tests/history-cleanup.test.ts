@@ -163,11 +163,14 @@ describe("a killed parent in these tests", slow, () => {
     home.hold("Review auth");
     const parent = await home.openParent();
     void parent.delegate({ agent: PLAIN_AGENT, task: "Review auth" });
-    await vi.waitFor(() => expect(home.childRequests("Review auth")).toHaveLength(1), patient);
-    const children = (await parent.kill()).running();
+    const children = await vi.waitFor(() => {
+      expect(home.childRequests("Review auth")).toHaveLength(1);
+      const pids = parent.runningChildren();
+      expect(pids).toHaveLength(1);
+      return pids;
+    }, patient);
     fixtureStarted(home.cwd, children, startNaming(home.cwd));
-
-    if (!windows) expect(children).toHaveLength(1);
+    await parent.kill();
   });
 });
 

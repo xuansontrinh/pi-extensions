@@ -245,7 +245,7 @@ Saving **Off** immediately blocks new managed commands and output reads, includi
 standard model request omits both tools and the command guidance, even if Pi still lists the tools as active. TaskCrew
 doesn't rewrite Codemode-only listings, replacement prompts or earlier messages, so they may still mention the tools.
 Existing tasks continue: you can still inspect or cancel them locally and receive completion notices. The main agent
-can also [request cancellation by task number](#cancel-a-task-by-number) without gaining access to command output.
+can also [request cancellation by task number](#steer-or-cancel-a-task-by-number) without gaining access to command output.
 
 ### Output limits and retention
 

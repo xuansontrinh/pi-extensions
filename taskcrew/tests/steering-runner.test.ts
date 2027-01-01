@@ -11,11 +11,11 @@ import {
   expectSteeringReceipt,
   realExtension,
   realSteeringSession,
-  scriptedSteeringSession,
+  startSteeringPair,
   steeringModel,
   steerInput,
 } from "./support/steering.js";
-import { controlTool, startCrewBatch, startCrewTask } from "./support/task-control.js";
+import { controlTool, startCrewTask } from "./support/task-control.js";
 import { trackWithin, within } from "./support/task-lifecycle.js";
 import { withPendingWork } from "./support/temp-dir.js";
 
@@ -96,16 +96,12 @@ it(
   "matches overlapping steer replies by request and sends each steer only to its chosen child",
   suiteTimeout,
   async () => {
-    const { pi, running, messages } = await scriptedSteeringSession({ maxConcurrency: 2 });
     await withPendingWork(async (track) => {
-      const [target, sibling] = await startCrewBatch(pi, track, ["target", "sibling"]);
-      const a = target!.number;
-      const b = sibling!.number;
-      const pids = await Promise.all([running(a, "target"), running(b, "sibling")]);
+      const { pi, messages, target, sibling, pids } = await startSteeringPair(track);
       const steers = [
-        { task: a, message: "queue concurrently", disposition: "queued" },
-        { task: a, message: "handle concurrently", disposition: "handled" },
-        { task: b, message: "review the other route", disposition: "queued" },
+        { task: target, message: "queue concurrently", disposition: "queued" },
+        { task: target, message: "handle concurrently", disposition: "handled" },
+        { task: sibling, message: "review the other route", disposition: "queued" },
       ] as const;
       const calls = steers.map(({ task, message }) => fauxToolCall(controlTool, steerInput(task, message)));
       await trackWithin(track, pi.prompt(...calls), "the overlapping steer calls", pi.close);
@@ -129,14 +125,10 @@ it.each([
   "settles a pending steer after $event without affecting a live sibling",
   suiteTimeout,
   async ({ event, message, finalStatus }) => {
-    const { pi, running, messages } = await scriptedSteeringSession({ maxConcurrency: 2 });
     await withPendingWork(async (track) => {
-      const [target, sibling] = await startCrewBatch(pi, track, ["target", "sibling"]);
-      const a = target!.number;
-      const b = sibling!.number;
-      const pids = await Promise.all([running(a, "target"), running(b, "sibling")]);
-      const final = track(pi.lifecycle.wait(a), pi.close);
-      const call = fauxToolCall(controlTool, steerInput(a, message));
+      const { pi, messages, target, sibling, pids } = await startSteeringPair(track);
+      const final = track(pi.lifecycle.wait(target), pi.close);
+      const call = fauxToolCall(controlTool, steerInput(target, message));
       const turn = track(pi.prompt(call), pi.close);
       if (event === "cancellation") {
         await vi.waitFor(async () => {
@@ -145,7 +137,7 @@ it.each([
         }, patient);
         const early = pi.results.find(({ toolCallId }) => toolCallId === call.id);
         expect(await messages("target"), JSON.stringify(early?.result.content)).toEqual([message]);
-        pi.lifecycle.cancel(a);
+        pi.lifecycle.cancel(target);
       }
       await within(turn, `the steer returning after ${event}`);
       const result = await pi.result(call.id);
@@ -154,15 +146,15 @@ it.each([
       expect(await messages("target"), result.text).toEqual([message]);
       if (finalStatus) {
         await expect(within(final, "the ended target's result")).resolves.toMatchObject({ status: finalStatus });
-        await expectGone(pids[0]!);
+        await expectGone(pids[0]);
       }
-      expect(pi.lifecycle.inspect(b)?.status).toBe("running");
+      expect(pi.lifecycle.inspect(sibling)?.status).toBe("running");
       expect(await messages("sibling")).toEqual([]);
       const next = "Keep checking the other route.";
       expectSteeringReceipt(
         await trackWithin(
           track,
-          pi.command(controlTool, steerInput(b, next), "keep-sibling"),
+          pi.command(controlTool, steerInput(sibling, next), "keep-sibling"),
           "the sibling's receipt",
           pi.close,
         ),

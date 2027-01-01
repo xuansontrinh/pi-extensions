@@ -2,12 +2,12 @@ import { appendFileSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
-import { agentEnd, assistantEnd, settled } from "../support/pi-events.ts";
+import { agentEnd, assistantEnd, jsonl, settled } from "../support/pi-events.ts";
 import { acknowledgeInstructions } from "./instruction-prompt.mjs";
 
 const dir = process.env.STEERING_FIXTURE_DIR;
 const file = (name) => join(dir, name);
-const emit = (event) => process.stdout.write(`${JSON.stringify(event)}\n`);
+const emit = (...events) => process.stdout.write(jsonl(...events));
 setTimeout(() => process.exit(2), 25_000).unref();
 
 if (existsSync(file("hold-startup"))) {
@@ -21,6 +21,10 @@ const response = ({ id, type }, data) => emit({ id, type: "response", command: t
 const concurrent = [];
 let task;
 let isStreaming = false;
+const settle = (output) => {
+  isStreaming = false;
+  emit(assistantEnd(output), agentEnd(), settled());
+};
 for await (const line of input) {
   const request = JSON.parse(line);
   if (request.type === "get_state") {
@@ -34,23 +38,28 @@ for await (const line of input) {
     emit({ type: "turn_start" });
     writeFileSync(file(`${task}.pid`), String(process.pid));
     if (task === "completed") {
-      emit(assistantEnd("Already completed."));
-      emit(agentEnd());
-      emit(settled());
+      settle("Already completed.");
     } else {
       isStreaming = true;
-      emit({ type: "tool_execution_start", toolCallId: "fixture-tool", toolName: "read", args: {} });
+      if (task !== "late-ack") {
+        emit({ type: "tool_execution_start", toolCallId: "fixture-tool", toolName: "read", args: {} });
+      }
     }
     continue;
   }
   if (request.type === "abort") {
+    if (task === "late-ack") process.exit(1);
     response(request);
     break;
   }
   if (request.type !== "steer") continue;
   appendFileSync(file(`${task}.steer`), `${JSON.stringify(request.message)}\n`);
   if (request.message === "exit before replying") process.exit(17);
-  if (request.message === "reject this message") {
+  if (task === "late-ack") {
+    settle("Review complete.");
+    while (!existsSync(file("release-ack"))) await sleep(20);
+    response(request, { disposition: "handled" });
+  } else if (request.message === "reject this message") {
     emit({ id: request.id, type: "response", command: "steer", success: false, error: `Rejected: ${request.message}` });
   } else if (request.message === "wait for cancellation") {
     continue;

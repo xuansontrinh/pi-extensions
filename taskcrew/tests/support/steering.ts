@@ -10,7 +10,10 @@ import { localPi } from "./local-pi.js";
 import { readPid } from "./processes.js";
 import { patient } from "./readiness.js";
 import { setScopedEnv } from "./scoped-env.js";
+import { writeSettings } from "./settings.js";
 import { shellSession } from "./shell-session.js";
+import { startCrewBatch } from "./task-control.js";
+import type { Track } from "./task-lifecycle.js";
 import { writeFileIn } from "./temp-dir.js";
 
 export const steerInput = (task: number, message: string) => ({ task, action: "steer", message });
@@ -52,7 +55,7 @@ export async function realSteeringSession(instructions: string, history = false)
     [`model: ${options.resolved.model}`, "tools: read", `extensions: ${JSON.stringify([realExtension])}`],
     instructions,
   );
-  if (history) await writeFileIn(agentDir, "taskcrew/settings.json", JSON.stringify({ history: { enabled: true } }));
+  if (history) await writeSettings(agentDir, { history: { enabled: true } });
   childCommand(options.pi!.args[0]!);
   const pi = await shellSession(home, {
     ...(history && { sessionManager: SessionManager.create(cwd, join(agentDir, "sessions")) }),
@@ -119,6 +122,15 @@ export async function scriptedSteeringSession(
       }
     },
   };
+}
+
+export async function startSteeringPair(track: Track) {
+  const { pi, running, messages } = await scriptedSteeringSession({ maxConcurrency: 2 });
+  const [targetTask, siblingTask] = await startCrewBatch(pi, track, ["target", "sibling"]);
+  const target = targetTask!.number;
+  const sibling = siblingTask!.number;
+  const pids = await Promise.all([running(target, "target"), running(sibling, "sibling")] as const);
+  return { pi, messages, target, sibling, pids };
 }
 
 export { realExtension };

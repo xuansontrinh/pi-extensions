@@ -1,7 +1,6 @@
 import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { fauxToolCall } from "@earendil-works/pi-ai";
-import { SessionManager, type ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { expect, it, vi } from "vitest";
 import { nestedCrew, reviewCartTool } from "./support/delegation.js";
 import { localReply, messageText } from "./support/local-pi.js";
@@ -10,9 +9,18 @@ import { readPid } from "./support/processes.js";
 import { patient } from "./support/readiness.js";
 import { shellHome, shellSession } from "./support/shell-session.js";
 import { expectSteeringReceipt, realSteeringSession, scriptedSteeringSession, steerInput } from "./support/steering.js";
-import { controlTool, startCrewBatch, startCrewTask } from "./support/task-control.js";
+import {
+  controlTool,
+  forkWithCrewLaunch,
+  nestedControl,
+  nestedControlName,
+  startCrewBatch,
+  startCrewTask,
+} from "./support/task-control.js";
 import { holdTask, trackWithin, within } from "./support/task-lifecycle.js";
 import { withPendingWork, writeFileIn } from "./support/temp-dir.js";
+
+const startingReason = /start(?:ing|up)|not (?:yet )?ready/i;
 
 it(
   "explains why queued and starting tasks cannot be steered and refuses finished tasks and invalid messages",
@@ -30,7 +38,7 @@ it(
       const b = waiting!.number;
       await readPid(join(home.cwd, "starting"));
       const refusals = [
-        { task: a, reason: /start(?:ing|up)|not (?:yet )?ready/i },
+        { task: a, reason: startingReason },
         { task: b, reason: /queu|waiting (?:to start|for a slot)/i },
       ];
       const calls = refusals.map(({ task }) => fauxToolCall(controlTool, steerInput(task, message)));
@@ -100,20 +108,6 @@ it("refuses steering a live managed command without stopping it", suiteTimeout, 
   });
 });
 
-const nestedControlName = "steer_through_tool";
-const nestedControl: ExtensionFactory = (api) => {
-  api.registerTool({
-    name: nestedControlName,
-    label: "Steer through tool",
-    description: "Request steering through another tool.",
-    parameters: { type: "object" },
-    async execute(_id, input, _signal, _update, ctx) {
-      const { result, isError } = await ctx.executeTool(controlTool, input);
-      return { ...result, isError, details: { called: controlTool } };
-    },
-  });
-};
-
 it(
   "restricts steering to direct calls and launches with verified ownership on the originating branch",
   suiteTimeout,
@@ -133,16 +127,23 @@ it(
       await Promise.all([running(direct, "direct"), running(nested, "nested")]);
       const unverified = holdTask(track, pi.lifecycle, { kind: "agent" });
       (await unverified.execution()).onStart();
+      const unverifiedCall = fauxToolCall(controlTool, steerInput(unverified.number, message));
       const calls = [
         fauxToolCall(nestedControlName, steerInput(direct, message)),
         fauxToolCall(controlTool, steerInput(nested, message)),
-        fauxToolCall(controlTool, steerInput(unverified.number, message)),
+        unverifiedCall,
       ];
       await trackWithin(track, pi.prompt(...calls), "the unowned steering calls", pi.close);
       for (const call of calls) {
         const result = await pi.result(call.id);
         expect(result.isError, result.text).toBe(true);
         if (call.name === nestedControlName) expect(result.details).toMatchObject({ called: controlTool });
+        if (call === unverifiedCall) {
+          expect(result.text).toMatch(
+            /\b(?:own\w*|verif\w*|direct(?:ly)?|origin\w*|(?:this|current) (?:session|branch))\b/i,
+          );
+          expect(result.text).not.toMatch(startingReason);
+        }
       }
       expect(await pi.session.navigateTree(common)).toMatchObject({ cancelled: false });
       const elsewhere = await trackWithin(
@@ -171,19 +172,10 @@ it(
 
 it("does not grant steering authority from copied launch history in another session", suiteTimeout, async () => {
   const { pi, home, running, messages } = await scriptedSteeringSession(undefined, { persist: true });
-  const manager = pi.session.sessionManager;
   await withPendingWork(async (track) => {
     const task = await startCrewTask(pi, track, "target");
     await running(task, "target");
-    const forkManager = SessionManager.forkFrom(manager.getSessionFile()!, home.cwd, manager.getSessionDir());
-    expect(forkManager.getSessionId()).not.toBe(manager.getSessionId());
-    expect(forkManager.getBranch()).toContainEqual(
-      expect.objectContaining({
-        type: "message",
-        message: expect.objectContaining({ role: "toolResult", toolName: "subagent" }),
-      }),
-    );
-    const fork = await shellSession(home, { sessionManager: forkManager });
+    const fork = await shellSession(home, { sessionManager: forkWithCrewLaunch(pi.session.sessionManager) });
     const refusal = await trackWithin(
       track,
       fork.command(controlTool, steerInput(task, "Use the copied plan."), "copied"),
