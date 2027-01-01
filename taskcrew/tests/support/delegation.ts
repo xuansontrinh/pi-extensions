@@ -116,17 +116,13 @@ export async function delegationHome(config?: Partial<SubagentConfig>) {
 
 export type Home = Awaited<ReturnType<typeof delegationHome>>;
 
-export function writeAgent(dir: string, name: string, settings: string[] = []): Promise<string> {
-  const markdown = [
-    "---",
-    `name: ${name}`,
-    `description: The ${name} agent`,
-    ...settings,
-    "---",
-    "",
-    "Do the work.",
-    "",
-  ];
+export function writeAgent(
+  dir: string,
+  name: string,
+  settings: string[] = [],
+  instructions = "Do the work.",
+): Promise<string> {
+  const markdown = ["---", `name: ${name}`, `description: The ${name} agent`, ...settings, "---", "", instructions, ""];
   return writeFileIn(dir, `${name}.md`, markdown.join("\n"));
 }
 

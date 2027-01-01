@@ -5,7 +5,7 @@ import { assertScenario, sanitizeOutcome, type Scenario, type ScenarioOutcome, t
 
 type Cleanup = () => void | Promise<void>;
 
-interface ScenarioContext {
+export interface ScenarioContext {
   cwd: string;
   agentDir: string;
   signal: AbortSignal;

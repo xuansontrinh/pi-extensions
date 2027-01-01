@@ -1,9 +1,37 @@
 import { VERSION } from "@earendil-works/pi-coding-agent";
 import { copySamples, summarize } from "./measure.js";
 
+const startupMetrics = [
+  "parentStartup",
+  "firstDelegation",
+  "subsequentDelegation",
+  "spawnToRequest",
+  "requestToCompletion",
+] as const;
+const preparationMetrics = [
+  "discovery",
+  "configuration",
+  "trustLookup",
+  "permissionVerification",
+  "repeatedDiscovery",
+] as const;
+const foregroundMetrics = ["submissionToCompletion", "queueWait", "execution", "taskCompletion"] as const;
+const backgroundMetrics = [...foregroundMetrics, "acknowledgement"] as const;
+
 const metricsByScenario = {
   "agent-discovery": ["discovery", "configuration"],
-  startup: [],
+  startup: startupMetrics,
+  "startup-instructions": startupMetrics,
+  "startup-local-extension": startupMetrics,
+  "preparation-1": preparationMetrics,
+  "preparation-10": preparationMetrics,
+  "preparation-50": preparationMetrics,
+  "foreground-1": foregroundMetrics,
+  "foreground-2": foregroundMetrics,
+  "foreground-3": foregroundMetrics,
+  "background-1": backgroundMetrics,
+  "background-2": backgroundMetrics,
+  "background-3": backgroundMetrics,
 } as const;
 
 export type Scenario = keyof typeof metricsByScenario;
@@ -27,7 +55,7 @@ export function assertScenario(scenario: Scenario): void {
 
 function readMetrics(scenario: Scenario, input: Metrics): Metrics | undefined {
   const required = metricsByScenario[scenario];
-  if (!required.length || !input || Object.keys(input).length !== required.length) return undefined;
+  if (!input || Object.keys(input).length !== required.length) return undefined;
   const metrics: Metrics = {};
   for (const name of required) {
     const samples = copySamples(Object.hasOwn(input, name) ? input[name] : undefined);

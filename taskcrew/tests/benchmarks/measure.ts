@@ -4,6 +4,10 @@ function isElapsedMs(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
+export function assertSampleCount(samples: number): void {
+  if (!Number.isSafeInteger(samples) || samples < 1) throw new RangeError("Invalid sample count");
+}
+
 export async function measure(operation: () => unknown, now = () => performance.now()): Promise<number> {
   const start = now();
   await operation();
