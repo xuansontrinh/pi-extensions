@@ -13,6 +13,7 @@ import {
   type createCommandOutput,
 } from "./command-output.js";
 import { completionText, crewMetrics } from "./renderer.js";
+import { onTaskOrigin, type TaskOrigin } from "./task-origin.js";
 import { BACKGROUND_GUIDANCE, type ToolResult } from "./tool.js";
 import {
   COMPLETION_ENTRY,
@@ -22,13 +23,11 @@ import {
   completionStatusText,
   describeOutcomes,
   matchesCompletion,
-  onTaskOrigin,
   type CallPlace,
   type CompletionRecord,
   type CompletionRow,
   type CompletionStatus,
   type CrewCompletionEvidence,
-  type TaskOrigin,
 } from "./transcript.js";
 import {
   describeCall,

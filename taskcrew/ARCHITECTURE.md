@@ -9,8 +9,8 @@ The extension coordinates execution and draws terminal UI. The calling skill (fo
 else: it supplies the agent definitions, writes the prompts, sequences the work, makes decisions, keeps state and reads
 the replies. The extension never interprets a reply or chooses the next task.
 
-Out of this version: bundled roles or templates, workflow policy, messaging between agents, steering
-or taking over a task, and Loopwright hook integration.
+Out of this version: bundled roles or templates, workflow policy, peer-to-peer messaging between crew members,
+taking over a task, and Loopwright hook integration.
 
 ## Modules
 
@@ -18,6 +18,8 @@ or taking over a task, and Loopwright hook integration.
 flowchart TD
   pi["Pi (host)"] --> index["index.ts: tool, /taskcrew command, shutdown"]
   index --> tool["src/tool.ts: validate, resolve, admit, report"]
+  index --> control["src/control.ts: model-only task control"]
+  control --> lifecycle
   index --> inspector["src/inspector.ts: task list, inspector and controls"]
   index --> settings["src/settings.ts: settings view"]
   index --> renderer["src/renderer.ts: labels, live area and result lines"]
@@ -104,11 +106,9 @@ sequenceDiagram
   Sched->>Run: start when capacity is free
   Run->>Run: resolve required extension entry points
   Run->>Child: launch with fresh conversation, tools and resolved extensions
-  opt nonblank agent instructions
-    Run->>Child: send instruction frame over inherited stdin
-    Child-->>Run: receiver acknowledges handoff
-    Run->>Child: send task as RPC prompt
-  end
+  Run->>Child: send initial frame over inherited stdin (with instructions for nonblank profiles)
+  Child-->>Run: receiver acknowledges handoff
+  Run->>Child: send task as RPC prompt
   Child-->>Run: JSON events
   Run-->>Tool: progress (output, tools, usage)
   Tool-->>Parent: progress updates for the terminal
@@ -137,6 +137,12 @@ sequenceDiagram
   A start or move to the background changes the caller's response to a receipt without restarting the task or replacing
   its final result. Only crew members go through the FIFO scheduler. Managed commands and crew members share process
   ownership and cleanup, not each other's permissions.
+- **Task control.** Pi owns tool selection and rejects nested calls to the model-only control tool. TaskCrew records
+  ownership in the lifecycle only when a direct launch writes its task numbers. The in-memory owner ties the task to
+  that entry and session; restored history does not grant control. Cancellation uses the same per-task abort and
+  final-result path as the inspector, without consulting the settings for command launches or output access. Steering
+  uses a channel owned by the individual runner, available once Pi accepts the prompt and starts the run. Pi owns
+  steering and its queue; TaskCrew correlates replies by request ID and bounds the wait without retrying.
 - **Managed tools.** Pi owns tool selection and restoration, call and result hooks, and prompt construction. Both tools
   use `prepareLoadout` in [`src/command.ts`](src/command.ts) to hide their declarations when unavailable. Pi builds the
   standard rules from visible tools' `promptGuidelines`. Hidden tools can still be callable, so each execution checks
@@ -219,13 +225,12 @@ sequenceDiagram
   recorded from launch, so only those are stopped, under one shared deadline. Linux, macOS and Windows use different
   mechanisms behind `process-ownership.ts` and `process-tree.ts`. The runner finalizes the event parser once when
   resolving the child outcome, without waiting for child close if termination fails while the child is still running.
-- **Instruction input.** Print mode treats piped stdin as user input, so children with nonblank instructions use RPC.
-  The [bundled receiver](src/instruction-receiver.ts) acknowledges the [instruction frame](src/instruction-pipe.ts)
-  only after reading it in full and registering the system prompt hook. An empty `--append-system-prompt` argument
-  prevents addendum discovery without changing the base prompt or context files. On Windows the job launcher passes
-  through its inherited stdin handle. Loopback requests and handoff failures were verified on Linux with the Node.js
-  CLIs for Pi 1.10.0 and 1.11.0. Native macOS and Windows checks use the CI matrix, which does not exercise standalone Pi
-  binaries.
+- **Instruction input.** All children use RPC over inherited stdin (passed through by the Windows job launcher).
+  The [bundled receiver](src/instruction-receiver.ts) acknowledges the [initial frame](src/instruction-pipe.ts) after
+  reading it in full. For nonblank instructions it first registers the system prompt hook; only those profiles use an
+  empty `--append-system-prompt` argument to disable Pi's addendum discovery. The base prompt and context files are
+  unchanged. After the run settles and outstanding steers have a receipt or time out, the runner closes stdin to shut
+  Pi down.
 - **Windows scratch.** The parent, the launcher, the job helper and their compilers keep the lease of a run's directory
   open. The parent also holds a lease for the periodic listing from spawn to close.
   [src/windows-scratch-steps.ts](src/windows-scratch-steps.ts) retires a run only while it holds that lease alone, and a

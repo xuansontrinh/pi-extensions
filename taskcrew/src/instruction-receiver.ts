@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
+  BLANK_PROFILE_FRAME,
   INSTRUCTION_FAILURE_EXIT_CODE,
   INSTRUCTION_FRAME,
   INSTRUCTIONS_READY,
@@ -15,24 +16,21 @@ export default function instructionReceiver(pi: ExtensionAPI) {
     if (ctx.mode !== "rpc") return;
     try {
       const frame = await readPipeRecord(process.stdin);
-      if (
-        frame?.type !== INSTRUCTION_FRAME ||
-        frame.id !== marker ||
-        typeof frame.instructions !== "string" ||
-        !frame.instructions.trim()
-      ) {
-        throw new Error("Invalid instruction frame");
-      }
-      const instructions = frame.instructions;
-      pi.on("before_agent_start", (event) => {
-        try {
-          event.systemPromptOptions.appendSystemPrompt = instructions;
-        } catch {
-          // Pi can report a hook exception and continue to the model without the instructions.
-          process.exit(INSTRUCTION_FAILURE_EXIT_CODE);
+      if (frame?.id !== marker) throw new Error("Invalid instruction frame");
+      if (frame.type !== BLANK_PROFILE_FRAME) {
+        const { instructions } = frame;
+        if (frame.type !== INSTRUCTION_FRAME || typeof instructions !== "string" || !instructions.trim()) {
+          throw new Error("Invalid instruction frame");
         }
-      });
-      pi.on("agent_settled", (_event, ctx) => ctx.shutdown());
+        pi.on("before_agent_start", (event) => {
+          try {
+            event.systemPromptOptions.appendSystemPrompt = instructions;
+          } catch {
+            // Pi can report a hook exception and continue to the model without the instructions.
+            process.exit(INSTRUCTION_FAILURE_EXIT_CODE);
+          }
+        });
+      }
       pi.appendEntry(INSTRUCTIONS_READY, marker);
     } catch {
       process.exit(INSTRUCTION_FAILURE_EXIT_CODE);

@@ -11,7 +11,7 @@ import {
   DAY_MS,
   exposedIn,
   historyHome,
-  JSON_AGENT,
+  PLAIN_AGENT,
   openToEveryone,
   ownDirOf,
   recordOf,
@@ -123,7 +123,7 @@ describe("the history settings", () => {
     const { file: expired } = await writtenSession(home.agentDir);
     await writeFile(recordOf(expired), jsonl({ pid: 1 }, { completedAt: Date.now() - 4 * DAY_MS }));
 
-    const notices = await home.delegateBackgroundOnce({ agent: JSON_AGENT, task: "Review auth" });
+    const notices = await home.delegateBackgroundOnce({ agent: PLAIN_AGENT, task: "Review auth" });
 
     expect(home.childSessions().map(({ file }) => file)).toEqual([expired]);
     const refusal = notices.find(({ message }) => /managed commands|taskcrew_command/i.test(message ?? ""));

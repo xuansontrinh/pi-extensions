@@ -8,7 +8,8 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { createCommandLogStore } from "../src/command-logs.js";
 import { COMMAND_OUTPUT_LIMITS, createCommandOutput } from "../src/command-output.js";
 import { createCompletionDelivery } from "../src/completion.js";
-import { describeNumbers, NUMBERS_ENTRY, taskOrigin } from "../src/transcript.js";
+import { taskOrigin } from "../src/task-origin.js";
+import { describeNumbers, NUMBERS_ENTRY } from "../src/transcript.js";
 import { completionControls, messageText, outputControls } from "./support/background-conversation.js";
 
 it("reports all command statuses once even when failures leave no success excerpt budget", async () => {

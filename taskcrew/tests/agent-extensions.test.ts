@@ -11,9 +11,9 @@ const blocked = "The required guard blocked the write.";
 afterEach(() => vi.unstubAllEnvs());
 
 describe.each([
-  { mode: "json", instructions: "" },
-  { mode: "rpc", instructions: "Follow the agent instructions." },
-])("required extensions in $mode mode", ({ mode, instructions }) => {
+  { profile: "blank", instructions: "" },
+  { profile: "custom", instructions: "Follow the agent instructions." },
+])("required extensions with a $profile profile", ({ instructions }) => {
   it("blocks a real built-in tool call without enabling unlisted user extensions", suiteTimeout, async () => {
     const path = join(await makeTempDir(), "would-be-written.txt");
     const { dir, agentDir, options, requests } = await localPi({
@@ -41,7 +41,7 @@ describe.each([
 
     expect.soft(result).toMatchObject({ status: "completed", output: localReply });
     expect(requests).toHaveLength(2);
-    expect.soft(messageText(requests[1]!, "tool").join("\n")).toContain(`${blocked} (${mode})`);
+    expect.soft(messageText(requests[1]!, "tool").join("\n")).toContain(`${blocked} (rpc)`);
     expect.soft(existsSync(path)).toBe(false);
     expect(requests.flatMap((request) => messageText(request, "system")).join("\n")).not.toMatch(
       /UNLISTED_(GLOBAL|PROJECT)_ACTIVE/,

@@ -14,9 +14,8 @@ const [scenarioPath, ...piArgs] = process.argv.slice(2);
 const scenarioDir = dirname(scenarioPath);
 const { steps } = JSON.parse(readFileSync(scenarioPath, "utf8"));
 
-const rpc = piArgs[piArgs.indexOf("--mode") + 1] === "rpc";
 const stopsEarly = steps.some((step) => "exit" in step || "hang" in step);
-const prompt = rpc && !stopsEarly ? await receiveInstructionPrompt() : undefined;
+const prompt = stopsEarly ? undefined : await receiveInstructionPrompt();
 writeFileSync(join(scenarioDir, "pi.pid"), String(process.pid));
 writeFileSync(
   join(scenarioDir, "invocation.json"),
@@ -24,7 +23,7 @@ writeFileSync(
     pid: process.pid,
     cwd: process.cwd(),
     args: piArgs,
-    appendSystemPrompt: prompt ? [prompt.instructions] : [],
+    appendSystemPrompt: prompt?.instructions ? [prompt.instructions] : [],
     task: prompt?.message,
   }),
 );

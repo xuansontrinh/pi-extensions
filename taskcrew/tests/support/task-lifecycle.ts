@@ -1,25 +1,21 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { expect, vi } from "vitest";
+import type { TaskExecution } from "../../src/lifecycle.js";
 import type { TaskView } from "../../src/renderer.js";
 import type { RunResult } from "../../src/runner.js";
+import type { TaskOrigin } from "../../src/task-origin.js";
 import type { createTaskBoard } from "../../src/tool.js";
-import type { Progress } from "../../src/types.js";
 import { gate } from "./display.js";
 import { cancelled } from "./run-results.js";
 import type { withPendingWork } from "./temp-dir.js";
 
-interface Execution {
-  signal: AbortSignal;
-  onStart(): void;
-  onProgress(progress: Progress): void;
-}
-
 interface StartTask {
   kind: "shell" | "agent";
-  run(execution: Execution): Promise<RunResult>;
+  run(execution: TaskExecution): Promise<RunResult>;
   signal?: AbortSignal;
   background?: boolean;
   deadline?: number;
+  onQueued?(number: number): TaskOrigin;
 }
 
 type TaskViewWithMode = TaskView & { kind: StartTask["kind"]; mode: "foreground" | "background" };
@@ -69,7 +65,7 @@ export async function within<T>(work: Promise<T>, description: string): Promise<
 export function holdTask(track: Track, lifecycle: TaskLifecycle, options: Omit<StartTask, "run">) {
   const released = gate();
   let result: RunResult = cancelled;
-  const run = vi.fn((_execution: Execution) =>
+  const run = vi.fn((_execution: TaskExecution) =>
     track(
       released.opened.then(() => result),
       released.open,

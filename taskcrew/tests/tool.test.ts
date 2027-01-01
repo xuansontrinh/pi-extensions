@@ -48,7 +48,12 @@ describe("subagent tool registration", () => {
 
     const { tools } = await loadExtension();
 
-    expect(tools.map((tool) => tool.name).sort()).toEqual(["subagent", "taskcrew_command", "taskcrew_output"]);
+    expect(tools.map((tool) => tool.name).sort()).toEqual([
+      "subagent",
+      "taskcrew_command",
+      "taskcrew_control",
+      "taskcrew_output",
+    ]);
   });
 
   it("offers model and thinkingLevel on a single task and on each parallel task, without a thinking alias", async () => {

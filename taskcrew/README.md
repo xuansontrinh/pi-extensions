@@ -115,8 +115,9 @@ you see the full command, working directory, elapsed time, timeout and retained 
 line breaks with `↵`. In the inspector, long commands wrap and keep their line breaks and spaces. Use PgUp and PgDn to
 scroll between the command and its output.
 
-Tasks keep running while you look. You can move or cancel work, but you can't steer or message a crew member. The
-inspector doesn't show system instructions or private reasoning.
+Tasks keep running while you look. The inspector lets you move or cancel work, but it doesn't send messages to crew
+members. Ask the main agent to [steer a task by number](#steer-or-cancel-a-task-by-number) instead. The inspector doesn't
+show system instructions or private reasoning.
 
 ### Move work to the background
 
@@ -243,7 +244,8 @@ applies when the session becomes compatible.
 Saving **Off** immediately blocks new managed commands and output reads, including calls from other tools. The next
 standard model request omits both tools and the command guidance, even if Pi still lists the tools as active. TaskCrew
 doesn't rewrite Codemode-only listings, replacement prompts or earlier messages, so they may still mention the tools.
-Existing tasks continue: you can still inspect or cancel them locally and receive completion notices.
+Existing tasks continue: you can still inspect or cancel them locally and receive completion notices. The main agent
+can also [request cancellation by task number](#steer-or-cancel-a-task-by-number) without gaining access to command output.
 
 ### Output limits and retention
 
@@ -441,9 +443,8 @@ are not accepted. Pin remote sources to versions or commits you have reviewed.
 
 A missing or empty source, an installation failure, or a child loader or factory failure stops that task before the
 model runs. Other tasks in the batch can still finish. Loading a guard is not a sandbox or proof that its later hooks
-work. Use guards that can run unattended: in a child that uses Pi's RPC mode, as one with instructions does, a request for
-`confirm`, `select`, `input` or `editor` fails the task, even during startup. One-way UI updates are ignored. In JSON mode,
-Pi's own non-interactive behavior applies.
+work. All crew members run in Pi's RPC mode. Use guards that can run unattended: a request for `confirm`, `select`,
+`input` or `editor` fails the task, even during startup. One-way UI updates are ignored.
 
 Another Pi extension can check for this feature after initialization, for example in `session_start`:
 
@@ -517,10 +518,32 @@ that commands stopped, the task is `failed` and says they may still be running. 
 installation that does not finish by the deadline; further remote package runs in the same Pi process wait for it to
 finish. The task keeps the partial output and usage already received.
 
-**Broken instruction pipe.** If writing the instructions or the task to a child fails, cleanup starts at once and has the
+**Broken instruction pipe.** If writing to a child's RPC pipe fails, cleanup starts at once and has the
 same deadline. The task is `failed` with `The instruction pipe failed`, or with the child's own exit error if it ended by
 itself. It keeps the child's error output, partial output and usage. A child that stops reading but keeps its input open
 may cause no write error, and then no cleanup starts.
+
+### Steer or cancel a task by number
+
+Ask the main agent to steer or cancel a specific TaskCrew task. It calls `taskcrew_control` with the number from the
+launch acknowledgement, for example:
+
+- `{"task":12,"action":"steer","message":"Check the freight totals too."}` sends new instructions to a ready, running
+  crew member. Commands, queued or starting crew members, and finished tasks cannot be steered.
+- `{"task":12,"action":"cancel"}` requests cancellation of a queued or running crew member or managed command. Omit
+  `message` when cancelling. The acknowledgement doesn't mean the task stopped; the final result reports whether
+  cancellation succeeded or cleanup failed. Repeating a cancellation request does not change the outcome.
+
+The main agent can only control tasks it launched directly in this live session on the current branch. Calls through
+other tools, restricted helpers, work launched indirectly, and restored history cannot use this control. Pi must
+include the control tool in its tool selection. Other tasks in the batch are unaffected.
+
+Steering doesn't restart the crew member or interrupt its current tool calls. The receipt says whether Pi **queued** the
+message for a later model call after the tools finish or an **extension handled** it. Neither receipt means the crew
+member acted on the message. If Pi doesn't confirm a steer, there is no guarantee it received or queued it.
+
+TaskCrew doesn't copy steering text into control receipts or its own logs. Pi may retain the text in the parent
+conversation and in [optional child history](#history-and-privacy).
 
 ## Results in the conversation
 

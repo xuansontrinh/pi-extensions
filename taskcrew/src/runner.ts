@@ -1,3 +1,4 @@
+import { addAbortListener } from "node:events";
 import { existsSync } from "node:fs";
 import { basename } from "node:path";
 import type { Writable } from "node:stream";
@@ -7,7 +8,13 @@ import { createEventParser } from "./events.js";
 import { createExecutionState } from "./execution-state.js";
 import { isRemoteExtensionSource, resolveAgentExtensions } from "./extensions.js";
 import type { HistorySession, HistoryStore } from "./history.js";
-import { INSTRUCTION_FAILURE_EXIT_CODE, INSTRUCTION_FRAME, INSTRUCTIONS_READY } from "./instruction-pipe.js";
+import {
+  BLANK_PROFILE_FRAME,
+  INSTRUCTION_FAILURE_EXIT_CODE,
+  INSTRUCTION_FRAME,
+  INSTRUCTIONS_READY,
+  writePipeRecord,
+} from "./instruction-pipe.js";
 import { until } from "./process-ownership.js";
 import {
   remainingMs,
@@ -26,6 +33,9 @@ export interface PiInvocation {
   args: string[];
 }
 
+type SteerDisposition = "queued" | "handled";
+export type Steer = (message: string, signal?: AbortSignal) => Promise<SteerDisposition>;
+
 export interface RunOptions {
   agent: AgentDefinition;
   task: string;
@@ -42,6 +52,8 @@ export interface RunOptions {
   onResolvingExtensions?: () => void;
   /** Only a successful spawn is a dispatch. */
   onStart?: () => void;
+  onExecutionEnd?: () => void;
+  onSteeringReady?: (steer: Steer) => void;
   /** Called after each chunk of the child's output and once it has ended, for display only. */
   onProgress?: (progress: Progress) => void;
 }
@@ -60,6 +72,59 @@ export interface RunResult {
 }
 
 const STDERR_LIMIT = 4000;
+const STEER_TIMEOUT_MS = 4000;
+
+function steeringChannel(input: Writable) {
+  const pending = new Map<string, { resolve(value: SteerDisposition): void; reject(error: Error): void }>();
+  let sequence = 0;
+  let closed = false;
+  let ending = false;
+  const endIfDrained = () => {
+    if (ending && !closed && pending.size === 0) input.end();
+  };
+  const disconnected = () => new Error("The steering channel closed before Pi acknowledged the request.");
+  return {
+    async send(message: string, signal?: AbortSignal): Promise<SteerDisposition> {
+      signal?.throwIfAborted();
+      if (ending) throw new Error("The subagent is no longer running.");
+      if (closed || input.destroyed || input.writableEnded) throw disconnected();
+      if (input.writableNeedDrain) throw new Error("The steering channel is busy; try again later.");
+      const id = `steer-${++sequence}`;
+      let timer: NodeJS.Timeout | undefined;
+      let listener: ReturnType<typeof addAbortListener> | undefined;
+      try {
+        return await new Promise<SteerDisposition>((resolve, reject) => {
+          pending.set(id, { resolve, reject });
+          timer = setTimeout(
+            () => reject(new Error("Pi did not acknowledge the steering request in time.")),
+            STEER_TIMEOUT_MS,
+          );
+          if (signal) listener = addAbortListener(signal, () => reject(signal.reason));
+          writePipeRecord(input, { type: "steer", id, message });
+        });
+      } finally {
+        clearTimeout(timer);
+        listener?.[Symbol.dispose]();
+        pending.delete(id);
+        endIfDrained();
+      }
+    },
+    acknowledge(id: string, disposition: unknown) {
+      const request = pending.get(id);
+      if (disposition === "queued" || disposition === "handled") request?.resolve(disposition);
+      else request?.reject(new Error("Pi did not accept the steering request."));
+    },
+    endWhenDrained() {
+      ending = true;
+      endIfDrained();
+    },
+    close() {
+      closed = true;
+      for (const request of pending.values()) request.reject(disconnected());
+      pending.clear();
+    },
+  };
+}
 
 /** Re-enters the running pi when the parent is a pi binary, otherwise relies on `pi` being on PATH. */
 function currentPi(): PiInvocation {
@@ -75,14 +140,14 @@ function currentPi(): PiInvocation {
 const instructionReceiver = fileURLToPath(new URL("./instruction-receiver.ts", import.meta.url));
 
 function piArguments(
-  { task, resolved, projectTrusted }: RunOptions,
+  { resolved, projectTrusted }: RunOptions,
   privateInstructions: boolean,
   extensionPaths: string[],
   session: HistorySession | undefined,
 ): string[] {
   return [
     "--mode",
-    privateInstructions ? "rpc" : "json",
+    "rpc",
     "-p",
     ...(session ? ["--session", session.file] : ["--no-session"]),
     "--no-extensions",
@@ -94,9 +159,10 @@ function piArguments(
     ...(resolved.thinkingLevel ? ["--thinking", resolved.thinkingLevel] : []),
     ...(resolved.tools.length > 0 ? ["--tools", resolved.tools.join(",")] : ["--no-tools"]),
     // Load the receiver first so later prompt hooks see the agent's instructions.
-    ...(privateInstructions ? ["--extension", instructionReceiver, "--append-system-prompt", ""] : []),
+    "--extension",
+    instructionReceiver,
+    ...(privateInstructions ? ["--append-system-prompt", ""] : []),
     ...extensionPaths.flatMap((path) => ["--extension", path]),
-    ...(privateInstructions ? [] : [`Task: ${task}`]),
   ];
 }
 
@@ -184,7 +250,7 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
   }
 
   const privateInstructions = agent.instructions.trim() !== "";
-  let instructionsReady = false;
+  let receiverReady = false;
   let promptHandled = false;
   let inputFailure: string | undefined;
   const causedByCleanup: CausedStatuses = new Set();
@@ -192,7 +258,8 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
   let stderr = "";
   let loadFailure: string | undefined;
   let parser: ReturnType<typeof createEventParser> | undefined;
-  let input: Writable | null;
+  let input: Writable | undefined;
+  let closeSteering: (() => void) | undefined;
   const reportProgress = (isOver = false) => {
     const reportedThinkingLevel = state.reportedThinkingLevel();
     const lastTool = state.lastTool();
@@ -213,11 +280,12 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
       cwd,
       signal,
       record: session?.record,
-      pipeInput: privateInstructions,
+      pipeInput: true,
       causedByCleanup,
       onCancel() {
+        closeSteering?.();
         // EOF can make an acknowledged child exit before cleanup can find its descendants.
-        if (!instructionsReady) input?.destroy();
+        if (!receiverReady) input?.destroy();
       },
       onFinish() {
         if (parser) state.apply(parser.end(), Date.now());
@@ -228,56 +296,67 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
         });
         // On Windows this is the pid of the launcher.
         if (child.pid !== undefined && process.platform !== "win32") session?.usedBy(child.pid);
-        const stdin = (input = child.stdin);
-        const childParser = (parser = createEventParser(
-          stdin
-            ? (record) => {
-                if (isStopping()) return;
-                if (
-                  record.type === "extension_ui_request" &&
-                  ["confirm", "select", "input", "editor"].includes(record.method)
-                ) {
-                  dialogFailure = `Agent "${agent.name}" requested an interactive ${record.method} dialog. Use extensions that can run unattended.`;
-                  cancel();
-                  return;
-                }
-                if (stdin.destroyed || stdin.writableEnded) return;
-                if (
-                  record.type === "entry_appended" &&
-                  record.entry?.customType === INSTRUCTIONS_READY &&
-                  record.entry.data === marker &&
-                  !instructionsReady
-                ) {
-                  instructionsReady = true;
-                  stdin.write(`${JSON.stringify({ type: "prompt", id: marker, message: `Task: ${options.task}` })}\n`);
-                } else if (!instructionsReady && record.type === "extension_error") {
-                  inputFailure =
-                    typeof record.extensionPath === "string" && record.extensionPath !== instructionReceiver
-                      ? `Extension "${record.extensionPath}" failed during startup`
-                      : "The instruction receiver failed before confirming delivery";
-                  if (typeof record.error === "string") inputFailure += `: ${record.error}`;
-                  stdin.end();
-                } else if (record.type === "response" && record.id === marker) {
-                  if (record.success === false) {
-                    if (instructionsReady && record.command === "prompt" && typeof record.error === "string") {
-                      inputFailure = record.error;
-                    }
-                    stdin.end();
-                  } else if (
-                    instructionsReady &&
-                    record.command === "prompt" &&
-                    record.success === true &&
-                    record.data?.disposition === "handled"
-                  ) {
-                    // A handled prompt does not start a run, so there may be no agent_settled to shut Pi down.
-                    promptHandled = true;
-                    stdin.end();
-                  }
-                }
+        const stdin = (input = child.stdin!);
+        let promptStarted = false;
+        let running = false;
+        const steering = steeringChannel(stdin);
+        closeSteering = steering.close;
+        stdin.once("close", steering.close);
+        child.stdout.once("close", steering.close);
+        const childParser = (parser = createEventParser((record) => {
+          if (isStopping()) return;
+          if (
+            record.type === "extension_ui_request" &&
+            ["confirm", "select", "input", "editor"].includes(record.method)
+          ) {
+            dialogFailure = `Agent "${agent.name}" requested an interactive ${record.method} dialog. Use extensions that can run unattended.`;
+            cancel();
+            return;
+          }
+          if (stdin.destroyed || stdin.writableEnded) return;
+          if (
+            !receiverReady &&
+            record.type === "entry_appended" &&
+            record.entry?.customType === INSTRUCTIONS_READY &&
+            record.entry.data === marker
+          ) {
+            receiverReady = true;
+            writePipeRecord(stdin, { type: "prompt", id: marker, message: `Task: ${options.task}` });
+          } else if (!receiverReady && record.type === "extension_error") {
+            inputFailure =
+              typeof record.extensionPath === "string" && record.extensionPath !== instructionReceiver
+                ? `Extension "${record.extensionPath}" failed during startup`
+                : "The instruction receiver failed before confirming delivery";
+            if (typeof record.error === "string") inputFailure += `: ${record.error}`;
+            stdin.end();
+          } else if (record.type === "response" && record.id === marker) {
+            if (record.success === false) {
+              if (receiverReady && record.command === "prompt") {
+                inputFailure = typeof record.error === "string" ? record.error : "Pi rejected the task prompt";
               }
-            : undefined,
-        ));
-        stdin?.on("error", (error: Error) => {
+              stdin.end();
+            } else if (receiverReady && record.command === "prompt" && record.success === true) {
+              if (record.data?.disposition === "handled") {
+                // No run started, so there may be no agent_settled.
+                promptHandled = true;
+                stdin.end();
+              } else if (record.data?.disposition === "started") {
+                promptStarted = true;
+                if (running) options.onSteeringReady?.(steering.send);
+              }
+            }
+          } else if (record.type === "agent_start") {
+            running = true;
+            if (promptStarted) options.onSteeringReady?.(steering.send);
+          } else if (record.type === "agent_settled" && typeof record.aborted === "boolean") {
+            running = false;
+            steering.endWhenDrained();
+          } else if (record.type === "response" && record.command === "steer" && typeof record.id === "string") {
+            // An RPC error can quote the submitted text.
+            steering.acknowledge(record.id, record.success === true ? record.data?.disposition : undefined);
+          }
+        }));
+        stdin.on("error", (error: Error) => {
           inputFailure ??= `The instruction pipe failed: ${error.message}`;
           cancel();
         });
@@ -298,11 +377,17 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
           }
           stderr = buffered.slice(-STDERR_LIMIT);
         });
-        stdin?.write(`${JSON.stringify({ type: INSTRUCTION_FRAME, id: marker, instructions: agent.instructions })}\n`);
+        writePipeRecord(
+          stdin,
+          privateInstructions
+            ? { type: INSTRUCTION_FRAME, id: marker, instructions: agent.instructions }
+            : { type: BLANK_PROFILE_FRAME, id: marker },
+        );
       },
     },
     resources,
   );
+  options.onExecutionEnd?.();
   reportProgress(true);
   // A child that outlived cleanup has no exit status.
   const exitStatus = outcome.signal ?? outcome.code;
@@ -344,13 +429,19 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
   if (inputFailure && lostLoadFailure) inputFailure += `\n${lostLoadFailure}`;
   if (inputFailure && (exitStatus === null || causedByCleanup.has(exitStatus))) return failed(inputFailure);
   if (outcome.signal) return failed(`pi was terminated by signal ${outcome.signal}`);
-  if (privateInstructions && outcome.code === INSTRUCTION_FAILURE_EXIT_CODE) {
-    return failed("The instruction receiver could not install the system instructions");
+  if (outcome.code === INSTRUCTION_FAILURE_EXIT_CODE) {
+    return failed(
+      privateInstructions
+        ? "The instruction receiver could not install the system instructions"
+        : "The instruction receiver could not initialize the RPC session",
+    );
   }
   if (outcome.code !== 0) return failed(lostLoadFailure ?? `pi exited with code ${outcome.code}`);
   if (inputFailure) return failed(inputFailure);
-  if (privateInstructions && !instructionsReady)
-    return failed("Pi did not confirm delivery of the system instructions");
+  if (!receiverReady)
+    return failed(
+      privateInstructions ? "Pi did not confirm delivery of the system instructions" : "Pi did not confirm RPC startup",
+    );
   const reply = state.result();
   if ("error" in reply) {
     return failed(

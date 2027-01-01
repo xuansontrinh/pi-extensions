@@ -11,8 +11,9 @@ import {
 import { expect, it, onTestFinished, vi } from "vitest";
 import * as processOwnership from "../src/process-ownership.js";
 import { completionMessages, observeConversation, waitForCompletion } from "./support/background-conversation.js";
-import { delegationHome, holdRuns, writeProjectAgent } from "./support/delegation.js";
+import { delegationHome, holdRuns, waitForStartedTasks, writeProjectAgent } from "./support/delegation.js";
 import { gate, scout } from "./support/display.js";
+import { scoutHome } from "./support/inspection.js";
 import { suiteTimeout } from "./support/ownership.js";
 import { patient } from "./support/readiness.js";
 import { writeSettings } from "./support/settings.js";
@@ -29,6 +30,7 @@ import {
   shellHome,
   shellSession,
 } from "./support/shell-session.js";
+import { cancelInput, controlTool, startCrewTask } from "./support/task-control.js";
 import { within } from "./support/task-lifecycle.js";
 import { withPendingWork, writeFileIn } from "./support/temp-dir.js";
 
@@ -358,6 +360,23 @@ it(
     await expect(readFile(join(home.cwd, "forbidden"))).rejects.toMatchObject({ code: "ENOENT" });
   },
 );
+
+it("refuses restricted helper control of a directly launched running crew member", suiteTimeout, async () => {
+  const pi = await shellSession(await scoutHome());
+  const runs = holdRuns();
+  await withPendingWork(async (track) => {
+    const task = await startCrewTask(pi, track, "Review the checkout flow");
+    await waitForStartedTasks(runs, 1);
+    expect((await modelRequest(pi)).tools).toContain(controlTool);
+    vi.stubEnv(processOwnership.RUN_MARKER_VARIABLE, process.env[processOwnership.RUN_MARKER_VARIABLE] ?? randomUUID());
+
+    const result = await pi.command(controlTool, cancelInput(task), "restricted-control");
+
+    expect(result).toMatchObject({ isError: true, text: expect.stringContaining("unavailable in restricted helpers") });
+    expect(runs[0]!.options.signal?.aborted).toBe(false);
+    expect(pi.lifecycle.inspect(task)?.status).toBe("running");
+  });
+});
 
 it("does not grant command access in an untrusted Pi project", suiteTimeout, async () => {
   const home = await shellHome();

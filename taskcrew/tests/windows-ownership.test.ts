@@ -754,7 +754,7 @@ describe("Windows cancellation of a run", () => {
   const resolved = { model: undefined, thinkingLevel: undefined, tools: [] };
 
   /** A launcher that reports its spawn as Node does, and closes once it is told to. */
-  function launcher(stdin: PassThrough | null = null) {
+  function launcher(stdin = new PassThrough()) {
     const child = Object.assign(new EventEmitter(), {
       pid: 200,
       exitCode: null,

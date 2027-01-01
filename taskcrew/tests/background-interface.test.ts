@@ -486,7 +486,8 @@ it(
     const glossary = await readFile(join(docs, "..", "GLOSSARY.md"), "utf8");
     const overview = await readFile(join(docs, "..", "README.md"), "utf8");
     const home = await shellHome({});
-    const taskTools = ["subagent", "taskcrew_command", "taskcrew_output"];
+    const crewTools = ["subagent", "taskcrew_control"];
+    const taskTools = [...crewTools, "taskcrew_command", "taskcrew_output"];
     let registered: string[] = [];
     const pi = await shellSession(home, {
       after: [
@@ -503,7 +504,7 @@ it(
     expect.soft(registered).toContain("taskcrew");
     const enabled = await shellSession(await shellHome());
     for (const [host, expected] of [
-      [pi, ["subagent"]],
+      [pi, crewTools],
       [enabled, taskTools],
     ] as const) {
       await host.prompt();

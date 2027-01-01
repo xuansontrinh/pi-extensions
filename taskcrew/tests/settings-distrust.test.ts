@@ -14,7 +14,7 @@ import {
   closeSettings,
   DAY_MS,
   historyHome,
-  JSON_AGENT,
+  PLAIN_AGENT,
   ownDirOf,
   recordOf,
   settingsOf,
@@ -59,7 +59,7 @@ it("runs tasks without saving them, with a warning, if a file takes the place of
   const home = await historyHome();
   const obstacle = await writeFileIn(home.agentDir, "taskcrew", "Not a directory");
 
-  const notices = await home.delegateBackgroundOnce({ agent: JSON_AGENT, task: "Review auth" });
+  const notices = await home.delegateBackgroundOnce({ agent: PLAIN_AGENT, task: "Review auth" });
 
   expect(home.childSessions()).toEqual([]);
   expect(notices.at(-1)!.message).toMatch(/without saving their history: .*taskcrew is not a directory/);
@@ -75,7 +75,7 @@ it.runIf(canDenyAccess)(
     await writeFile(recordOf(expired), jsonl({ pid: 1 }, { completedAt: Date.now() - 4 * DAY_MS }));
     await denyAccess(ownDirOf(home.agentDir));
 
-    const notices = await home.delegateBackgroundOnce({ agent: JSON_AGENT, task: "Review auth" });
+    const notices = await home.delegateBackgroundOnce({ agent: PLAIN_AGENT, task: "Review auth" });
 
     expect(notices.at(-1)).toMatchObject({
       notifyType: "warning",

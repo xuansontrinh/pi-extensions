@@ -3,6 +3,7 @@
 - Keep each extension in its own top-level directory, alongside its documentation and tests.
 - Keep the root README and glossary about the collection. Update the README when adding an extension or changing its availability.
 - Check the extension API against the installed Pi documentation and examples before changing an integration.
+- Read `docs/agents/taskcrew-development.md` when changing how TaskCrew communicates with child processes.
 - Before implementing a feature, identify what Pi owns and what the extension owns. Prefer Pi’s existing APIs over a second layer that manages the same state or behavior. If overlap is unavoidable, document why and which side has the final say.
 - Keep changes within the extension. Pi’s own implementation is always out of scope. Use supported Pi APIs rather than modifying, replacing or bypassing its internals. Only suggest a separate upstream contribution when compelling evidence shows it would be substantially simpler or more effective than an extension-level solution. Never pursue it without explicit approval.
 - When composing Pi extensions that modify the system prompt, check hook ordering. An extension returning `systemPrompt` can override later changes to `systemPromptOptions`. Verify that the final model request contains all intended instructions.

@@ -1,7 +1,9 @@
 import { getEventListeners } from "node:events";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { createTaskLifecycle } from "../src/lifecycle.js";
+import { taskOrigin } from "../src/task-origin.js";
 import { createTaskBoard } from "../src/tool.js";
 import { emptyUsage } from "../src/types.js";
 import { completed, failed } from "./support/delegation.js";
@@ -112,6 +114,24 @@ it.each(["agent", "shell"] as const)("stops a moved %s at its original execution
     expect(signal.aborted).toBe(true);
     task.finish(cancelled);
     await task.final;
+  });
+});
+
+it("does not cancel an owned task after execution ends but before its result settles", async () => {
+  const lifecycle = createTaskLifecycle({ board: createTaskBoard() });
+  const session = SessionManager.inMemory();
+  session.appendCustomEntry("launch", {});
+  await withPendingWork(async (track) => {
+    const task = holdTask(track, lifecycle, { kind: "agent", onQueued: () => taskOrigin(session)! });
+    const { signal, onStart, onExecutionEnd } = await task.execution();
+    onStart();
+    onExecutionEnd();
+
+    expect(lifecycle.cancelOwned(task.number, session)).toBe("finished");
+    expect(signal.aborted).toBe(false);
+    const result = completed("Finished before cancellation.");
+    task.finish(result);
+    await expect(task.final).resolves.toEqual(result);
   });
 });
 
