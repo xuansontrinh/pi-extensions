@@ -17,6 +17,7 @@ const preparationMetrics = [
 ] as const;
 const foregroundMetrics = ["submissionToCompletion", "queueWait", "execution", "taskCompletion"] as const;
 const backgroundMetrics = [...foregroundMetrics, "acknowledgement"] as const;
+const historyMetrics = ["historyRead", "historyWrite", "historyCleanup"] as const;
 
 const metricsByScenario = {
   "agent-discovery": ["discovery", "configuration"],
@@ -32,6 +33,10 @@ const metricsByScenario = {
   "background-1": backgroundMetrics,
   "background-2": backgroundMetrics,
   "background-3": backgroundMetrics,
+  activity: ["activityProcessing", "activityRendering"],
+  "history-small": historyMetrics,
+  "history-large": historyMetrics,
+  inspector: ["inspectorOpen", "inspectorNavigation", "inspectorRefresh"],
 } as const;
 
 export type Scenario = keyof typeof metricsByScenario;
