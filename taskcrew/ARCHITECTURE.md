@@ -18,6 +18,8 @@ or taking over a task, and Loopwright hook integration.
 flowchart TD
   pi["Pi (host)"] --> index["index.ts: tool, /taskcrew command, shutdown"]
   index --> tool["src/tool.ts: validate, resolve, admit, report"]
+  index --> control["src/control.ts: model-only task control"]
+  control --> lifecycle
   index --> inspector["src/inspector.ts: task list, inspector and controls"]
   index --> settings["src/settings.ts: settings view"]
   index --> renderer["src/renderer.ts: labels, live area and result lines"]
@@ -137,6 +139,10 @@ sequenceDiagram
   A start or move to the background changes the caller's response to a receipt without restarting the task or replacing
   its final result. Only crew members go through the FIFO scheduler. Managed commands and crew members share process
   ownership and cleanup, not each other's permissions.
+- **Task control.** Pi owns tool selection and rejects nested calls to the model-only control tool. TaskCrew records
+  ownership in the lifecycle only when a direct launch writes its task numbers. The in-memory owner ties the task to
+  that entry and session; restored history does not grant control. Cancellation uses the same per-task abort and
+  final-result path as the inspector, without consulting the settings for command launches or output access.
 - **Managed tools.** Pi owns tool selection and restoration, call and result hooks, and prompt construction. Both tools
   use `prepareLoadout` in [`src/command.ts`](src/command.ts) to hide their declarations when unavailable. Pi builds the
   standard rules from visible tools' `promptGuidelines`. Hidden tools can still be callable, so each execution checks

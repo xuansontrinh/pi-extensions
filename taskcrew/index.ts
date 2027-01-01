@@ -23,6 +23,7 @@ import {
 import { registerManagedCommand } from "./src/command.js";
 import { createCompletionDelivery, sessionIdle } from "./src/completion.js";
 import { DEFAULT_CONFIG, loadConfig } from "./src/config.js";
+import { registerTaskControl } from "./src/control.js";
 import { cleanupHistory } from "./src/history-cleanup.js";
 import { createInspector } from "./src/inspector.js";
 import { createTaskLifecycle, type TaskLifecycle } from "./src/lifecycle.js";
@@ -49,6 +50,7 @@ import {
 } from "./src/renderer.js";
 import { createScheduler } from "./src/scheduler.js";
 import { openSettings } from "./src/settings.js";
+import { onTaskOrigin, taskOrigin, type TaskOrigin } from "./src/task-origin.js";
 import {
   createSubagentTool,
   createTaskBoard,
@@ -72,7 +74,6 @@ import {
   latestReplyId,
   latestResults,
   NUMBERS_ENTRY,
-  onTaskOrigin,
   OUTCOMES_ENTRY,
   recordedCommands,
   recordedNumbers,
@@ -80,11 +81,9 @@ import {
   savedTasks,
   sharesIdWithOtherTool,
   shownTurns,
-  taskOrigin,
   ungroupedTurns,
   type CallPlace,
   type CompletionStatus,
-  type TaskOrigin,
 } from "./src/transcript.js";
 import { COMMAND_TOOL, isLive, type SubagentConfig } from "./src/types.js";
 import { FINAL_STATUSES, listIn, REPLY_WITHHELD, valueIn, withholdReply, type Dispatch } from "./src/verification.js";
@@ -186,6 +185,7 @@ export default function subagentExtension(
   const lifecycle = injected && "startBatch" in injected ? injected : createTaskLifecycle({ board: createTaskBoard() });
   const { board } = lifecycle;
   const sessionController = new AbortController();
+  registerTaskControl(pi, lifecycle, sessionController.signal);
   const wakeArgs = `${COMPLETION_WAKE}=${randomUUID()}`;
   let completionWake: ((ctx: ExtensionCommandContext) => Promise<void>) | undefined;
   const taskcrewCommand = () =>
@@ -220,6 +220,7 @@ export default function subagentExtension(
   /** The calls of the current parent turn, in submission order. Those to other tools count too, but have no tasks. */
   let startedCalls: StartedCall[] = [];
   let preflight: StartedCall | undefined;
+  let pendingInput: StartedCall | undefined;
   /** The calls of the latest turn that ran a task, also once it has ended. */
   let currentRun: StartedCall[] = [];
   /** The calls by other tools that still run. The session gets the outcomes of a batch only once all of it has ended. */
@@ -543,14 +544,9 @@ export default function subagentExtension(
         const isBackground = tasks[0]?.mode === "background";
         if (isFirst) {
           taskIds = tasks.map(({ id }) => id);
-          const numbers = taskIds.map(Number);
-          if (isAnnounced) {
-            pi.appendEntry(NUMBERS_ENTRY, describeNumbers(started?.place, numbers, isBackground));
-            origin = taskOrigin(ctx.sessionManager);
-          }
           if (started) {
             started.startedInBackground = isBackground;
-            settleNumbers(started.place.position, numbers);
+            settleNumbers(started.place.position, taskIds.map(Number));
           }
         }
         if (started) {
@@ -616,6 +612,13 @@ export default function subagentExtension(
               calls.add(recording);
             },
             (phase) => started && showApproval(started, phase),
+            // Record the number entry as the branch anchor, not an ancestor shared by sibling branches.
+            (numbers, background) => {
+              if (!isAnnounced) return;
+              pi.appendEntry(NUMBERS_ENTRY, describeNumbers(started?.place, numbers, background));
+              origin = taskOrigin(ctx.sessionManager);
+              if (started) return origin;
+            },
           ),
         )
         .then((result) => {
@@ -749,7 +752,7 @@ export default function subagentExtension(
     const isSubagent = toolName === SUBAGENT_TOOL.name;
     // SDK sessions can run tools without emitting session_start.
     if (isSubagent && !session) board.resumeNumbering(lastTaskNumber(ctx.sessionManager));
-    if (parentToolCallId) return;
+    if (parentToolCallId !== undefined) return;
     const place = { replyId: latestReplyId(ctx.sessionManager), position: startedCalls.length };
     const call = {
       place,
@@ -764,13 +767,17 @@ export default function subagentExtension(
     startedCalls.push(call);
     // Pi preflights siblings in order. Once execution begins, crew trust prompts have their own callback.
     preflight = isSubagent || toolName === COMMAND_TOOL ? call : undefined;
+    pendingInput = preflight;
     const original = repliedCalls[place.position]?.args;
     if (toolName === COMMAND_TOOL && original) commandCalls.set(original, call);
   });
-  // Pi emits this for one call before it starts the next.
-  pi.on("tool_call", ({ toolName, input, parentToolCallId }) => {
+  // Pi preflights direct calls in order but omits empty nested parent IDs here. Don't reuse a sibling's start.
+  pi.on("tool_call", ({ toolName, toolCallId, input, parentToolCallId }) => {
     if (toolName === SUBAGENT_TOOL.name || toolName === COMMAND_TOOL) {
-      callsByInput.set(input, parentToolCallId ? undefined : startedCalls.at(-1));
+      const call = pendingInput;
+      const direct = parentToolCallId === undefined && call?.toolName === toolName && call.toolCallId === toolCallId;
+      if (direct) pendingInput = undefined;
+      callsByInput.set(input, direct ? call : undefined);
     }
   });
   pi.on("ui_prompt_start", ({ kind }) => {
@@ -782,7 +789,11 @@ export default function subagentExtension(
   // Pi ends a call that it does not run, which has no duration, before it starts the next. The results of all calls
   // follow only once the others have run.
   pi.on("tool_execution_end", ({ durationMs, parentToolCallId, toolCallId, toolName, isError }) => {
-    if (parentToolCallId) return;
+    if (parentToolCallId !== undefined) return;
+    // Validation can skip tool_call, and the first matching end record may belong to a sibling with the same ID.
+    if (durationMs === undefined && pendingInput?.toolName === toolName && pendingInput.toolCallId === toolCallId) {
+      pendingInput = undefined;
+    }
     const call = startedCalls.find(
       (call) => !call.ended && call.toolName === toolName && call.toolCallId === toolCallId,
     );

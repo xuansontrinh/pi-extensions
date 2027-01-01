@@ -10,8 +10,8 @@ vi.mock("../src/runner.js");
 vi.mock("../src/windows-scratch.js", () => ({ reclaimCompilerScratch }));
 
 const TASK = "Review auth";
-/** Has more digits than a timestamp or an ID, so that none of those can contain it by chance. */
-const COUNT = Number.MAX_SAFE_INTEGER;
+/** Distinct from timestamps, IDs and the task-number limit saved in tool declarations. */
+const COUNT = 8_987_654_321_012_345;
 const countsIn = (text: string) => text.split(String(COUNT)).length - 1;
 
 async function expectDelegationWorks(pi: Pi) {

@@ -3,6 +3,7 @@ import { BUDGET_MS, errorCode } from "./process-ownership.js";
 import { formatTimeout, MAX_VIEW_CHARS, type TaskView } from "./renderer.js";
 import type { RunResult } from "./runner.js";
 import type { createTaskBoard } from "./tool.js";
+import { onTaskOrigin, type TaskOrigin } from "./task-origin.js";
 import { emptyUsage, type Progress } from "./types.js";
 import { FINAL_STATUSES, withholdReply } from "./verification.js";
 
@@ -22,7 +23,6 @@ export interface TaskExecution {
 interface Work {
   kind: ManagedView["kind"];
   identity?: Pick<TaskView, "agent" | "task" | "title" | "model" | "thinkingLevel" | "cwd">;
-  onQueued?(number: number): void;
   run: ((execution: TaskExecution) => Promise<RunResult>) | RunResult;
   deadline?: number;
   timeoutMs?: number;
@@ -35,6 +35,7 @@ interface Caller {
   background?: boolean;
   acknowledgeOnStart?: boolean;
   withholdReplies?: boolean;
+  recordLaunch?(numbers: number[], background: boolean): TaskOrigin | void;
   onUpdate?(views: TaskView[]): void;
 }
 
@@ -49,6 +50,7 @@ interface ActiveTask {
   activeBatch(): number[];
   moveTargets(): number[];
   cancel(reason?: unknown): void;
+  requestCancellation(): "requested" | "pending" | "finished";
 }
 
 function atDeadline(deadline: number, run: () => void): () => void {
@@ -71,14 +73,18 @@ export function createTaskLifecycle({
 }) {
   const active = new Map<number, ActiveTask>();
   const results = new Map<number, RunResult>();
+  const owners = new Map<number, TaskOrigin>();
   const unsubscribe = board.subscribe((_view, removed) => {
-    for (const id of removed) results.delete(Number(id));
+    for (const id of removed) {
+      results.delete(Number(id));
+      owners.delete(Number(id));
+    }
   });
   let closing = false;
 
   function startBatch(
     work: Work[],
-    { signal: caller, background = false, acknowledgeOnStart, withholdReplies, onUpdate }: Caller,
+    { signal: caller, background = false, acknowledgeOnStart, withholdReplies, recordLaunch, onUpdate }: Caller,
   ) {
     const pendingReceipt = background && acknowledgeOnStart;
     if (closing) throw new Error("This TaskCrew session has shut down.");
@@ -113,7 +119,7 @@ export function createTaskLifecycle({
     const report = () => {
       if (ready) onUpdate?.(tasks.map(({ view }) => view));
     };
-    const tasks = work.map(({ kind, identity, onQueued, run, deadline, timeoutMs, moveAfterMs, commandOutput }) => {
+    const tasks = work.map(({ kind, identity, run, deadline, timeoutMs, moveAfterMs, commandOutput }) => {
       const number = board.nextNumber();
       let view: ManagedView = {
         id: String(number),
@@ -185,7 +191,19 @@ export function createTaskLifecycle({
           });
         }, cleanupTimeoutMs);
       };
-      active.set(number, { final, move, activeBatch, moveTargets, cancel });
+      active.set(number, {
+        final,
+        move,
+        activeBatch,
+        moveTargets,
+        cancel,
+        requestCancellation() {
+          if (signal.aborted) return "pending";
+          if (executionEnded) return "finished";
+          cancel();
+          return "requested";
+        },
+      });
       return {
         number,
         final,
@@ -215,7 +233,6 @@ export function createTaskLifecycle({
           }
           if (!signal.aborted && deadline !== undefined) clearDeadline = atDeadline(deadline, cancel);
           publish();
-          onQueued?.(number);
           void Promise.resolve()
             .then(() => {
               signal.throwIfAborted();
@@ -281,11 +298,14 @@ export function createTaskLifecycle({
     const cancelAll = () => tasks.forEach(({ cancel }) => cancel(caller?.reason));
     if (caller?.aborted) cancelAll();
     else if ((!background || pendingReceipt) && caller) listener = addAbortListener(caller, cancelAll);
+    const numbers = tasks.map(({ number }) => number);
     // No queued runner can start until this synchronous handoff succeeds.
     try {
       for (const task of tasks) task.begin();
+      const owner = recordLaunch?.(numbers, background);
       ready = true;
       report();
+      if (owner) for (const number of numbers) if (board.get(String(number))) owners.set(number, owner);
     } catch (error) {
       ready = false;
       detachCaller();
@@ -304,19 +324,24 @@ export function createTaskLifecycle({
     // Each runner gets its synchronous admission step before the receipt snapshots the queue.
     if (background && !pendingReceipt) queueMicrotask(acknowledge);
     const final = Promise.all(tasks.map(({ final }) => final)).finally(detachCaller);
-    return { numbers: tasks.map(({ number }) => number), response: Promise.race([receipt, final]), final };
+    return { numbers, response: Promise.race([receipt, final]), final };
   }
 
   function start({
     signal,
     background,
     acknowledgeOnStart,
+    onQueued,
     ...work
-  }: Work & Pick<Caller, "signal" | "background" | "acknowledgeOnStart">) {
+  }: Work &
+    Pick<Caller, "signal" | "background" | "acknowledgeOnStart"> & {
+      onQueued?(number: number): TaskOrigin | void;
+    }) {
     const { numbers, response, final } = startBatch([work], {
       ...(signal && { signal }),
       background: background ?? false,
       acknowledgeOnStart: acknowledgeOnStart ?? false,
+      ...(onQueued && { recordLaunch: ([number]) => onQueued(number!) }),
     });
     return {
       number: numbers[0]!,
@@ -337,6 +362,10 @@ export function createTaskLifecycle({
     activeBatch: (number: number) => active.get(number)?.activeBatch() ?? [],
     moveTargets: (number: number) => active.get(number)?.moveTargets() ?? [],
     cancel: (number: number) => active.get(number)?.cancel(),
+    cancelOwned(number: number, session: Parameters<typeof onTaskOrigin>[1]) {
+      const owner = owners.get(number);
+      if (owner && onTaskOrigin(owner, session)) return active.get(number)?.requestCancellation() ?? "finished";
+    },
     async wait(number: number): Promise<RunResult> {
       const task = active.get(number);
       if (task) return task.final;

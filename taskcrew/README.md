@@ -243,7 +243,8 @@ applies when the session becomes compatible.
 Saving **Off** immediately blocks new managed commands and output reads, including calls from other tools. The next
 standard model request omits both tools and the command guidance, even if Pi still lists the tools as active. TaskCrew
 doesn't rewrite Codemode-only listings, replacement prompts or earlier messages, so they may still mention the tools.
-Existing tasks continue: you can still inspect or cancel them locally and receive completion notices.
+Existing tasks continue: you can still inspect or cancel them locally and receive completion notices. The main agent
+can also [request cancellation by task number](#cancel-a-task-by-number) without gaining access to command output.
 
 ### Output limits and retention
 
@@ -521,6 +522,20 @@ finish. The task keeps the partial output and usage already received.
 same deadline. The task is `failed` with `The instruction pipe failed`, or with the child's own exit error if it ended by
 itself. It keeps the child's error output, partial output and usage. A child that stops reading but keeps its input open
 may cause no write error, and then no cleanup starts.
+
+### Cancel a task by number
+
+Ask Pi to cancel a specific TaskCrew task, or have the main agent call `taskcrew_control` with the number from the
+launch acknowledgement, for example `{"task":12,"action":"cancel"}`. Omit `message` when cancelling.
+
+The tool can cancel an individual queued or running crew member or managed command that the main agent launched
+directly in this live session on the current branch. It leaves the other tasks in a batch running. Calls through
+other tools, restricted helpers, work launched indirectly, and restored history cannot use this control. Pi must
+include the control tool in its tool selection.
+
+The acknowledgement means cancellation was requested, not that the task stopped. The normal final result reports
+whether cancellation succeeded or cleanup failed. Repeating the request or targeting an already completed task
+does not change the outcome.
 
 ## Results in the conversation
 

@@ -42,6 +42,7 @@ export interface RunOptions {
   onResolvingExtensions?: () => void;
   /** Only a successful spawn is a dispatch. */
   onStart?: () => void;
+  onExecutionEnd?: () => void;
   /** Called after each chunk of the child's output and once it has ended, for display only. */
   onProgress?: (progress: Progress) => void;
 }
@@ -303,6 +304,7 @@ async function execute(options: RunOptions, resources: Resources): Promise<RunRe
     },
     resources,
   );
+  options.onExecutionEnd?.();
   reportProgress(true);
   // A child that outlived cleanup has no exit status.
   const exitStatus = outcome.signal ?? outcome.code;

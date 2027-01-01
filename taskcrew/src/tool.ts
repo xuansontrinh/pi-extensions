@@ -316,7 +316,7 @@ interface Run {
 function runPrepared(
   { agent, resolved, request }: Extract<Prepared, { agent: AgentDefinition }>,
   { agentDir, cwd, projectTrusted, scheduler, history }: Run,
-  { signal, onPrepare, onStart, onDispatch, onProgress, onHistory }: TaskExecution,
+  { signal, onPrepare, onStart, onDispatch, onExecutionEnd, onProgress, onHistory }: TaskExecution,
 ): Promise<RunResult> {
   return scheduler.schedule(() => {
     // Remote extensions can wait for Pi's shared cache even after taking a crew slot.
@@ -341,6 +341,7 @@ function runPrepared(
       }),
       onResolvingExtensions: onStart,
       ...(onDispatch && { onStart: onDispatch }),
+      onExecutionEnd,
       onProgress(progress) {
         onProgress({ ...progress, toolCount: progress.toolCount ?? progress.tools.length });
       },
@@ -433,6 +434,7 @@ export function createSubagentTool({
       isByOtherTool = false,
       onBackground?: (final: Promise<ToolResult>) => void,
       onApproval?: ApprovalUpdate,
+      recordLaunch?: Parameters<TaskLifecycle["startBatch"]>[1]["recordLaunch"],
     ): Promise<ToolResult<CallDetails | { background: true }>> {
       const request = parseRequest(params, config.maxBatchSize);
       const background = isByOtherTool ? request.background : config.subagentExecution === "background";
@@ -486,6 +488,7 @@ export function createSubagentTool({
             signal,
             background,
             withholdReplies: isByOtherTool,
+            ...(recordLaunch && { recordLaunch }),
             onUpdate(tasks) {
               views = tasks;
               onUpdate?.({

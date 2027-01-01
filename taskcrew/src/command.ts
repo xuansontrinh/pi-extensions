@@ -23,14 +23,8 @@ import { isRecord } from "./events.js";
 import type { TaskLifecycle } from "./lifecycle.js";
 import { RUN_MARKER_VARIABLE } from "./process-ownership.js";
 import { commandTitle, printable } from "./renderer.js";
-import {
-  describeNumbers,
-  NUMBERS_ENTRY,
-  onTaskOrigin,
-  taskOrigin,
-  type CallPlace,
-  type TaskOrigin,
-} from "./transcript.js";
+import { onTaskOrigin, taskOrigin, type TaskOrigin } from "./task-origin.js";
+import { describeNumbers, NUMBERS_ENTRY, type CallPlace } from "./transcript.js";
 import { BACKGROUND_GUIDANCE, warnUser } from "./tool.js";
 import { COMMAND_TOOL, type SubagentConfig } from "./types.js";
 
@@ -141,10 +135,6 @@ export function registerManagedCommand(
     number,
     { origin: TaskOrigin; capture: ReturnType<typeof createCommandOutput>; direct: boolean }
   >();
-  const directCalls = new WeakSet<object>();
-  pi.on("tool_call", ({ toolName, parentToolCallId, input }) => {
-    if (toolName === COMMAND_TOOL && !parentToolCallId) directCalls.add(input);
-  });
   const unsubscribe = lifecycle.board.subscribe((_view, removed) => {
     for (const id of removed) origins.delete(Number(id));
   });
@@ -241,7 +231,9 @@ export function registerManagedCommand(
           const place = display.recordStart(args, number);
           pi.appendEntry(NUMBERS_ENTRY, describeNumbers(place, [number], input.background ?? false, input.command));
           const origin = taskOrigin(ctx.sessionManager);
-          if (origin) origins.set(number, { origin, capture, direct: directCalls.has(args) });
+          const direct = place !== undefined;
+          if (origin) origins.set(number, { origin, capture, direct });
+          if (direct) return origin;
         },
         run: (execution) => runCommand({ command: input.command, cwd, shell, capture }, execution),
       });
