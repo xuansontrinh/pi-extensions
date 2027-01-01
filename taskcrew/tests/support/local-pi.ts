@@ -1,7 +1,8 @@
 import { createServer, type RequestListener } from "node:http";
 import { fileURLToPath } from "node:url";
-import { onTestFinished, vi } from "vitest";
+import { onTestFinished } from "vitest";
 import { runOptions } from "./run-agent.js";
+import { setScopedEnv } from "./scoped-env.js";
 import { makeTempDir, writeFileIn } from "./temp-dir.js";
 
 export interface ModelRequest {
@@ -18,11 +19,17 @@ type ModelReply = string | ModelToolCall;
 const cli = fileURLToPath(new URL("bundle/cli.js", import.meta.resolve("@earendil-works/pi-coding-agent")));
 export const localReply = "Reply from the loopback model.";
 
-export async function serveLoopback(listener: RequestListener): Promise<string> {
+type RegisterCleanup = (cleanup: () => void | Promise<void>) => void;
+const testCleanup: RegisterCleanup = (cleanup) => onTestFinished(() => cleanup());
+
+export async function serveLoopback(listener: RequestListener, onCleanup = testCleanup): Promise<string> {
   const server = createServer(listener);
-  onTestFinished(() => {
-    server.close();
-    server.closeAllConnections();
+  onCleanup(() => {
+    if (!server.listening) return;
+    return new Promise<void>((resolve, reject) => {
+      server.close((error) => (error ? reject(error) : resolve()));
+      server.closeAllConnections();
+    });
   });
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
@@ -33,12 +40,33 @@ export async function serveLoopback(listener: RequestListener): Promise<string> 
   return `http://127.0.0.1:${address.port}`;
 }
 
+interface LocalPiScope {
+  cwd: string;
+  agentDir: string;
+  homeDir?: string;
+  onCleanup: RegisterCleanup;
+  onRequest?: () => void;
+}
+
 /** The model answers every request with `script`, or makes the call in it first and then always gives the same reply. */
-export async function localPi(script?: ModelToolCall | ((request: ModelRequest) => Promise<ModelReply>)) {
-  const dir = await makeTempDir();
-  const agentDir = await makeTempDir();
+export async function localPi(
+  script?: ModelToolCall | ((request: ModelRequest) => Promise<ModelReply>),
+  scope?: LocalPiScope,
+) {
+  const {
+    cwd: dir,
+    agentDir,
+    homeDir,
+    onCleanup,
+    onRequest,
+  }: LocalPiScope = scope ?? {
+    cwd: await makeTempDir(),
+    agentDir: await makeTempDir(),
+    onCleanup: testCleanup,
+  };
   const requests: ModelRequest[] = [];
   const url = await serveLoopback(async (request, response) => {
+    onRequest?.();
     request.setEncoding("utf8");
     let body = "";
     for await (const chunk of request) body += chunk;
@@ -68,7 +96,7 @@ export async function localPi(script?: ModelToolCall | ((request: ModelRequest) 
       response.write(`data: ${JSON.stringify({ id: "local-completion", choices })}\n\n`);
     }
     response.end("data: [DONE]\n\n");
-  });
+  }, onCleanup);
   await writeFileIn(
     agentDir,
     "models.json",
@@ -84,10 +112,18 @@ export async function localPi(script?: ModelToolCall | ((request: ModelRequest) 
     }),
   );
   await writeFileIn(agentDir, "settings.json", JSON.stringify({ defaultProjectTrust: "always" }));
-  vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
-  vi.stubEnv("PI_OFFLINE", "1");
-  vi.stubEnv("NO_PROXY", "127.0.0.1");
-  vi.stubEnv("no_proxy", "127.0.0.1");
+  const bypassLoopback = (existing?: string) => [existing, "127.0.0.1"].filter(Boolean).join(",");
+  const env = {
+    ...(homeDir === undefined ? {} : { HOME: homeDir, USERPROFILE: homeDir }),
+    PI_CODING_AGENT_DIR: agentDir,
+    PI_OFFLINE: "1",
+    NO_PROXY: bypassLoopback(process.env.NO_PROXY ?? process.env.no_proxy),
+    no_proxy: bypassLoopback(process.env.no_proxy ?? process.env.NO_PROXY),
+  };
+  for (const [key, value] of Object.entries(env)) {
+    if (process.platform === "win32" && key === "no_proxy") continue;
+    setScopedEnv(key, value, onCleanup);
+  }
   const options = runOptions(
     { dir, pi: { command: process.execPath, args: [cli] } },
     { resolved: { model: "loopback/local-model", thinkingLevel: undefined, tools: [] }, projectTrusted: true },
