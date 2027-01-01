@@ -9,7 +9,8 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "test": "vitest run",
-    "benchmark": "vitest run --config vitest.benchmark.config.ts"
+    "benchmark": "vitest run --config vitest.benchmark.config.ts",
+    "profile:startup": "vitest run --config vitest.startup-profile.config.ts"
   },
   "dependencies": {
     "unbash": "6.0.6",

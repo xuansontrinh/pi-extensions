@@ -7,7 +7,7 @@ import { createTaskBoard } from "../../src/tool.js";
 import { localReply, messageText } from "../support/local-pi.js";
 import { createOfflineSession } from "../support/offline-pi.js";
 import type { ScenarioContext } from "./harness.js";
-import { EXTENSION_MARKER, INSTRUCTIONS, setupLocalWorkload, TASK, WORKLOAD_TIMEOUT_MS } from "./local-workload.js";
+import { matchesStartupPromptMarkers, setupLocalWorkload, TASK, WORKLOAD_TIMEOUT_MS } from "./local-workload.js";
 import { assertSampleCount } from "./measure.js";
 import type { ScenarioResult } from "./report.js";
 
@@ -85,11 +85,7 @@ async function prepareStartup(context: ScenarioContext, settings: Settings): Pro
           ) {
             throw new Error("Synthetic parent did not receive the scripted reply");
           }
-          if (
-            children.length !== 1 ||
-            system.includes(INSTRUCTIONS) !== settings.customInstructions ||
-            system.includes(EXTENSION_MARKER) !== settings.localExtension
-          ) {
+          if (children.length !== 1 || !matchesStartupPromptMarkers(system, settings)) {
             throw new Error("Synthetic child request did not match the startup variant");
           }
         } finally {
