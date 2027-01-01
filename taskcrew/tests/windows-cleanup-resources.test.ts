@@ -4,6 +4,7 @@ import { readdir } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { setImmediate as nextTurn, setTimeout as sleep } from "node:timers/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { INSTRUCTIONS_READY, readPipeRecord } from "../src/instruction-pipe.js";
 import { ownedLaunch, releaseLaunch, trackOwnership } from "../src/process-ownership.js";
 import { runAgent } from "../src/runner.js";
 import { leaseOf } from "../src/windows-scratch-lease.js";
@@ -95,7 +96,16 @@ describe("resources of the simulated Windows launcher and job helper", { timeout
         await vi.waitFor(() => expect(host.helpers[0]?.requests.length).toBeGreaterThan(0));
         if (outcome === "cancelled") run.cancel();
         else {
-          launcher.child.stdout.write(jsonl(sessionHeader, assistantEnd("The answer"), agentEnd(), settled()));
+          const { id } = await readPipeRecord(launcher.child.stdin);
+          launcher.child.stdout.write(
+            jsonl(
+              sessionHeader,
+              { type: "entry_appended", entry: { customType: INSTRUCTIONS_READY, data: id } },
+              assistantEnd("The answer"),
+              agentEnd(),
+              settled(),
+            ),
+          );
           launcher.close();
         }
         return run.running;

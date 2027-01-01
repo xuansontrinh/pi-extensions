@@ -1,7 +1,7 @@
 import { addAbortListener } from "node:events";
 import { BUDGET_MS, errorCode } from "./process-ownership.js";
-import { formatTimeout, MAX_VIEW_CHARS, type TaskView } from "./renderer.js";
-import type { RunResult } from "./runner.js";
+import { formatTimeout, MAX_VIEW_CHARS, waitingForSlot, type TaskView } from "./renderer.js";
+import type { RunResult, Steer } from "./runner.js";
 import type { createTaskBoard } from "./tool.js";
 import { onTaskOrigin, type TaskOrigin } from "./task-origin.js";
 import { emptyUsage, type Progress } from "./types.js";
@@ -16,6 +16,7 @@ export interface TaskExecution {
   onStart(): void;
   onDispatch?(): void;
   onExecutionEnd(): void;
+  onSteeringReady?(steer: Steer): void;
   onProgress(progress: Progress): void;
   onHistory(history: NonNullable<TaskView["history"]>): void;
 }
@@ -51,6 +52,7 @@ interface ActiveTask {
   moveTargets(): number[];
   cancel(reason?: unknown): void;
   requestCancellation(): "requested" | "pending" | "finished";
+  steer: Steer;
 }
 
 function atDeadline(deadline: number, run: () => void): () => void {
@@ -81,6 +83,11 @@ export function createTaskLifecycle({
     }
   });
   let closing = false;
+
+  function ownsTask(number: number, session: Parameters<typeof onTaskOrigin>[1]) {
+    const owner = owners.get(number);
+    return owner !== undefined && onTaskOrigin(owner, session);
+  }
 
   function startBatch(
     work: Work[],
@@ -140,6 +147,7 @@ export function createTaskLifecycle({
       const controller = new AbortController();
       const { signal } = controller;
       let executionEnded = false;
+      let steer: Steer | undefined;
       let executionTimeout: string | undefined;
       let clearDeadline: (() => void) | undefined;
       let clearAutoMove: (() => void) | undefined;
@@ -202,6 +210,15 @@ export function createTaskLifecycle({
           if (executionEnded) return "finished";
           cancel();
           return "requested";
+        },
+        async steer(message, callerSignal) {
+          if (kind !== "agent") throw new Error(`Task #${number} is not a subagent.`);
+          if (signal.aborted || executionEnded) throw new Error(`Task #${number} is no longer steerable.`);
+          if (waitingForSlot(view)) {
+            throw new Error(`Task #${number} is queued and cannot be steered yet.`);
+          }
+          if (!steer) throw new Error(`Task #${number} is still starting and is not ready to steer.`);
+          return steer(message, callerSignal);
         },
       });
       return {
@@ -266,6 +283,9 @@ export function createTaskLifecycle({
                   executionEnded = true;
                   clearDeadline?.();
                   clearAutoMove?.();
+                },
+                onSteeringReady(send) {
+                  steer = send;
                 },
                 onProgress(progress) {
                   if (active.has(number))
@@ -363,8 +383,20 @@ export function createTaskLifecycle({
     moveTargets: (number: number) => active.get(number)?.moveTargets() ?? [],
     cancel: (number: number) => active.get(number)?.cancel(),
     cancelOwned(number: number, session: Parameters<typeof onTaskOrigin>[1]) {
-      const owner = owners.get(number);
-      if (owner && onTaskOrigin(owner, session)) return active.get(number)?.requestCancellation() ?? "finished";
+      if (ownsTask(number, session)) return active.get(number)?.requestCancellation() ?? "finished";
+    },
+    async steerOwned(
+      number: number,
+      session: Parameters<typeof onTaskOrigin>[1],
+      message: string,
+      signal?: AbortSignal,
+    ) {
+      if (!ownsTask(number, session)) {
+        throw new Error(`Task #${number} is not available for control on this session branch.`);
+      }
+      const task = active.get(number);
+      if (!task) throw new Error(`Task #${number} is no longer steerable.`);
+      return task.steer(message, signal);
     },
     async wait(number: number): Promise<RunResult> {
       const task = active.get(number);

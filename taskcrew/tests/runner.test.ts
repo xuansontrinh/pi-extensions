@@ -25,17 +25,17 @@ afterEach(() => vi.unstubAllEnvs());
 
 describe("runAgent launch", () => {
   it.each([
-    ["json", ""],
-    ["rpc", agent.instructions],
+    ["blank", ""],
+    ["custom", agent.instructions],
   ])(
-    "starts a non-persistent %s-mode Pi with the selected model, thinking level and tools",
-    async (mode, instructions) => {
+    "starts a non-persistent RPC child with the selected model, thinking level and tools for a %s profile",
+    async (_profile, instructions) => {
       const { args } = await launchedWith({
         agent: { ...agent, instructions },
         resolved: { model: "anthropic/claude-sonnet-4-5", thinkingLevel: "high", tools: ["read", "grep"] },
       });
 
-      expect(flagValue(args, "--mode")).toBe(mode);
+      expect(flagValue(args, "--mode")).toBe("rpc");
       expect(args.includes("-p") || args.includes("--print")).toBe(true);
       expect(args).toContain("--no-session");
       expect(flagValue(args, "--model")).toBe("anthropic/claude-sonnet-4-5");
@@ -77,11 +77,14 @@ describe("runAgent launch", () => {
     expect(invocation.task).toBe(`Task: ${task}`);
   });
 
-  it("passes the task as the last argument for blank instructions", async () => {
+  it("sends the task by RPC without a system prompt override for a blank profile", async () => {
     const task = "Review the changes.";
-    const { args } = await launchedWith({ task, agent: { ...agent, instructions: " " } });
+    const invocation = await launchedWith({ task, agent: { ...agent, instructions: " " } });
 
-    expect(args.at(-1)).toBe(`Task: ${task}`);
+    expect(invocation.task).toBe(`Task: ${task}`);
+    expect(invocation.appendSystemPrompt).toEqual([]);
+    expect(invocation.args).not.toContain(`Task: ${task}`);
+    expect(invocation.args).not.toContain("--append-system-prompt");
   });
 
   it("runs the child in the requested working directory", async () => {
@@ -115,10 +118,10 @@ describe("runAgent isolation", () => {
     );
   });
 
-  it("keeps project instructions without explicitly loading resources for blank instructions", async () => {
+  it("keeps project context and excludes skills and templates for blank profiles", async () => {
     const { args } = await launchedWith({ agent: { ...agent, instructions: "" } });
 
-    for (const flag of ["--no-context-files", "-nc", "--extension", "-e", "--skill", "--prompt-template"]) {
+    for (const flag of ["--no-context-files", "-nc", "--skill", "--prompt-template"]) {
       expect(args).not.toContain(flag);
     }
   });

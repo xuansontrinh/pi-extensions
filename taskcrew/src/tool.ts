@@ -316,7 +316,7 @@ interface Run {
 function runPrepared(
   { agent, resolved, request }: Extract<Prepared, { agent: AgentDefinition }>,
   { agentDir, cwd, projectTrusted, scheduler, history }: Run,
-  { signal, onPrepare, onStart, onDispatch, onExecutionEnd, onProgress, onHistory }: TaskExecution,
+  { signal, onPrepare, onStart, onDispatch, onExecutionEnd, onSteeringReady, onProgress, onHistory }: TaskExecution,
 ): Promise<RunResult> {
   return scheduler.schedule(() => {
     // Remote extensions can wait for Pi's shared cache even after taking a crew slot.
@@ -342,6 +342,7 @@ function runPrepared(
       onResolvingExtensions: onStart,
       ...(onDispatch && { onStart: onDispatch }),
       onExecutionEnd,
+      ...(onSteeringReady && { onSteeringReady }),
       onProgress(progress) {
         onProgress({ ...progress, toolCount: progress.toolCount ?? progress.tools.length });
       },

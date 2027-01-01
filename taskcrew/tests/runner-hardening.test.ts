@@ -8,7 +8,7 @@ import { malformedMessageRecords } from "./support/malformed-records.js";
 import { suiteTimeout } from "./support/ownership.js";
 import { agentEnd, assistantEnd, jsonl, settled, toolResult } from "./support/pi-events.js";
 import { expectGone } from "./support/processes.js";
-import { agent, cancelOnceReady, runOptions, runToEnd, startUntilReady, type StandIn } from "./support/run-agent.js";
+import { agent, cancelOnceReady, runOptions, runToEnd, startUntilReady } from "./support/run-agent.js";
 import { standInPi, type Step } from "./support/stand-in-pi.js";
 import { makeTempDir, writeFileIn } from "./support/temp-dir.js";
 
@@ -390,22 +390,16 @@ describe.skipIf(process.platform === "win32")("runAgent broken instruction pipe"
 describe("runAgent launch failures", () => {
   afterEach(() => vi.unstubAllEnvs());
 
-  const run = (standIn: StandIn, task: string, pi?: { command: string; args: string[] }, instructions = "") =>
-    runAgent({
-      agent: { ...agent, instructions },
-      task,
-      resolved: { model: undefined, thinkingLevel: undefined, tools: [] },
-      cwd: standIn.dir,
-      pi: pi ?? standIn.pi,
-    });
+  it.each([
+    ["a null character", (): string => "contains a null \0 character"],
+    ["more than 4 MB of text", (): string => "x".repeat(4 * 1024 * 1024 + 1)],
+  ] as const)("sends a blank-profile task containing %s over RPC instead of through argv", async (_kind, makeTask) => {
+    const standIn = await standInPi([{ stdout: jsonl(assistantEnd("Done"), agentEnd(), settled()) }]);
+    const task = makeTask();
+    const result = await runAgent(runOptions(standIn, { task, agent: { ...agent, instructions: "" } }));
 
-  const launch = async (task: string, pi?: { command: string; args: string[] }) => run(await standInPi([]), task, pi);
-
-  it("reports a task the operating system rejects as a failed result", async () => {
-    const result = await launch("contains a null \0 character");
-
-    expect(result.status).toBe("failed");
-    expect(result.error).toMatch(/Failed to launch pi/);
+    expect(result).toMatchObject({ status: "completed", output: "Done" });
+    expect((await standIn.readInvocation()).task).toBe(`Task: ${task}`);
   });
 
   it.each(["", agent.instructions])(
@@ -437,15 +431,8 @@ describe("runAgent launch failures", () => {
     const notADirectory = await writeFileIn(standIn.dir, "not-a-directory", "");
     for (const name of ["TMPDIR", "TMP", "TEMP"]) vi.stubEnv(name, notADirectory);
 
-    const result = await run(standIn, "Review the diff", undefined, agent.instructions);
+    const result = await runAgent(runOptions(standIn));
 
     expect(result).toMatchObject({ status: "completed", output: "Done" });
-  });
-
-  it.skipIf(process.platform === "win32")("reports an oversized task as a failed result", async () => {
-    const result = await launch("x".repeat(4 * 1024 * 1024), { command: "/bin/true", args: [] });
-
-    expect(result.status).toBe("failed");
-    expect(result.error).toMatch(/Failed to launch pi/);
   });
 });

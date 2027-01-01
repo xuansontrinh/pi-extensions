@@ -48,10 +48,8 @@ globalThis.Date = new Proxy(RealDate, {
 });
 `;
 
-/** Its children run in RPC mode, because it has instructions. */
-export const RPC_AGENT = "briefed";
-/** Its children run in JSON mode, because it has no instructions. */
-export const JSON_AGENT = "plain";
+export const BRIEFED_AGENT = "briefed";
+export const PLAIN_AGENT = "plain";
 
 export const replyTo = (task: string) => `Reply to ${task}`;
 
@@ -213,9 +211,8 @@ export async function historyHome(settings?: Record<string, unknown>) {
     return { name: "subagent", arguments: JSON.parse(prompt) };
   });
   const model = `model: ${options.resolved.model}`;
-  await writeAgent(join(agentDir, "agents"), RPC_AGENT, [model]);
-  const withoutInstructions = ["---", `name: ${JSON_AGENT}`, "description: Has no instructions", model, "---", ""];
-  await writeFileIn(agentDir, `agents/${JSON_AGENT}.md`, withoutInstructions.join("\n"));
+  await writeAgent(join(agentDir, "agents"), BRIEFED_AGENT, [model]);
+  await writeAgent(join(agentDir, "agents"), PLAIN_AGENT, [model], "");
   const configure = (changed: Record<string, unknown>) =>
     writeSettings(agentDir, { subagentExecution: "foreground", ...changed });
   if (settings) await configure(settings);

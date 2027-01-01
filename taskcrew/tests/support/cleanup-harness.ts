@@ -16,7 +16,7 @@ type RunResult = Awaited<ReturnType<typeof runAgent>>;
 export type LauncherKill = "stops" | "refused" | "ignored";
 
 interface Launcher {
-  child: ChildProcess & { stdout: PassThrough; stderr: PassThrough; kill: Mock };
+  child: ChildProcess & { stdin: PassThrough; stdout: PassThrough; stderr: PassThrough; kill: Mock };
   close: () => void;
 }
 
@@ -45,6 +45,7 @@ export function createWindowsHost({ execFile, spawn }: ChildProcessMocks) {
       pid: launcherPid,
       exitCode: null as number | null,
       signalCode: null,
+      stdin: new PassThrough(),
       stdout: new PassThrough(),
       stderr: new PassThrough(),
       kill: vi.fn(),

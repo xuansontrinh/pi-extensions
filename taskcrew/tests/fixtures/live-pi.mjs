@@ -4,8 +4,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { receiveInstructionPrompt } from "./instruction-prompt.mjs";
 
 const directory = process.env.LIVE_PI_DIR;
-const rpc = process.argv[process.argv.indexOf("--mode") + 1] === "rpc";
-const prompt = rpc ? (await receiveInstructionPrompt()).message : process.argv.at(-1);
+const { message: prompt } = await receiveInstructionPrompt();
 const task = prompt.replace(/^Task: /, "");
 appendFileSync(join(directory, "launches.log"), `${task}\n`);
 

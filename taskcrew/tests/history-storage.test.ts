@@ -15,12 +15,12 @@ import {
   exposedIn,
   historyDirOf,
   historyHome,
-  JSON_AGENT,
   openToEveryone,
   ownDirOf,
   recordOf,
   replyTo,
-  RPC_AGENT,
+  BRIEFED_AGENT,
+  PLAIN_AGENT,
   settingsOf,
   writtenSession,
 } from "./support/history.js";
@@ -32,9 +32,9 @@ import { makeTempDir, writeFileIn } from "./support/temp-dir.js";
 
 const slow = { timeout: 60_000 };
 const enabled = { history: { enabled: true } };
-const bothModes = [RPC_AGENT, JSON_AGENT];
+const profiles = [BRIEFED_AGENT, PLAIN_AGENT];
 const batch = (round: string) => ({
-  tasks: bothModes.map((agent) => ({ agent, task: `${round} review by ${agent}` })),
+  tasks: profiles.map((agent) => ({ agent, task: `${round} review by ${agent}` })),
 });
 const completedBatch = (round: string) =>
   batch(round).tasks.map(({ agent, task }) => ({ agent, status: "completed", output: replyTo(task) }));
@@ -61,7 +61,7 @@ async function startParent(home: Home, sessionManager: SessionManager) {
   for (const handler of pi.extension.handlers.get("session_start") ?? []) {
     await handler({ type: "session_start", reason: "startup" }, ctx as never);
   }
-  return { pi, notify, run: (task: string) => pi.execute({ agent: RPC_AGENT, task }, ctx) };
+  return { pi, notify, run: (task: string) => pi.execute({ agent: BRIEFED_AGENT, task }, ctx) };
 }
 
 async function expectInspectable(home: Home, { pi, run }: Awaited<ReturnType<typeof startParent>>, task: string) {
@@ -154,7 +154,7 @@ describe("opting in to child history", slow, () => {
 });
 
 describe("saved child sessions", slow, () => {
-  it("are separate native sessions, each started fresh, for RPC and JSON children", async () => {
+  it("are separate native sessions, each started fresh, for blank and custom profiles", async () => {
     const home = await historyHome(enabled);
 
     for (const round of ["First", "Second"]) {
@@ -302,7 +302,7 @@ describe("a problem with the history storage", slow, () => {
     await home.childSessionOf("Third review");
   });
 
-  it.each(bothModes)("does not change the result when the session of a running %s task disappears", async (agent) => {
+  it.each(profiles)("does not change the result when the session of a running %s task disappears", async (agent) => {
     const home = await historyHome(enabled);
     const release = home.hold("Review auth");
     const parent = await home.openParent();

@@ -27,11 +27,12 @@ afterEach(() => {
 
 describe("runAgent cleanup that releases held output channels late", () => {
   it.each([
-    ["cancellation", null],
-    ["a broken instruction pipe", new PassThrough()],
+    ["cancellation", false],
+    ["a broken instruction pipe", true],
   ])(
     "after %s, keeps a final record received after child exit and returns the cleanup warning within the shared deadline",
-    async (_cause, stdin) => {
+    async (_cause, brokenPipe) => {
+      const stdin = new PassThrough();
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
       mocks.execFile.mockImplementation((_file, _args, _options, callback) => callback(null, { stdout: "" }));
       // The command that holds the channels open keeps the child from closing until they are destroyed.
@@ -62,7 +63,7 @@ describe("runAgent cleanup that releases held output channels late", () => {
       const controller = new AbortController();
       let result: Awaited<ReturnType<typeof runAgent>> | undefined;
       void runAgent({
-        agent: stdin ? agent : { ...agent, instructions: "" },
+        agent: brokenPipe ? agent : { ...agent, instructions: "" },
         task: "t",
         resolved: { model: undefined, thinkingLevel: undefined, tools: [] },
         cwd: ".",
@@ -71,7 +72,7 @@ describe("runAgent cleanup that releases held output channels late", () => {
       }).then((value) => (result = value));
       child.emit("spawn");
 
-      if (stdin) {
+      if (brokenPipe) {
         stdin.destroy(new Error("write EPIPE"));
         await once(stdin, "error");
       } else controller.abort();
@@ -84,7 +85,7 @@ describe("runAgent cleanup that releases held output channels late", () => {
 
       assert(result !== undefined, "runAgent did not return by the cleanup deadline");
       expectUnconfirmedCleanup(result);
-      if (stdin) expect(result.error).toMatch(/instruction pipe.*write EPIPE/i);
+      if (brokenPipe) expect(result.error).toMatch(/instruction pipe.*write EPIPE/i);
     },
   );
 });

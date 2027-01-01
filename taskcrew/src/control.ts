@@ -10,24 +10,29 @@ const PARAMETERS = {
   additionalProperties: false,
   properties: {
     task: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "The TaskCrew task number." },
-    action: { type: "string", enum: ["cancel"], description: "Request cancellation of one task." },
+    action: { type: "string", enum: ["cancel", "steer"], description: "Cancel a task or steer a running subagent." },
+    message: { type: "string", description: "New instructions for a running subagent. Required only for steer." },
   },
   required: ["task", "action"],
 } as const;
 
-function parseCancellation(input: unknown) {
-  if (
-    !isRecord(input) ||
-    input.action !== "cancel" ||
-    Object.keys(input).some((key) => !Object.hasOwn(PARAMETERS.properties, key))
-  ) {
-    throw new Error('Expected a task number and action "cancel", without a message.');
+type ControlInput = { task: number; action: "cancel" } | { task: number; action: "steer"; message: string };
+
+function parseControl(input: unknown): ControlInput {
+  if (!isRecord(input) || Object.keys(input).some((key) => !Object.hasOwn(PARAMETERS.properties, key))) {
+    throw new Error("Expected a task number, an action and a message only for steering.");
   }
-  const { task } = input;
-  if (!isTaskNumber(task)) {
-    throw new Error("Expected a positive TaskCrew task number.");
+  const { task, action, message } = input;
+  if (!isTaskNumber(task)) throw new Error("Expected a positive TaskCrew task number.");
+  if (action === "cancel") {
+    if (Object.hasOwn(input, "message")) throw new Error("Omit the message when cancelling.");
+    return { task, action };
   }
-  return { task, action: input.action };
+  if (action === "steer") {
+    if (typeof message !== "string" || !message.trim()) throw new Error("Steering requires a nonblank message.");
+    return { task, action, message };
+  }
+  throw new Error('Expected action "cancel" or "steer".');
 }
 
 export function registerTaskControl(pi: ExtensionAPI, lifecycle: TaskLifecycle, sessionSignal: AbortSignal): void {
@@ -36,12 +41,13 @@ export function registerTaskControl(pi: ExtensionAPI, lifecycle: TaskLifecycle, 
     label: "Task control",
     exposure: "model-only",
     description:
-      "Request cancellation of a queued or running TaskCrew task you launched directly on this session branch. " +
-      "The request does not wait for cleanup or replace the task's final result.",
+      "Control a TaskCrew task you launched directly on this session branch. " +
+      "Cancel a queued or running task without waiting for cleanup, or send new instructions to a ready, running subagent without restarting it. " +
+      "A steering receipt says whether Pi queued the message or an extension handled it, not whether the subagent acted on it.",
     parameters: PARAMETERS,
     prepareArguments(args) {
       // Pi coerces numeric strings and drops optional nulls before tool_call.
-      return parseCancellation(args);
+      return parseControl(args);
     },
     async execute(_id, args, caller, _update, ctx) {
       caller?.throwIfAborted();
@@ -50,15 +56,25 @@ export function registerTaskControl(pi: ExtensionAPI, lifecycle: TaskLifecycle, 
         throw new Error("TaskCrew control is unavailable in restricted helpers.");
       }
       if (!pi.getActiveTools().includes(CONTROL_TOOL)) throw new Error("TaskCrew control is not active.");
-      const { task } = parseCancellation(args);
-      const outcome = lifecycle.cancelOwned(task, ctx.sessionManager);
-      if (!outcome) throw new Error(`Task #${task} is not available for control on this session branch.`);
-      const text =
-        outcome === "requested"
-          ? `Cancellation requested for task #${task}.`
-          : outcome === "pending"
-            ? `Cancellation already requested for task #${task}.`
-            : `Task #${task} is no longer cancellable.`;
+      const input = parseControl(args);
+      const { task } = input;
+      let text: string;
+      if (input.action === "steer") {
+        const disposition = await lifecycle.steerOwned(task, ctx.sessionManager, input.message, caller);
+        text =
+          disposition === "queued"
+            ? `Pi queued steering for task #${task} for a later model call after the current tools finish.`
+            : `An extension handled steering for task #${task}.`;
+      } else {
+        const outcome = lifecycle.cancelOwned(task, ctx.sessionManager);
+        if (!outcome) throw new Error(`Task #${task} is not available for control on this session branch.`);
+        text =
+          outcome === "requested"
+            ? `Cancellation requested for task #${task}.`
+            : outcome === "pending"
+              ? `Cancellation already requested for task #${task}.`
+              : `Task #${task} is no longer cancellable.`;
+      }
       return { content: [{ type: "text", text }], details: undefined };
     },
   });
