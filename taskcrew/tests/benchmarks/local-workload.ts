@@ -10,6 +10,25 @@ export const INSTRUCTIONS = "Synthetic custom instructions.";
 export const EXTENSION_MARKER = "Synthetic local extension loaded.";
 export const WORKLOAD_TIMEOUT_MS = 15_000;
 
+export function matchesStartupPromptMarkers(
+  systemPrompt: string,
+  { customInstructions, localExtension }: { customInstructions: boolean; localExtension: boolean },
+): boolean {
+  return (
+    systemPrompt.includes(INSTRUCTIONS) === customInstructions &&
+    systemPrompt.includes(EXTENSION_MARKER) === localExtension
+  );
+}
+
+export async function setupLocalPi(context: ScenarioContext, onRequest?: () => void) {
+  const { agentDir, cwd } = context;
+  const homeDir = join(agentDir, "home");
+  await mkdir(homeDir);
+  // Pi stops its project skill search at .git, even when the OS temp directory is under the original home.
+  await mkdir(join(cwd, ".git"));
+  return localPi(undefined, { ...context, homeDir, ...(onRequest && { onRequest }) });
+}
+
 export async function setupLocalWorkload(
   context: ScenarioContext,
   {
@@ -26,11 +45,7 @@ export async function setupLocalWorkload(
   onRequest?: () => void,
 ) {
   const { agentDir, cwd } = context;
-  const homeDir = join(agentDir, "home");
-  await mkdir(homeDir);
-  // Pi stops its project skill search at .git, even when the OS temp directory is under the original home.
-  await mkdir(join(cwd, ".git"));
-  const local = await localPi(undefined, { ...context, homeDir, ...(onRequest && { onRequest }) });
+  const local = await setupLocalPi(context, onRequest);
   const originalScript = process.argv[1];
   // TaskCrew's ordinary re-entry path should launch the CLI paired with the SDK, not the Vitest worker.
   process.argv[1] = local.options.pi!.args[0]!;

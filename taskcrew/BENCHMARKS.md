@@ -140,13 +140,67 @@ medians remained close to those of the foreground runs.
 History read, write and cleanup grew to tens of milliseconds with more sessions. Activity and inspector medians were
 much smaller on these fixtures; the results do not rule out expensive large live boards or long saved transcripts.
 
+## Child startup profile
+
+Run `npm --prefix taskcrew run profile:startup` from the repository root with the same dependencies, disposable temp
+location and loopback access as the benchmark. Each run takes five samples of each startup variant. It calls TaskCrew's
+runner directly, not the SDK parent tool, and gives each fresh Pi CLI child a new project, profile and home. It verifies
+that exactly one model request contains the expected prompt markers and that TaskCrew returns the scripted reply. The
+opt-in command reports one result per attempt and exits nonzero if any timing, outcome or cleanup is invalid. The report
+contains no raw diagnostics, prompts, replies or file paths. Neither normal use nor the benchmark enables profiling.
+
+`spawnToRequest` is the wall-clock interval from TaskCrew's successful spawn event (for the launcher on Windows) to
+receipt of the first loopback HTTP request. This uses the parent's monotonic clock. `piMain` is the `TOTAL` of Pi's
+`PI_TIMING=1` main group, which uses whole milliseconds. `createAgentSessionRuntime` is a checkpoint interval within
+that total, covering session runtime creation, including resource loading. The extension module-import and factory
+checkpoints overlap main timing; they are intervals between Pi's extension checkpoints, not exclusive costs. They
+are not added to the total or subtracted again. `unattributed` is only the difference between `spawnToRequest` and
+`piMain`. The diagnostics do not divide that remainder among process bootstrap, earlier Pi work, RPC handoff, prompt
+assembly, request transport or instrumentation overhead. They also do not time the parent-side resolution of local
+extension sources before spawn. Use the uninstrumented benchmark, not this profile, to evaluate speedups.
+
+### Measurements and candidate
+
+The follow-up used Linux x64 (kernel 7.0.0, AMD Ryzen 9 9950X3D, 16 logical CPUs visible), Node.js v26.13.0 and Pi
+1.11.0, with a tmpfs temp directory and `umask 0002`. OS caches were not cleared. There was no fixed CPU affinity and
+host load varied. Windows and macOS were not measured. The table gives medians and ranges in milliseconds from three
+profile runs on unchanged runtime code (15 valid samples per variant).
+
+| Startup variant     | Spawn to request    | Pi main    | `createAgentSessionRuntime` | Extension module import | Unattributed        |
+| ------------------- | ------------------- | ---------- | --------------------------- | ----------------------- | ------------------- |
+| Plain               | 210.7 (200.4–249.2) | 40 (36–51) | 33 (29–44)                  | —                       | 170.7 (162.8–198.2) |
+| Custom instructions | 234.4 (223.1–257.4) | 63 (54–72) | 57 (48–64)                  | 21 (19–25)              | 173.0 (161.6–187.9) |
+| One local extension | 227.5 (213.1–242.4) | 52 (47–59) | 44 (41–51)                  | 9 (7–11)                | 176.5 (163.1–192.4) |
+
+Runtime creation was the largest observed Pi main interval, but most elapsed time was unattributed in every variant.
+The instruction receiver's module import was the clearest TaskCrew-owned lead. The receiver imported the parent-side
+process-ownership module only to read the run marker's environment variable name. The candidate moved that constant
+into a dependency-free module shared by the same consumers; it did not change the child CLI, pipe handshake, ownership
+checks, cancellation or reply handling. Three candidate profile runs had a 15 ms median for the receiver's module-import
+checkpoint; that alone does not establish a user-facing gain.
+
+To compare, run `npm --prefix taskcrew run benchmark` without `PI_TIMING` on both revisions. The table gives the
+median `spawnToRequest` for each full run, pooling first and subsequent delegations (ten samples per variant per run).
+After three runs on each revision, two further pairs alternated the unchanged runtime (A) and the candidate (B).
+The [original baseline](benchmarks/baseline.json) was not updated.
+
+| Runs                  | Plain                    | Custom instructions      | One local extension      |
+| --------------------- | ------------------------ | ------------------------ | ------------------------ |
+| Unchanged runtime     | 210.7, 208.7, 352.8      | 233.5, 235.1, 364.5      | 221.1, 230.8, 345.0      |
+| Candidate             | 285.1, 191.7, 228.7      | 312.5, 219.6, 215.7      | 297.8, 223.7, 203.9      |
+| Alternating A/B pairs | 219.2/188.8, 189.4/186.4 | 236.1/206.3, 210.7/213.0 | 219.5/201.8, 200.1/204.1 |
+
+In the first alternating pair, the instruction variant improved by 29.8 ms, but the plain control improved by 30.4 ms.
+In the second pair, the instruction variant was 2.3 ms slower even though plain was 3.0 ms faster. The first-delegation
+medians for instructions were 284.0/241.9 ms and 245.9/244.3 ms for the two pairs; subsequent medians were
+268.6/228.1 ms and 235.5/244.8 ms. The candidate did not show a repeatable gain beyond variation in the uninstrumented
+benchmark, so it was reverted. No runtime speedup is claimed.
+
 ## Optimization priorities
 
-1. **Break down child startup before changing it.** For the plain first delegation, the spawn-to-request median was
-   189.6 ms and the full delegation median was 225.9 ms. Profile Pi initialization and resource loading within that
-   combined interval, then check whether the instruction receiver or extension loading adds avoidable work. At two
-   slots the third task's median queue wait was 234.5–235.5 ms, so reducing time per child could also reduce queue wait
-   without weakening isolation or changing concurrency limits.
+1. **Use the startup profile before changing child launch.** The [profile medians above](#measurements-and-candidate)
+   show that most of the spawn-to-request interval is unattributed, not one operation. Verify changes in the
+   uninstrumented benchmark without weakening isolation or changing concurrency limits.
 2. **Profile large history writes and expiry next.** At 32 sessions, the median history write took 58.76 ms; cleanup
    took 43.09 ms. At two sessions, the medians were 3.32 ms and 4.68 ms. Separate native session appends, directory
    checks and expiry work before considering changes. Preserve ownership verification, the second evidence check before
