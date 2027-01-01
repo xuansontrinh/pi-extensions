@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { runScenario } from "./benchmarks/harness.js";
-import { buildReport } from "./benchmarks/report.js";
+import { buildReport, type ScenarioOutcome } from "./benchmarks/report.js";
 
 it("does not report a sparse array of timings as a success", () => {
   const discovery = new Array<number>(2);
@@ -24,6 +24,26 @@ it("reports only numeric elements from timing arrays with custom serialization",
   Object.assign(outcome.metrics.discovery, { toJSON: () => "synthetic private data" });
 
   expect(JSON.stringify(buildReport([outcome]))).toBe(expected);
+});
+
+it("rejects a sparse array of outcomes rather than reporting gaps", () => {
+  const outcomes = new Array<ScenarioOutcome>(2);
+  outcomes[1] = { scenario: "startup", status: "incomplete", reason: "missing-timing-event" };
+
+  expect(() => buildReport(outcomes)).toThrow("Missing benchmark outcome");
+});
+
+it("reports a plain array even when the outcome collection has custom serialization", () => {
+  class Outcomes extends Array<ScenarioOutcome> {
+    toJSON() {
+      return "synthetic private data";
+    }
+  }
+  const outcome = { scenario: "startup", status: "incomplete", reason: "missing-timing-event" } as const;
+  const report = buildReport(new Outcomes(outcome));
+
+  expect(Object.getPrototypeOf(report.results)).toBe(Array.prototype);
+  expect(JSON.stringify(report)).toBe(JSON.stringify(buildReport([outcome])));
 });
 
 it("aborts the scenario signal before cleaning up its resources", async () => {

@@ -1,5 +1,6 @@
 import { globSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it, vi } from "vitest";
 import { configDefaults } from "vitest/config";
@@ -10,6 +11,7 @@ import type { ScenarioResult } from "./benchmarks/report.js";
 import { runBenchmarks } from "./benchmarks/suite.js";
 import { benchmarkScenarios } from "./support/benchmark-scenarios.js";
 
+const packageRoot = new URL("../", import.meta.url);
 const incomplete = { status: "incomplete", reason: "missing-timing-event" } as const;
 const failed = { status: "failed", reason: "execution-error" } as const;
 
@@ -54,8 +56,7 @@ it.each<{ outcome: string; replacements: Record<string, ScenarioResult>; exitCod
 });
 
 it("selects benchmark workloads only through the opt-in benchmark script", async () => {
-  const root = new URL("../", import.meta.url);
-  const { scripts } = JSON.parse(await readFile(new URL("package.json", root), "utf8")) as {
+  const { scripts } = JSON.parse(await readFile(new URL("package.json", packageRoot), "utf8")) as {
     scripts: Record<string, string>;
   };
   expect(scripts.benchmark).toMatch(/\bvitest\b.*(?:--config|-c)[ =]+(?:\.\/)?vitest\.benchmark\.config\.ts\b/);
@@ -65,11 +66,19 @@ it("selects benchmark workloads only through the opt-in benchmark script", async
 
   const selectedFiles = ({ test }: typeof defaultConfig) =>
     globSync(test?.include ?? configDefaults.include, {
-      cwd: fileURLToPath(root),
+      cwd: fileURLToPath(packageRoot),
       exclude: test?.exclude ?? configDefaults.exclude,
     });
   const benchmarkFiles = selectedFiles(benchmarkConfig);
   const defaultFiles = selectedFiles(defaultConfig);
   expect(benchmarkFiles.length).toBeGreaterThan(0);
   for (const file of benchmarkFiles) expect(defaultFiles).not.toContain(file);
+});
+
+it("runs benchmarks with isolated scratch storage and no Windows filesystem simulation", () => {
+  const root = fileURLToPath(packageRoot);
+  const setupFiles = [benchmarkConfig.test?.setupFiles ?? []].flat().map((file) => resolve(root, file));
+
+  expect(setupFiles).toContain(resolve(root, "tests/support/local-app-data.ts"));
+  expect(setupFiles).not.toContain(resolve(root, "tests/support/windows-files.ts"));
 });

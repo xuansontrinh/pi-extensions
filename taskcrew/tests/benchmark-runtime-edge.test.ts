@@ -4,14 +4,58 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { DefaultResourceLoader } from "@earendil-works/pi-coding-agent";
 import { afterEach, expect, it, vi } from "vitest";
+import { measureDelegation } from "./benchmarks/delegation.js";
 import { runScenario } from "./benchmarks/harness.js";
 import { setupLocalWorkload } from "./benchmarks/local-workload.js";
+import { measurePreparation } from "./benchmarks/preparation.js";
 import { measureStartup } from "./benchmarks/startup.js";
 import { makeBenchmarkContext } from "./support/benchmark-context.js";
 import { isolateTempDir } from "./support/isolated-run.js";
 import { writeFileIn } from "./support/temp-dir.js";
 
 afterEach(() => vi.unstubAllEnvs());
+
+it.each([0, 0.5])(
+  "rejects %s samples before timing or executing startup, preparation or delegation",
+  async (samples) => {
+    const context = await makeBenchmarkContext();
+    const now = vi.fn(() => 0);
+    const operation = vi.fn(async () => {
+      throw new Error("Unexpected benchmark operation");
+    });
+    const failed = { status: "failed", reason: "execution-error" };
+
+    await expect(
+      measureStartup(
+        context,
+        { samples, customInstructions: false, localExtension: false },
+        { now, startParent: operation },
+      ),
+    ).resolves.toEqual(failed);
+    await expect(
+      measurePreparation(
+        context,
+        { samples, agentCount: 1 },
+        {
+          now,
+          discovery: operation,
+          configuration: operation,
+          trustLookup: operation,
+          permissionVerification: operation,
+        },
+      ),
+    ).resolves.toEqual(failed);
+    await expect(
+      measureDelegation(
+        context,
+        { samples, mode: "foreground", taskCount: 1, concurrency: 2 },
+        { now, execute: operation },
+      ),
+    ).resolves.toEqual(failed);
+    expect(now).not.toHaveBeenCalled();
+    expect(operation).not.toHaveBeenCalled();
+  },
+);
 
 it.each(["success", "failed"] as const)(
   "isolates Pi home discovery and restores the environment after %s",

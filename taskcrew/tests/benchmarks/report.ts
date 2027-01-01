@@ -88,11 +88,22 @@ export function sanitizeOutcome(scenario: Scenario, result: ScenarioResult): Sce
   return { scenario, status: "failed", reason: "invalid-outcome" };
 }
 
+function releaseVersion(version: string): string {
+  return /^v?\d+\.\d+\.\d+$/.test(version) ? version : "unknown";
+}
+
 export function buildReport(results: ScenarioOutcome[]) {
   return {
     unit: "ms" as const,
-    environment: { os: process.platform, arch: process.arch, nodeVersion: process.version, piVersion: VERSION },
-    results: results.map((result) => {
+    environment: {
+      os: process.platform,
+      arch: process.arch,
+      nodeVersion: releaseVersion(process.version),
+      piVersion: releaseVersion(VERSION),
+    },
+    results: Array.from({ length: results.length }, (_, index) => {
+      const result = results[index];
+      if (!result || !Object.hasOwn(results, index)) throw new Error("Missing benchmark outcome");
       const { scenario } = result;
       assertScenario(scenario);
       const outcome = sanitizeOutcome(scenario, result);

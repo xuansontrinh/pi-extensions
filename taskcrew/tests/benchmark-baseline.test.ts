@@ -8,7 +8,7 @@ const baselineFile = new URL("../benchmarks/baseline.json", import.meta.url);
 const documentation = readFileSync(new URL("../BENCHMARKS.md", import.meta.url), "utf8");
 const prose = documentation.replace(/^ *(`{3,}|~{3,})[^\r\n]*\r?\n[\s\S]*?^ *\1[ \t]*\r?$/gm, "");
 
-it("records each successful scenario in a separate JSON baseline with only approved data and correct statistics", () => {
+it("records complete sample groups and correct statistics for each successful scenario in an allowlisted JSON baseline", () => {
   expect(existsSync(baselineFile), "benchmarks/baseline.json").toBe(true);
   const json = readFileSync(baselineFile, "utf8");
   const report = JSON.parse(json) as ReturnType<typeof buildReport>;
@@ -33,8 +33,9 @@ it("records each successful scenario in a separate JSON baseline with only appro
     const { scenario } = result;
     expect(result.status, scenario).toBe("success");
     if (result.status !== "success") continue;
+    const metricNames = benchmarkScenarios[scenario]!;
     const metrics = Object.fromEntries(
-      benchmarkScenarios[scenario]!.map((metric) => {
+      metricNames.map((metric) => {
         const samples = result.metrics?.[metric]?.samples;
         const label = `${scenario}/${metric}`;
         assert(Array.isArray(samples), `${label} must have a sample array`);
@@ -51,6 +52,27 @@ it("records each successful scenario in a separate JSON baseline with only appro
       }),
     );
     expect(result, scenario).toStrictEqual({ scenario, status: "success", metrics });
+
+    const delegation = /^(?:foreground|background)-([123])$/.exec(scenario);
+    const taskCount = Number(delegation?.[1] ?? 1);
+    const repetitionMetric = delegation
+      ? "submissionToCompletion"
+      : scenario.startsWith("startup")
+        ? "parentStartup"
+        : metricNames[0]!;
+    const repetitions = metrics[repetitionMetric]!.samples.length;
+    const samplesPerRepetition: Readonly<Record<string, number>> = {
+      spawnToRequest: 2,
+      requestToCompletion: 2,
+      queueWait: taskCount,
+      execution: taskCount,
+      taskCompletion: taskCount,
+    };
+    for (const [metric, { samples }] of Object.entries(metrics)) {
+      expect(samples, `${scenario}/${metric} relative to ${repetitionMetric}`).toHaveLength(
+        repetitions * (samplesPerRepetition[metric] ?? 1),
+      );
+    }
   }
 });
 

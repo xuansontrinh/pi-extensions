@@ -1,7 +1,7 @@
 import { type } from "node:os";
 import { setImmediate } from "node:timers/promises";
 import { VERSION } from "@earendil-works/pi-coding-agent";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { measure, summarize } from "./benchmarks/measure.js";
 import { buildReport } from "./benchmarks/report.js";
 import { withPendingWork } from "./support/temp-dir.js";
@@ -61,13 +61,14 @@ describe("benchmark measurements", () => {
       },
     ]);
 
+    const release = /^v?\d+\.\d+\.\d+$/;
     expect(report).toEqual({
       unit: "ms",
       environment: {
         os: expect.any(String),
         arch: process.arch,
-        nodeVersion: expect.any(String),
-        piVersion: VERSION,
+        nodeVersion: release.test(process.version) ? process.version : "unknown",
+        piVersion: release.test(VERSION) ? VERSION : "unknown",
       },
       results: [
         {
@@ -81,6 +82,32 @@ describe("benchmark measurements", () => {
       ],
     });
     expect([process.platform, type()]).toContain(report.environment.os);
-    expect([process.version, process.versions.node]).toContain(report.environment.nodeVersion);
+  });
+
+  it.each([
+    { node: "v26.13.0", pi: "1.11.0", nodeVersion: "v26.13.0", piVersion: "1.11.0" },
+    { node: "26.13.0", pi: "v1.11.0", nodeVersion: "26.13.0", piVersion: "v1.11.0" },
+    { node: "v26.13.0+synthetic-build", pi: "1.11.0", nodeVersion: "unknown", piVersion: "1.11.0" },
+    { node: "v26.13.0", pi: "1.11.0-rc.1", nodeVersion: "v26.13.0", piVersion: "unknown" },
+    {
+      node: "v26.13.0-synthetic-private-node",
+      pi: "1.11.0+synthetic-private-pi",
+      nodeVersion: "unknown",
+      piVersion: "unknown",
+    },
+    { node: "Node v26.13.0", pi: "Pi 1.11.0", nodeVersion: "unknown", piVersion: "unknown" },
+    { node: "26.13", pi: "1.11.0.2", nodeVersion: "unknown", piVersion: "unknown" },
+  ])("reports only exact releases for Node $node and Pi $pi", async ({ node, pi, ...expected }) => {
+    vi.resetModules();
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+      vi.doUnmock("@earendil-works/pi-coding-agent");
+      vi.resetModules();
+    });
+    vi.stubGlobal("process", Object.create(process, { version: { value: node } }));
+    vi.doMock("@earendil-works/pi-coding-agent", () => ({ VERSION: pi }));
+
+    const { buildReport: reportForVersions } = await import("./benchmarks/report.js");
+    expect(reportForVersions([]).environment).toMatchObject(expected);
   });
 });

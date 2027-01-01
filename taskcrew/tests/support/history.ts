@@ -109,8 +109,7 @@ const promptOf = (request: ModelRequest) => messageText(request, "user").at(-1) 
 const taskOf = (request: ModelRequest) => /^Task: (.*)$/s.exec(promptOf(request))?.[1];
 
 /** Starts a session in the store and writes to its file as a child Pi does. Only `complete` ends it. */
-export async function writtenSession(agentDir: string) {
-  const warnings: string[] = [];
+export async function writtenSession(agentDir: string, warnings: string[] = []) {
   const store = createHistoryStore({ agentDir, onWarning: (message: string) => void warnings.push(message) });
   const session = await store.startSession();
   if (!session) throw new Error(`The store started no session: ${warnings.join(" ")}`);

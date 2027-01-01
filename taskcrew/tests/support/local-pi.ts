@@ -2,6 +2,7 @@ import { createServer, type RequestListener } from "node:http";
 import { fileURLToPath } from "node:url";
 import { onTestFinished } from "vitest";
 import { runOptions } from "./run-agent.js";
+import { setScopedEnv } from "./scoped-env.js";
 import { makeTempDir, writeFileIn } from "./temp-dir.js";
 
 export interface ModelRequest {
@@ -121,12 +122,7 @@ export async function localPi(
   };
   for (const [key, value] of Object.entries(env)) {
     if (process.platform === "win32" && key === "no_proxy") continue;
-    const previous = process.env[key];
-    onCleanup(() => {
-      if (previous === undefined) delete process.env[key];
-      else process.env[key] = previous;
-    });
-    process.env[key] = value;
+    setScopedEnv(key, value, onCleanup);
   }
   const options = runOptions(
     { dir, pi: { command: process.execPath, args: [cli] } },

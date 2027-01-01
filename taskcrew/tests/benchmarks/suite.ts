@@ -7,7 +7,9 @@ import { measurePreparation } from "./preparation.js";
 import { buildReport, type ScenarioOutcome } from "./report.js";
 import { measureStartup } from "./startup.js";
 
-export async function runBenchmarks(runner = runScenario) {
+export async function runBenchmarks(
+  runner = runScenario,
+): Promise<{ report: ReturnType<typeof buildReport>; exitCode: 0 | 1 }> {
   const samples = 5;
   const outcomes: ScenarioOutcome[] = [];
   async function run(...[scenario, callback]: Parameters<typeof runScenario>) {
