@@ -243,17 +243,11 @@ export function registerManagedCommand(
         const text = JSON.stringify(result);
         if (command?.direct) {
           display.recordReceipt(args, command.origin, text);
-          void final
-            .then(({ status, durationMs, exitCode, error }) => {
-              const summary = {
-                status,
-                ...(durationMs !== undefined && { durationMs }),
-                ...(exitCode !== undefined && { exitCode }),
-                ...(error !== undefined && { error }),
-              };
-              deliverCompletion(ctx, command.origin, { kind: "shell", number, capture, summary });
-            })
-            .catch(() => warnUser(ctx, "TaskCrew: could not report the background command outcome."));
+          void deliverCompletion(
+            ctx,
+            command.origin,
+            final.then((summary) => ({ kind: "shell", number, capture, summary })),
+          ).catch(() => warnUser(ctx, "TaskCrew: could not report the background command outcome."));
         }
         return { content: [{ type: "text", text }], details: result };
       }

@@ -56,7 +56,7 @@ it("reports all command statuses once even when failures leave no success excerp
   ] as const) {
     const capture = createCommandOutput(logs);
     capture.append(text);
-    deliver(ctx, launches[number - 1]!, { kind: "shell", number, summary: { status }, capture });
+    await deliver(ctx, launches[number - 1]!, Promise.resolve({ kind: "shell", number, summary: { status }, capture }));
   }
   await vi.runAllTimersAsync();
   expect(requestWake).toHaveBeenCalledOnce();

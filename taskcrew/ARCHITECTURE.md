@@ -203,9 +203,11 @@ sequenceDiagram
   shown without a status. [Results in the conversation](README.md#results-in-the-conversation) has the guarantee and its
   limit.
 - **Background completions.** Pi owns scheduling of model turns, rendering native views and writing the session tree.
-  [src/completion.ts](src/completion.ts) groups direct results and gives Pi the terminal-safe message with `sendMessage`
-  only after checking idleness and the active branch. A separate Pi custom entry records the status and the digest of
-  the expected display content. This keeps status verifiable if the saved message is replaced or loses its evidence
+  [src/completion.ts](src/completion.ts) keeps one pending delivery per acknowledged direct call or batch, so the
+  [resumption query](README.md#query-automatic-resumption) and delivery use the same branch ownership check. TaskCrew
+  groups ready results and gives Pi the terminal-safe message with `sendMessage` only after checking idleness and the
+  active branch. A separate Pi custom entry records the status and the digest of the expected display content. This
+  keeps status verifiable if the saved message is replaced or loses its evidence
   reference. History-enabled crew calls also reuse `CallOutcomes` to verify replies from the saved text.
   `context_with_system` substitutes in-memory originals for matching messages on the active branch, after Pi's
   conversation filters. The same hook adds a request-only reminder if a direct acknowledgement matches the original
