@@ -150,8 +150,9 @@ function withheldContent(branch: SessionEntry[], message: CompletionPayload, com
 const GROUP_DELAY_MS = 25;
 
 interface PendingCompletion {
+  ctx: ExtensionContext;
   origin: TaskOrigin;
-  completion: Completion;
+  completion?: Completion;
 }
 
 interface Acknowledgement {
@@ -179,7 +180,7 @@ export function createCompletionDelivery(
   signal: AbortSignal,
   requestWake: (wake: (ctx: ExtensionCommandContext) => Promise<void>) => void,
 ) {
-  let pending: PendingCompletion[] = [];
+  const pending = new Set<PendingCompletion>();
   let acknowledgements: Acknowledgement[] = [];
   let timer: ReturnType<typeof setTimeout> | undefined;
   let closed = signal.aborted;
@@ -188,7 +189,7 @@ export function createCompletionDelivery(
   function close() {
     closed = true;
     clearTimeout(timer);
-    pending = [];
+    pending.clear();
     acknowledgements = [];
     originals.clear();
   }
@@ -215,11 +216,12 @@ export function createCompletionDelivery(
     if (idle !== true) return;
     const { sessionManager } = ctx;
     const ready: Completion[] = [];
-    pending = pending.filter(({ origin, completion }) => {
-      if (!onTaskOrigin(origin, sessionManager)) return true;
+    for (const delivery of pending) {
+      const { origin, completion } = delivery;
+      if (!completion || !onTaskOrigin(origin, sessionManager)) continue;
+      pending.delete(delivery);
       ready.push(completion);
-      return false;
-    });
+    }
     if (ready.length) {
       const { original, saved, evidence, statuses, rows } = completionMessage(ready);
       const record: CompletionRecord = { contentDigest: digestOf(saved), statuses, crew: evidence, rows };
@@ -236,7 +238,7 @@ export function createCompletionDelivery(
   }
 
   function schedule(_event: unknown, ctx: ExtensionContext) {
-    if (closed || timer !== undefined || !pending.length) return;
+    if (closed || timer !== undefined || ![...pending].some(({ completion }) => completion)) return;
     timer = setTimeout(() => {
       timer = undefined;
       // Pi can defer work during settlement. Queue only a wake, never the branch's payload.
@@ -359,16 +361,41 @@ export function createCompletionDelivery(
     remindAfter(receipts: Acknowledgement[]) {
       if (!closed) acknowledgements = receipts.filter(({ result, text }) => matchesBackgroundReceipt(result, text));
     },
-    deliver(ctx: ExtensionContext, origin: TaskOrigin, completion: Completion) {
-      if (closed) return;
-      pending.push({ origin, completion });
-      schedule(undefined, ctx);
+    deliver(ctx: ExtensionContext, origin: TaskOrigin, final: Promise<Completion>) {
+      const delivery: PendingCompletion = { ctx, origin };
+      if (!closed) pending.add(delivery);
+      return final.then(
+        (completion) => {
+          if (closed) return;
+          delivery.completion = completion;
+          // Group results in the order they finish, not the order they were acknowledged.
+          pending.delete(delivery);
+          pending.add(delivery);
+          schedule(undefined, ctx);
+        },
+        (error: unknown) => {
+          pending.delete(delivery);
+          throw error;
+        },
+      );
+    },
+    willResume(sessionId: string) {
+      for (const { ctx, origin } of pending) {
+        if (
+          origin.sessionId === sessionId &&
+          idleState(ctx) !== undefined &&
+          onTaskOrigin(origin, ctx.sessionManager)
+        ) {
+          return true;
+        }
+      }
+      return false;
     },
     waiting(ctx: ExtensionContext) {
       return (
-        pending.length > 0 &&
+        pending.size > 0 &&
         sessionIdle(ctx) === false &&
-        pending.some(({ origin }) => onTaskOrigin(origin, ctx.sessionManager))
+        [...pending].some(({ origin, completion }) => completion && onTaskOrigin(origin, ctx.sessionManager))
       );
     },
   };

@@ -24,6 +24,7 @@ import { registerManagedCommand } from "./src/command.js";
 import { createCompletionDelivery, sessionIdle } from "./src/completion.js";
 import { DEFAULT_CONFIG, loadConfig } from "./src/config.js";
 import { registerTaskControl } from "./src/control.js";
+import { isRecord } from "./src/events.js";
 import { cleanupHistory } from "./src/history-cleanup.js";
 import { createInspector } from "./src/inspector.js";
 import { createTaskLifecycle, type TaskLifecycle } from "./src/lifecycle.js";
@@ -594,19 +595,23 @@ export default function subagentExtension(
               const home = origin;
               if (!home) return;
               for (const id of taskIds) taskOrigins.set(id, home);
-              const recording = final
-                .then((result) => {
-                  if (started) {
-                    completions.deliver(ctx, home, {
+              const delivery = started
+                ? completions.deliver(
+                    ctx,
+                    home,
+                    final.then((result) => ({
                       kind: "agent",
                       result,
                       ...(historyIds.size > 0 && { historyPlace: started.place }),
-                    });
-                  } else if (historyIds.size > 0) {
+                    })),
+                  )
+                : final.then((result) => {
                     // Only the calling tool decides what it discloses from nested work.
-                    recordHistory(ctx, home, OUTCOMES_ENTRY, describeOutcomes(undefined, outcomesOf(result.details)));
-                  }
-                })
+                    if (historyIds.size > 0) {
+                      recordHistory(ctx, home, OUTCOMES_ENTRY, describeOutcomes(undefined, outcomesOf(result.details)));
+                    }
+                  });
+              const recording = delivery
                 .catch(() => warnUser(ctx, "TaskCrew: could not record background crew outcomes."))
                 .finally(() => calls.delete(recording));
               calls.add(recording);
@@ -1185,6 +1190,14 @@ export default function subagentExtension(
   pi.events.on("subagents:capabilities", (query) => {
     if (typeof query === "object" && query !== null && "respond" in query && typeof query.respond === "function") {
       query.respond({ agentExtensions: true });
+    }
+  });
+
+  pi.events.on("background:will-resume", (query) => {
+    if (!isRecord(query)) return;
+    const { sessionId, respond } = query;
+    if (typeof sessionId === "string" && typeof respond === "function" && completions.willResume(sessionId)) {
+      respond({ willResume: true });
     }
   });
 

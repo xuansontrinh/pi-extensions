@@ -3,6 +3,7 @@ import {
   createAgentSessionFromServices,
   createAgentSessionServices,
   ModelRuntime,
+  type EventBus,
   type ExtensionFactory,
   type SessionManager,
   type SettingsManager,
@@ -34,6 +35,7 @@ interface OfflineOptions {
   agentDir: string;
   sessionManager: SessionManager;
   extensions: ExtensionFactory[];
+  eventBus?: EventBus;
   settingsManager?: SettingsManager;
   tools?: string[];
   excludeTools?: string[];
@@ -46,14 +48,14 @@ type OfflineModel = Pick<ReturnType<typeof fauxProvider>, "provider" | "getModel
 
 export async function createOfflineServices(
   { provider, getModel }: OfflineModel,
-  { extensions, ...options }: OfflineOptions,
+  { extensions, eventBus, ...options }: OfflineOptions,
 ) {
   const modelRuntime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
   modelRuntime.registerNativeProvider(provider);
   const services = await createAgentSessionServices({
     ...options,
     modelRuntime,
-    resourceLoaderOptions: { noExtensions: true, extensionFactories: extensions },
+    resourceLoaderOptions: { noExtensions: true, extensionFactories: extensions, ...(eventBus && { eventBus }) },
   });
   return { services, model: getModel() };
 }

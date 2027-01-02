@@ -269,8 +269,8 @@ can contain sensitive output outside Pi's tool-result filters.
 ## Background completions
 
 A background acknowledgement is not a final result. When a direct crew or managed command call settles, TaskCrew
-reports it once and starts a follow-up when Pi is idle on the originating branch in the live session. Nearby results can
-share one notice. TaskCrew tells the main agent to continue independent work or end its turn, not to sleep, poll status,
+reports it once and asks Pi to start a follow-up when Pi is idle on the originating branch in the live session. Nearby
+results can share one notice. TaskCrew tells the main agent to continue independent work or end its turn, not to sleep, poll status,
 or repeatedly check files while waiting. Work that depends on the result must wait for the final result.
 
 The notice is automated task data, not a user message or new authorization. For calls made through another tool, that
@@ -293,6 +293,25 @@ input hook can catch the old name only if no extension claims it. Pi runs matchi
 so another extension can receive the queued command instead. If the reload removes TaskCrew entirely, Pi may send the
 command and identifier to the model as a prompt. We observed this last case only in a controlled simulation, not in
 normal use.
+
+### Query automatic resumption
+
+Other extensions can check whether TaskCrew owes the current conversation an automatic follow-up:
+
+```ts
+let willResume = false;
+pi.events.emit("background:will-resume", {
+  sessionId: ctx.sessionManager.getSessionId(),
+  respond: (answer: { willResume: true }) => {
+    if (answer?.willResume === true) willResume = true;
+  },
+});
+```
+
+TaskCrew calls `respond({ willResume: true })` synchronously while that live session's active branch is due a result.
+This covers execution after acknowledgement and completed results awaiting delivery, including failed or cancelled
+work that will still be reported. Otherwise TaskCrew stays silent. Check again at each decision point: the answer
+neither starts a turn nor says the work succeeded.
 
 ## History and privacy
 

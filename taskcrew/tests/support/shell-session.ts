@@ -1,4 +1,4 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   fauxAssistantMessage,
@@ -14,6 +14,7 @@ import {
   SessionManager,
   SettingsManager,
   type AgentSessionEvent,
+  type EventBus,
   type ExtensionAPI,
   type ExtensionContext,
   type ExtensionFactory,
@@ -57,6 +58,7 @@ export async function shellSession(
   {
     before = [],
     after = [],
+    eventBus,
     mode = "tui",
     sessionManager = SessionManager.inMemory(home.cwd),
     projectTrusted = true,
@@ -66,6 +68,7 @@ export async function shellSession(
   }: {
     before?: ExtensionFactory[];
     after?: ExtensionFactory[];
+    eventBus?: EventBus;
     mode?: ExtensionContext["mode"];
     sessionManager?: SessionManager;
     projectTrusted?: boolean;
@@ -89,6 +92,7 @@ export async function shellSession(
         ...options,
         settingsManager: SettingsManager.inMemory({ quietStartup: true, ...shellSettings }),
         resourceLoaderReloadOptions: { resolveProjectTrust: async () => projectTrusted },
+        ...(eventBus && { eventBus }),
         ...(tools ? { tools } : {}),
         ...(excludeTools ? { excludeTools } : {}),
         extensions: [...before, taskcrew, ...after],
@@ -184,6 +188,48 @@ export async function shellSession(
 }
 
 type ShellPi = Awaited<ReturnType<typeof shellSession>>;
+
+export const backgroundCommandPaths = ["explicit background", "Alt+Down", "configured delay"] as const;
+
+export async function backgroundCommandSession(
+  path: (typeof backgroundCommandPaths)[number],
+  options?: Parameters<typeof shellSession>[1],
+) {
+  const home = await shellHome({
+    commands: { enabled: true, autoBackgroundSeconds: path === "configured delay" ? 1 : "off" },
+  });
+  const pi = await shellSession(home, options);
+
+  async function launch(track: Track, expectedTask?: number) {
+    const work = heldCommand(home.cwd, "managed", "fs.writeFileSync('managed.started', '');");
+    const started = join(home.cwd, "managed.started");
+    const call = fauxToolCall(
+      "taskcrew_command",
+      {
+        command: work.command,
+        ...(path === "configured delay" ? {} : { background: path === "explicit background" }),
+      },
+      { id: "command" },
+    );
+    const turn = track(pi.prompt(call), async () => {
+      await work.release();
+      await pi.close();
+    });
+    if (path === "Alt+Down") {
+      await vi.waitFor(() => (pi.results.length ? undefined : stat(started)), patient);
+      expect(pi.results, "a foreground command should still be waiting for Alt+Down").toEqual([]);
+      pi.press(KEYS.altDown);
+    }
+    const result = await pi.result(call.id);
+    expectReceipt(result, expectedTask);
+    await vi.waitFor(() => stat(started), patient);
+    await within(turn, "the parent reply after the managed command acknowledgement");
+    return { id: call.id, result };
+  }
+
+  return { pi, launch };
+}
+
 export const managedTools = ["taskcrew_command", "taskcrew_output"];
 export const commandGuidance = /taskcrew_command[^\n]*foreground|foreground[^\n]*taskcrew_command/i;
 
